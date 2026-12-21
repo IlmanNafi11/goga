@@ -11,9 +11,11 @@ done
 
 # importers <pattern> <search-root...>: list .go files whose text contains pattern.
 # Paths are normalized ("./x" -> "x") so the case patterns below match what
-# the rule names, whichever root was searched.
+# the rule names, whichever root was searched. _test.go files are exempt:
+# the rules govern what ships, and integration tests assemble real
+# dependencies (a temp SQLite, a Fiber app) instead of mocks.
 importers() {
-  grep -rl --include='*.go' "$1" "${@:2}" 2>/dev/null | sed 's|^\./||' || true
+  grep -rl --include='*.go' --exclude='*_test.go' "$1" "${@:2}" 2>/dev/null | sed 's|^\./||' || true
 }
 
 # R1: fiber only in cmd, internal/proxy, internal/console
