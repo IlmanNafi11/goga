@@ -38,6 +38,8 @@ type config struct {
 	dbPath         string
 	secretKey      []byte // GOGA_SECRET_KEY: 64 hex chars (32 bytes) or raw 32 bytes
 	bootstrapAdmin string // GOGA_BOOTSTRAP_ADMIN: email of the first admin user
+	auth0Domain    string // AUTH0_DOMAIN
+	auth0Audience  string // AUTH0_AUDIENCE
 }
 
 func loadConfig() (config, error) {
@@ -45,6 +47,8 @@ func loadConfig() (config, error) {
 		addr:           envOr("GOGA_ADDR", "127.0.0.1:8080"),
 		dbPath:         envOr("GOGA_DB", "goga.db"),
 		bootstrapAdmin: strings.ToLower(strings.TrimSpace(os.Getenv("GOGA_BOOTSTRAP_ADMIN"))),
+		auth0Domain:    strings.TrimSpace(os.Getenv("AUTH0_DOMAIN")),
+		auth0Audience:  strings.TrimSpace(os.Getenv("AUTH0_AUDIENCE")),
 	}
 	raw := os.Getenv("GOGA_SECRET_KEY")
 	switch {
@@ -120,7 +124,10 @@ func run() error {
 	app.All("/v1/*", gw.Handler())
 	app.All("/v1", gw.Handler())
 
-	admin, err := console.Mount(console.Deps{Access: acc, Registry: reg, UsageLog: logs, BootstrapAdmin: cfg.bootstrapAdmin})
+	admin, err := console.Mount(console.Deps{
+		Access: acc, Registry: reg, UsageLog: logs, BootstrapAdmin: cfg.bootstrapAdmin,
+		Auth0: console.Auth0Config{Domain: cfg.auth0Domain, Audience: cfg.auth0Audience, Access: acc},
+	})
 	if err != nil {
 		return err
 	}

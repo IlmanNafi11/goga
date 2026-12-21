@@ -1,6 +1,7 @@
 package console
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/gofiber/fiber/v3"
@@ -8,12 +9,11 @@ import (
 	"goga/internal/access"
 )
 
-// bootstrapSession is the pre-Auth0 admin session (U7): it accepts a valid
-// Goga API key as Bearer and treats its owner as admin. U9 replaces it with
-// the Auth0 session; the Session interface and the handlers do not change.
+// bootstrapSession accepts a valid Goga API key as Bearer and treats its
+// owner as admin. It is the local fallback (bootstrap, e2e) and the pre-Auth0
+// session; Auth0Session is tried first when configured.
 type bootstrapSession struct {
-	adminEmail string
-	access     *access.Store
+	access *access.Store
 }
 
 func (s *bootstrapSession) Authenticate(c fiber.Ctx) (Admin, error) {
@@ -30,4 +30,26 @@ func (s *bootstrapSession) Authenticate(c fiber.Ctx) (Admin, error) {
 		return Admin{}, ErrUnauthorizedAdmin
 	}
 	return Admin{Subject: "local|" + u.Email, Email: u.Email}, nil
+}
+
+// chain tries sessions in order. The first that authenticates wins; a
+// non-unauthorized error (forbidden) stops the chain, since the token was
+// understood but the caller is not allowed.
+type chain struct {
+	sessions []Session
+}
+
+func (ch *chain) Authenticate(c fiber.Ctx) (Admin, error) {
+	var last error = ErrUnauthorizedAdmin
+	for _, s := range ch.sessions {
+		a, err := s.Authenticate(c)
+		if err == nil {
+			return a, nil
+		}
+		if errors.Is(err, ErrForbiddenAdmin) {
+			return Admin{}, err
+		}
+		last = err
+	}
+	return Admin{}, last
 }
