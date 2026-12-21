@@ -1,0 +1,530 @@
+package proxy
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+
+	"goga/internal/access"
+	"goga/internal/platform"
+	"goga/internal/registry"
+	"goga/internal/usagelog"
+)
+
+// --- fakes: only what cannot run here (upstream provider) ----------------
+
+// stubProvider is a controllable upstream: per-path scripted responses.
+type stubProvider struct {
+	mu       sync.Mutex
+	calls    atomic.Int64
+	handler  func(w http.ResponseWriter, r *http.Request)
+	lastAuth []string
+}
+
+func (p *stubProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	p.calls.Add(1)
+	p.mu.Lock()
+	p.lastAuth = append(p.lastAuth, r.Header.Get("Authorization"))
+	h := p.handler
+	p.mu.Unlock()
+	if h == nil {
+		http.Error(w, "no handler", 500)
+		return
+	}
+	h(w, r)
+}
+
+func (p *stubProvider) auths() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.lastAuth...)
+}
+
+// testEnv is a real access/registry/usagelog over a temp SQLite plus a Fiber app.
+type testEnv struct {
+	t        *testing.T
+	db       *platform.DB
+	access   *access.Store
+	registry *registry.Store
+	usagelog *usagelog.Store
+	app      *fiber.App
+	proxy    *Proxy
+
+	userID int64
+	rawKey string
+}
+
+func newEnv(t *testing.T, opts ...Option) *testEnv {
+	t.Helper()
+	db, err := platform.Open(platform.Config{Path: filepath.Join(t.TempDir(), "goga.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	acc := access.New(db)
+	u, err := acc.CreateUser(context.Background(), "dev@example.com", "Dev", "auth0|dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := acc.IssueAPIKey(context.Background(), u.ID, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reg, err := registry.New(db, make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ul := usagelog.New(db, usagelog.Config{FlushInterval: 20 * time.Millisecond})
+	t.Cleanup(ul.Close)
+
+	env := &testEnv{t: t, db: db, access: acc, registry: reg, usagelog: ul, userID: u.ID, rawKey: issued.APIKey}
+	env.proxy = New(acc, reg, ul, opts...)
+	env.app = fiber.New()
+	env.app.All("/v1/chat/completions", env.proxy.Handler())
+	env.app.All("/*", env.proxy.Handler())
+	return env
+}
+
+// localURL rewrites a test server address to localhost, the only cleartext
+// host the schema allows (base_url is https:// or http://localhost:).
+func localURL(u string) string {
+	u = strings.Replace(u, "127.0.0.1", "localhost", 1)
+	return strings.Replace(u, "[::1]", "localhost", 1)
+}
+
+// addProvider registers a provider pointing at the given base URL.
+func (e *testEnv) addProvider(baseURL string, keys ...string) {
+	e.t.Helper()
+	var conns []registry.ConnectionInput
+	for _, k := range keys {
+		conns = append(conns, registry.ConnectionInput{APIKey: k, Enabled: true})
+	}
+	if _, err := e.registry.SaveProvider(context.Background(), 0, "p-"+strings.TrimPrefix(baseURL, "http://"), baseURL, conns); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+func (e *testEnv) do(method, path, body, auth string) *http.Response {
+	e.t.Helper()
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if auth != "" {
+		req.Header.Set("Authorization", auth)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "test-client/1.0")
+	resp, err := e.app.Test(req, fiber.TestConfig{Timeout: 5 * time.Second})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return resp
+}
+
+func (e *testEnv) chat(body, auth string) *http.Response {
+	return e.do(http.MethodPost, "/v1/chat/completions", body, auth)
+}
+
+func (e *testEnv) bearer() string { return "Bearer " + e.rawKey }
+
+// waitLog polls until the async log has n rows, then returns them.
+func (e *testEnv) waitLog(n int) []map[string]any {
+	e.t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		rows := e.logRows()
+		if len(rows) >= n {
+			return rows
+		}
+		if time.Now().After(deadline) {
+			e.t.Fatalf("log rows = %d, want %d", len(rows), n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func (e *testEnv) logRows() []map[string]any {
+	e.usagelog.Flush()
+	res, err := e.usagelog.Query(context.Background(), usagelog.QueryFilter{Limit: 200})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	out := make([]map[string]any, 0, len(res.Rows))
+	for _, r := range res.Rows {
+		b, _ := json.Marshal(r)
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		out = append(out, m)
+	}
+	return out
+}
+
+func decodeError(t *testing.T, resp *http.Response) map[string]any {
+	t.Helper()
+	defer resp.Body.Close()
+	var env struct {
+		Error map[string]any `json:"error"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&env); err != nil {
+		t.Fatalf("error body not JSON: %v", err)
+	}
+	return env.Error
+}
+
+const goodBody = `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":false}`
+
+func completionJSON(w http.ResponseWriter, model string) {
+	w.Header().Set("Content-Type", "application/json")
+	io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","created":1766300000,"model":"`+model+
+		`","choices":[{"index":0,"message":{"role":"assistant","content":"Halo!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":2,"total_tokens":10}}`)
+}
+
+// --- tests ----------------------------------------------------------------
+
+func TestNonStreamSuccess(t *testing.T) {
+	up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) { completionJSON(w, "m") }}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+
+	e := newEnv(t)
+	e.addProvider(localURL(srv.URL)+"/v1", "sk-up-123456789")
+
+	resp := e.chat(goodBody, e.bearer())
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if resp.Header.Get("X-Request-Id") == "" {
+		t.Fatal("missing X-Request-Id")
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), `"chat.completion"`) || !strings.Contains(string(body), `"usage"`) {
+		t.Fatalf("body = %s", body)
+	}
+	if got := up.auths(); len(got) != 1 || got[0] != "Bearer sk-up-123456789" {
+		t.Fatalf("upstream auth = %v", got)
+	}
+	// The provider secret must never reach the client.
+	if strings.Contains(string(body), "sk-up-123456789") || strings.Contains(resp.Header.Get("X-Request-Id"), "sk-up") {
+		t.Fatal("provider secret leaked to client")
+	}
+
+	rows := e.waitLog(1)
+	if len(rows) != 1 {
+		t.Fatalf("log rows = %d, want exactly 1", len(rows))
+	}
+	row := rows[0]
+	if row["status"] != float64(200) || row["error_code"] != "" || row["attempts"] != float64(1) {
+		t.Fatalf("log row = %v", row)
+	}
+	if row["user_id"] != float64(e.userID) || row["provider_id"] == nil || row["connection_id"] == nil {
+		t.Fatalf("log ids = %v", row)
+	}
+	if row["model"] != "m" || row["endpoint"] != "/v1/chat/completions" {
+		t.Fatalf("log fields = %v", row)
+	}
+	if row["prompt_tokens"] != float64(8) || row["completion_tokens"] != float64(2) {
+		t.Fatalf("usage tokens = %v", row)
+	}
+}
+
+func TestAuthErrors(t *testing.T) {
+	e := newEnv(t)
+	cases := []struct {
+		name, auth, code string
+	}{
+		{"missing", "", "invalid_api_key"},
+		{"malformed", "Bearer not-a-goga-key", "invalid_api_key"},
+		{"wrong scheme", "Basic " + e.rawKey, "invalid_api_key"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp := e.chat(goodBody, c.auth)
+			if resp.StatusCode != 401 {
+				t.Fatalf("status = %d, want 401", resp.StatusCode)
+			}
+			if got := decodeError(t, resp)["code"]; got != c.code {
+				t.Fatalf("code = %v, want %s", got, c.code)
+			}
+		})
+	}
+	if n := len(e.logRows()); n != 0 {
+		t.Fatalf("rejected requests logged %d rows; auth rejections are not client requests", n)
+	}
+}
+
+func TestExpiredKey(t *testing.T) {
+	e := newEnv(t)
+	issued, err := e.access.IssueAPIKey(context.Background(), e.userID, time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.Exec(`UPDATE api_keys SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?`, issued.ID); err != nil {
+		t.Fatal(err)
+	}
+	resp := e.chat(goodBody, "Bearer "+issued.APIKey)
+	if resp.StatusCode != 401 || decodeError(t, resp)["code"] != "api_key_expired" {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+}
+
+func TestNoProviderConfigured(t *testing.T) {
+	e := newEnv(t)
+	resp := e.chat(goodBody, e.bearer())
+	if resp.StatusCode != 503 {
+		t.Fatalf("status = %d, want 503", resp.StatusCode)
+	}
+	if got := decodeError(t, resp)["code"]; got != "no_provider_configured" {
+		t.Fatalf("code = %v", got)
+	}
+	e.waitLog(1) // a completed request is logged even when rejected
+}
+
+func TestInvalidRequest(t *testing.T) {
+	up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) { completionJSON(w, "m") }}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	e := newEnv(t)
+	e.addProvider(localURL(srv.URL)+"/v1", "sk-up-123456789")
+
+	for _, body := range []string{`not json`, `{"model":"m"}`, `{"messages":[{"role":"user","content":"x"}]}`} {
+		resp := e.chat(body, e.bearer())
+		if resp.StatusCode != 400 {
+			t.Fatalf("body %q: status = %d, want 400", body, resp.StatusCode)
+		}
+		if code := decodeError(t, resp)["code"]; code != "invalid_request" {
+			t.Fatalf("body %q: code = %v", body, code)
+		}
+	}
+	if up.calls.Load() != 0 {
+		t.Fatalf("invalid requests reached upstream %d times", up.calls.Load())
+	}
+}
+
+func TestUnsupportedEndpoint(t *testing.T) {
+	e := newEnv(t)
+	resp := e.do(http.MethodGet, "/v1/models", "", e.bearer())
+	if resp.StatusCode != 404 || decodeError(t, resp)["code"] != "unsupported_endpoint" {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+}
+
+// Failover is error-only (401/429/5xx/timeout) and only before first byte.
+func TestFailoverOnErrorStatus(t *testing.T) {
+	for _, code := range []int{401, 429, 500, 503} {
+		t.Run(http.StatusText(code), func(t *testing.T) {
+			bad := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(code)
+				io.WriteString(w, `{"error":{"message":"upstream"}}`)
+			}}
+			badSrv := httptest.NewServer(bad)
+			defer badSrv.Close()
+			good := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) { completionJSON(w, "m") }}
+			goodSrv := httptest.NewServer(good)
+			defer goodSrv.Close()
+
+			e := newEnv(t)
+			e.addProvider(localURL(badSrv.URL)+"/v1", "sk-bad-123456789")
+			e.addProvider(localURL(goodSrv.URL)+"/v1", "sk-good-123456789")
+
+			resp := e.chat(goodBody, e.bearer())
+			defer resp.Body.Close()
+			if resp.StatusCode != 200 {
+				body, _ := io.ReadAll(resp.Body)
+				t.Fatalf("status = %d (%s), want failover to 200", resp.StatusCode, body)
+			}
+			if bad.calls.Load() == 0 || good.calls.Load() == 0 {
+				t.Fatalf("calls bad=%d good=%d, want both tried", bad.calls.Load(), good.calls.Load())
+			}
+			row := e.waitLog(1)[0]
+			if row["attempts"] != float64(2) || row["status"] != float64(200) {
+				t.Fatalf("log row = %v, want attempts 2 status 200", row)
+			}
+		})
+	}
+}
+
+// A 400 from upstream is the client's fault: returned as-is, no failover.
+func TestNoFailoverOnClientError(t *testing.T) {
+	first := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(400)
+		io.WriteString(w, `{"error":{"message":"bad model","type":"invalid_request_error"}}`)
+	}}
+	firstSrv := httptest.NewServer(first)
+	defer firstSrv.Close()
+	second := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) { completionJSON(w, "m") }}
+	secondSrv := httptest.NewServer(second)
+	defer secondSrv.Close()
+
+	e := newEnv(t)
+	e.addProvider(localURL(firstSrv.URL)+"/v1", "sk-a-123456789")
+	e.addProvider(localURL(secondSrv.URL)+"/v1", "sk-b-123456789")
+
+	resp := e.chat(goodBody, e.bearer())
+	defer resp.Body.Close()
+	if resp.StatusCode != 400 {
+		t.Fatalf("status = %d, want upstream 400 passed through", resp.StatusCode)
+	}
+	if second.calls.Load() != 0 {
+		t.Fatalf("failover happened on a 400")
+	}
+	row := e.waitLog(1)[0]
+	if row["status"] != float64(400) || row["attempts"] != float64(1) {
+		t.Fatalf("log row = %v", row)
+	}
+}
+
+// At most 3 attempts total; all failing -> provider_unavailable 502.
+func TestExhaustedFailover(t *testing.T) {
+	var servers []*httptest.Server
+	for range 4 { // 4 connections, only 3 may be tried
+		up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) }}
+		srv := httptest.NewServer(up)
+		defer srv.Close()
+		servers = append(servers, srv)
+	}
+	e := newEnv(t)
+	for i, srv := range servers {
+		e.addProvider(localURL(srv.URL)+"/v1", strings.Repeat("sk-"+string(rune('a'+i))+"-", 2)+"12345")
+	}
+	resp := e.chat(goodBody, e.bearer())
+	if resp.StatusCode != 502 || decodeError(t, resp)["code"] != "provider_unavailable" {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	var total int64
+	for _, srv := range servers {
+		total += int64(strings.Count(srv.URL, "?")) // keep srv referenced
+	}
+	row := e.waitLog(1)[0]
+	if row["attempts"] != float64(maxAttempts) {
+		t.Fatalf("attempts = %v, want %d", row["attempts"], maxAttempts)
+	}
+	if row["error_code"] != "provider_unavailable" {
+		t.Fatalf("error_code = %v", row["error_code"])
+	}
+}
+
+// A connect failure/timeout is retried like an error status.
+func TestFailoverOnConnectError(t *testing.T) {
+	dead := httptest.NewServer(http.NotFoundHandler())
+	deadURL := dead.URL
+	dead.Close() // nothing listens now
+	good := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) { completionJSON(w, "m") }}
+	goodSrv := httptest.NewServer(good)
+	defer goodSrv.Close()
+
+	e := newEnv(t, WithConnectTimeout(500*time.Millisecond))
+	e.addProvider(localURL(deadURL)+"/v1", "sk-dead-123456789")
+	e.addProvider(localURL(goodSrv.URL)+"/v1", "sk-good-123456789")
+
+	resp := e.chat(goodBody, e.bearer())
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200 after failover", resp.StatusCode)
+	}
+}
+
+// After an error, that connection cools down: the next request tries the
+// healthy one first.
+func TestCooldownSkipsFailedConnection(t *testing.T) {
+	flaky := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) }}
+	flakySrv := httptest.NewServer(flaky)
+	defer flakySrv.Close()
+	good := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) { completionJSON(w, "m") }}
+	goodSrv := httptest.NewServer(good)
+	defer goodSrv.Close()
+
+	e := newEnv(t)
+	e.addProvider(localURL(flakySrv.URL)+"/v1", "sk-flaky-123456789")
+	e.addProvider(localURL(goodSrv.URL)+"/v1", "sk-good-123456789")
+
+	e.chat(goodBody, e.bearer()).Body.Close()
+	before := flaky.calls.Load()
+	e.chat(goodBody, e.bearer()).Body.Close()
+	if flaky.calls.Load() != before {
+		t.Fatalf("cooled-down connection was retried (%d -> %d)", before, flaky.calls.Load())
+	}
+}
+
+// Round-robin spreads requests across healthy connections.
+func TestRoundRobin(t *testing.T) {
+	var hits [2]atomic.Int64
+	var servers [2]*httptest.Server
+	for i := range 2 {
+		idx := i
+		up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+			hits[idx].Add(1)
+			completionJSON(w, "m")
+		}}
+		servers[i] = httptest.NewServer(up)
+		defer servers[i].Close()
+	}
+	e := newEnv(t)
+	e.addProvider(localURL(servers[0].URL)+"/v1", "sk-a-123456789")
+	e.addProvider(localURL(servers[1].URL)+"/v1", "sk-b-123456789")
+
+	for range 4 {
+		e.chat(goodBody, e.bearer()).Body.Close()
+	}
+	if hits[0].Load() != 2 || hits[1].Load() != 2 {
+		t.Fatalf("hits = %d/%d, want 2/2", hits[0].Load(), hits[1].Load())
+	}
+}
+
+// Upstream error bodies never leak the connection secret.
+func TestUpstreamErrorDoesNotLeakSecret(t *testing.T) {
+	up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(502)
+		io.WriteString(w, `{"error":{"message":"Authorization: Bearer sk-leak-123456789"}}`)
+	}}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	e := newEnv(t)
+	e.addProvider(localURL(srv.URL)+"/v1", "sk-leak-123456789")
+
+	resp := e.chat(goodBody, e.bearer())
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if strings.Contains(string(body), "sk-leak-123456789") {
+		t.Fatalf("upstream body leaked the secret: %s", body)
+	}
+	if resp.Header.Get("X-Request-Id") == "" {
+		t.Fatal("missing X-Request-Id on error")
+	}
+}
+
+// The store being down is 503 apikey_store_unavailable, not 401.
+func TestStoreUnavailable(t *testing.T) {
+	e := newEnv(t)
+	e.addProvider("http://localhost:1/v1", "sk-a-123456789")
+	if _, err := e.db.Exec(`PRAGMA query_only = ON`); err != nil {
+		t.Fatal(err)
+	}
+	e.db.Close()
+	resp := e.chat(goodBody, e.bearer())
+	if resp.StatusCode != 503 || decodeError(t, resp)["code"] != "apikey_store_unavailable" {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+}
+
+// Method not allowed on the completions path.
+func TestMethodNotAllowed(t *testing.T) {
+	e := newEnv(t)
+	resp := e.do(http.MethodGet, "/v1/chat/completions", "", e.bearer())
+	if resp.StatusCode != 405 {
+		t.Fatalf("status = %d, want 405", resp.StatusCode)
+	}
+}
+
+var _ = errors.Is

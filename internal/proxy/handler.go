@@ -1,0 +1,395 @@
+// Package proxy is the Gateway Proxy boundary: it authenticates the Goga key,
+// picks a provider connection, forwards the OpenAI-compatible request, fails
+// over on upstream errors before the first byte, and submits one usage-log row
+// per request. Source of truth: docs/architecture/contracts.md O1.
+// It may import access, registry, usagelog, openaiapi and fiber; never platform.
+package proxy
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+
+	"goga/internal/access"
+	"goga/internal/registry"
+	"goga/internal/usagelog"
+	"goga/pkg/openaiapi"
+)
+
+// Endpoint is the only client path the proxy serves.
+const Endpoint = "/v1/chat/completions"
+
+// maxBodyBytes caps a client request body.
+const maxBodyBytes = 32 << 20
+
+// defaults from O1: provider connect/header timeout 10 s, stream idle 120 s.
+const (
+	defaultConnectTimeout = 10 * time.Second
+	defaultIdleTimeout    = 120 * time.Second
+)
+
+// Option configures a Proxy; the zero-value defaults are the contract values.
+type Option func(*Proxy)
+
+// WithConnectTimeout overrides the provider connect/response-header timeout.
+func WithConnectTimeout(d time.Duration) Option {
+	return func(p *Proxy) { p.connectTimeout = d }
+}
+
+// WithIdleTimeout overrides the streaming idle timeout.
+func WithIdleTimeout(d time.Duration) Option {
+	return func(p *Proxy) { p.idleTimeout = d }
+}
+
+// WithCooldown overrides how long a failed connection stays out of rotation.
+func WithCooldown(d time.Duration) Option {
+	return func(p *Proxy) { p.fo.cooldownT = d }
+}
+
+// Proxy is the gateway handler with its selection state.
+type Proxy struct {
+	access   *access.Store
+	registry *registry.Store
+	log      *usagelog.Store
+
+	client         *http.Client
+	fo             *failover
+	connectTimeout time.Duration
+	idleTimeout    time.Duration
+}
+
+// New wires the proxy over the three core boundaries.
+func New(a *access.Store, r *registry.Store, l *usagelog.Store, opts ...Option) *Proxy {
+	p := &Proxy{access: a, registry: r, log: l, fo: newFailover(0),
+		connectTimeout: defaultConnectTimeout, idleTimeout: defaultIdleTimeout}
+	for _, o := range opts {
+		o(p)
+	}
+	p.client = &http.Client{
+		Transport: &http.Transport{
+			DialContext:           (&net.Dialer{Timeout: p.connectTimeout}).DialContext,
+			ResponseHeaderTimeout: p.connectTimeout,
+			MaxIdleConnsPerHost:   64,
+			IdleConnTimeout:       90 * time.Second,
+		},
+		// Non-stream responses are bounded by the header timeout; a stream is
+		// bounded per read by the idle timeout instead, so no global Timeout.
+	}
+	return p
+}
+
+// requestState carries what the log needs about one client request.
+type requestState struct {
+	id         string
+	principal  access.Principal
+	model      string
+	stream     bool
+	started    time.Time
+	attempts   int
+	conn       *registry.Connection // last attempted connection, nil if none
+	status     int
+	errCode    string
+	latencyMS  int
+	prompt     int
+	completion int
+	hasUsage   bool
+}
+
+// Handler serves the completions endpoint. Anything else is unsupported.
+func (p *Proxy) Handler() fiber.Handler {
+	return func(c fiber.Ctx) error {
+		st := &requestState{id: requestID(c), started: time.Now()}
+		c.Set("X-Request-Id", st.id)
+
+		if c.Path() != Endpoint {
+			return writeError(c, st.id, openaiapi.CodeUnsupportedEndpoint, "endpoint tidak dikenal; gunakan POST "+Endpoint)
+		}
+		if c.Method() != fiber.MethodPost {
+			c.Status(fiber.StatusMethodNotAllowed)
+			return writeErrorBody(c, fiber.StatusMethodNotAllowed, openaiapi.NewError(st.id, openaiapi.CodeInvalidRequest, "metode tidak didukung; gunakan POST"))
+		}
+
+		principal, ok := p.authenticate(c, st)
+		if !ok {
+			return nil // response already written; nothing to log (no user row exists for it)
+		}
+		st.principal = principal
+
+		body := c.Body()
+		if len(body) == 0 || len(body) > maxBodyBytes {
+			st.status, st.errCode = 400, string(openaiapi.CodeInvalidRequest)
+			p.submitLog(st)
+			return writeError(c, st.id, openaiapi.CodeInvalidRequest, "body request kosong atau terlalu besar")
+		}
+		var req openaiapi.ChatRequest
+		if err := json.Unmarshal(body, &req); err != nil || req.Model == "" || len(req.Messages) == 0 {
+			st.status, st.errCode = 400, string(openaiapi.CodeInvalidRequest)
+			p.submitLog(st)
+			return writeError(c, st.id, openaiapi.CodeInvalidRequest, "body bukan chat completions valid (model dan messages wajib)")
+		}
+		st.model, st.stream = req.Model, req.Stream
+
+		conns, _ := p.registry.Snapshot()
+		if len(conns) == 0 {
+			st.status, st.errCode = 503, string(openaiapi.CodeNoProviderConfigured)
+			p.submitLog(st)
+			return writeError(c, st.id, openaiapi.CodeNoProviderConfigured, "belum ada provider/connection aktif")
+		}
+
+		if req.Stream {
+			return p.forwardStream(c, st, body, conns)
+		}
+		return p.forwardNonStream(c, st, body, conns)
+	}
+}
+
+func requestID(c fiber.Ctx) string {
+	if id := strings.TrimSpace(c.Get("X-Request-Id")); id != "" && len(id) <= 128 {
+		return id
+	}
+	return openaiapi.NewRequestID()
+}
+
+// authenticate validates the bearer Goga key and writes the 401/503 on failure.
+func (p *Proxy) authenticate(c fiber.Ctx, st *requestState) (access.Principal, bool) {
+	h := c.Get("Authorization")
+	raw, ok := strings.CutPrefix(h, "Bearer ")
+	if !ok || raw == "" {
+		writeError(c, st.id, openaiapi.CodeInvalidAPIKey, "API key tidak valid atau sudah kedaluwarsa")
+		return access.Principal{}, false
+	}
+	principal, err := p.access.ValidateAPIKey(c.Context(), raw)
+	switch {
+	case err == nil:
+		return principal, true
+	case errors.Is(err, access.ErrKeyExpired), errors.Is(err, access.ErrKeyRevoked):
+		writeError(c, st.id, openaiapi.CodeAPIKeyExpired, "API key sudah kedaluwarsa atau dicabut")
+	case errors.Is(err, access.ErrStoreUnavailable):
+		writeError(c, st.id, openaiapi.CodeAPIKeyStoreUnavailable, "penyimpanan apikey tidak tersedia")
+	default:
+		writeError(c, st.id, openaiapi.CodeInvalidAPIKey, "API key tidak valid atau sudah kedaluwarsa")
+	}
+	return access.Principal{}, false
+}
+
+// upstreamResult is one attempt's outcome.
+type upstreamResult struct {
+	conn   registry.Connection
+	status int
+	header http.Header
+	body   []byte
+	err    error
+}
+
+// retryable says whether an attempt may be failed over: connect/read error,
+// 401, 429 or 5xx (error-only, ADR-3).
+func retryable(status int, err error) bool {
+	if err != nil {
+		return true
+	}
+	return status == 401 || status == 429 || status >= 500
+}
+
+// attempt sends the request to one connection. Only errors happen here; the
+// caller decides failover from the status.
+func (p *Proxy) attempt(c fiber.Ctx, st *requestState, body []byte, conn registry.Connection) upstreamResult {
+	st.attempts++
+	st.conn = &conn
+	url := strings.TrimRight(conn.BaseURL, "/") + "/chat/completions"
+	req, err := http.NewRequestWithContext(c.Context(), http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return upstreamResult{conn: conn, err: err}
+	}
+	req.Header.Set("Authorization", "Bearer "+conn.Secret)
+	req.Header.Set("Content-Type", "application/json")
+	if ua := c.Get("User-Agent"); ua != "" {
+		req.Header.Set("User-Agent", ua)
+	}
+	req.Header.Set("X-Request-Id", st.id)
+
+	resp, err := p.client.Do(req)
+	if err != nil {
+		p.fo.fail(conn.ID)
+		return upstreamResult{conn: conn, err: err}
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+	if err != nil {
+		p.fo.fail(conn.ID)
+		return upstreamResult{conn: conn, status: resp.StatusCode, err: err}
+	}
+	if retryable(resp.StatusCode, nil) {
+		p.fo.fail(conn.ID)
+	} else {
+		p.fo.succeed(conn.ID)
+	}
+	return upstreamResult{conn: conn, status: resp.StatusCode, header: resp.Header.Clone(), body: data}
+}
+
+// forwardNonStream relays a buffered completion with failover.
+func (p *Proxy) forwardNonStream(c fiber.Ctx, st *requestState, body []byte, conns []registry.Connection) error {
+	var last upstreamResult
+	for _, conn := range p.fo.order(conns) {
+		if st.attempts >= maxAttempts {
+			break
+		}
+		last = p.attempt(c, st, body, conn)
+		if retryable(last.status, last.err) {
+			continue
+		}
+		break
+	}
+
+	if last.err != nil || retryable(last.status, nil) || last.status == 0 {
+		st.status, st.errCode = 502, string(openaiapi.CodeProviderUnavailable)
+		p.submitLog(st)
+		return writeError(c, st.id, openaiapi.CodeProviderUnavailable, "semua connection provider gagal; coba lagi dengan backoff")
+	}
+
+	st.status = last.status
+	if last.status == 200 {
+		st.errCode = ""
+		if u, ok := parseUsage(last.body); ok {
+			st.prompt, st.completion, st.hasUsage = u.PromptTokens, u.CompletionTokens, true
+		}
+	} else {
+		st.errCode = codeForStatus(last.status)
+	}
+	p.submitLog(st)
+
+	if ct := last.header.Get("Content-Type"); ct != "" {
+		c.Set("Content-Type", ct)
+	}
+	c.Status(last.status)
+	return c.Send(last.body)
+}
+
+// forwardStream is the buffered stream relay of U5: it forwards an SSE
+// response correctly (failover still applies before the first byte). U6
+// replaces the buffering with a true passthrough and mid-stream error events.
+func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, conns []registry.Connection) error {
+	var last upstreamResult
+	for _, conn := range p.fo.order(conns) {
+		if st.attempts >= maxAttempts {
+			break
+		}
+		last = p.attempt(c, st, body, conn)
+		if retryable(last.status, last.err) {
+			continue
+		}
+		break
+	}
+	if last.err != nil || retryable(last.status, nil) || last.status == 0 {
+		st.status, st.errCode = 502, string(openaiapi.CodeProviderUnavailable)
+		p.submitLog(st)
+		return writeError(c, st.id, openaiapi.CodeProviderUnavailable, "semua connection provider gagal; coba lagi dengan backoff")
+	}
+	st.status = last.status
+	if last.status != 200 {
+		st.errCode = codeForStatus(last.status)
+		p.submitLog(st)
+		c.Status(last.status)
+		return c.Send(last.body)
+	}
+	// Buffered relay: the whole SSE body arrives in one write.
+	if u, ok := parseUsage(last.body); ok {
+		st.prompt, st.completion, st.hasUsage = u.PromptTokens, u.CompletionTokens, true
+	}
+	p.submitLog(st)
+	c.Set("Content-Type", "text/event-stream")
+	c.Set("Cache-Control", "no-cache")
+	c.Status(200)
+	return c.Send(last.body)
+}
+
+// codeForStatus maps an upstream HTTP status passed to the client onto the
+// closed machine-code list (request_log requires non-empty for non-200).
+func codeForStatus(status int) string {
+	switch {
+	case status == 400:
+		return string(openaiapi.CodeInvalidRequest)
+	case status == 401:
+		return string(openaiapi.CodeInvalidAPIKey)
+	case status == 403:
+		return string(openaiapi.CodeForbiddenAdmin)
+	case status == 404:
+		return string(openaiapi.CodeNotFound)
+	case status == 429:
+		return string(openaiapi.CodeRateLimited)
+	default:
+		return string(openaiapi.CodeProviderUnavailable)
+	}
+}
+
+// parseUsage extracts token usage when the provider reported it.
+func parseUsage(body []byte) (openaiapi.Usage, bool) {
+	var v struct {
+		Usage *openaiapi.Usage `json:"usage"`
+	}
+	if err := json.Unmarshal(body, &v); err != nil || v.Usage == nil {
+		return openaiapi.Usage{}, false
+	}
+	return *v.Usage, true
+}
+
+// submitLog writes exactly one row per request, after auth, outside the
+// response path. A log failure never fails the client (rank 2).
+func (p *Proxy) submitLog(st *requestState) {
+	if st.status == 0 {
+		st.status = 502
+	}
+	if st.status != 200 && st.errCode == "" {
+		st.errCode = codeForStatus(st.status)
+	}
+	if st.status == 200 {
+		st.errCode = ""
+	}
+	st.latencyMS = int(time.Since(st.started).Milliseconds())
+	ev := usagelog.LogEvent{
+		RequestID:        st.id,
+		UserID:           st.principal.UserID,
+		APIKeyID:         st.principal.APIKeyID,
+		Endpoint:         Endpoint,
+		Model:            st.model,
+		Status:           st.status,
+		ErrorCode:        st.errCode,
+		Attempts:         st.attempts,
+		LatencyMS:        st.latencyMS,
+		StartedAt:        st.started.UTC(),
+		PromptTokens:     -1,
+		CompletionTokens: -1,
+	}
+	if st.hasUsage {
+		ev.PromptTokens, ev.CompletionTokens = st.prompt, st.completion
+	}
+	if st.conn != nil {
+		ev.ProviderID, ev.ConnectionID = st.conn.ProviderID, st.conn.ID
+	}
+	_ = p.log.Submit(ev) // never fails the request; drops are counted in usagelog
+}
+
+// writeError writes the single error envelope with the code's HTTP status.
+func writeError(c fiber.Ctx, requestID string, code openaiapi.Code, message string) error {
+	return writeErrorBody(c, openaiapi.Status(code), openaiapi.NewError(requestID, code, message))
+}
+
+func writeErrorBody(c fiber.Ctx, status int, env *openaiapi.Envelope) error {
+	c.Status(status)
+	c.Set("Content-Type", "application/json")
+	return c.Send(mustJSON(env))
+}
+
+func mustJSON(v any) []byte {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return []byte(`{"error":{"message":"internal","type":"server_error","code":"internal_error","param":null,"request_id":""}}`)
+	}
+	return b
+}
