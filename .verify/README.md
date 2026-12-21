@@ -5,15 +5,17 @@ Entry point: `scripts/verify.sh` (the repo's one gate; `make verify` runs the
 static part only).
 
 Hand-written for the next agent: every command here was run on this checkout
-(2026-12-21, Go 1.27.1, Linux). Follow it literally; nothing is illustrative.
+(2026-12-21, Go 1.27.1, Linux, after ADR-6 and the console-UI mount). Follow it
+literally; nothing is illustrative.
 
 ## What a user touches
 
-Goga is a single Go binary serving HTTP. Primary surface: the **admin console
-API** at `/admin/api` (plus the embedded console page at `/admin/`). Secondary
-surface: the **OpenAI-compatible proxy** at `/v1/chat/completions`, which
-clients like opencode or codex call. There is no CLI subcommand and no desktop
-app; "driving" means HTTP requests with curl.
+Goga is a single Go binary serving HTTP. Primary surface: the **admin console**
+— the page at `/admin/` and its API at `/admin/api` behind a `goga_session`
+cookie. Secondary surface: the **OpenAI-compatible proxy** at
+`/v1/chat/completions`, which clients like opencode or codex call with a
+user-issued API key. There is no CLI subcommand and no desktop app; "driving"
+means HTTP requests with curl.
 
 ## Launch
 
@@ -27,21 +29,19 @@ GOGA_BOOTSTRAP_ADMIN=admin@example.com \
 ```
 
 - Data dir: start **empty** (`.verify/run/smoke/` is deleted first). The binary
-  creates the SQLite file and applies schema v1 itself; there is no seed data,
-  so a fresh instance has no users, no providers and no keys. Bootstrap is the
-  first write.
-- `GOGA_BOOTSTRAP_ADMIN` enables the one-shot `POST /admin/api/bootstrap`
-  route, which returns the first admin key.
-- `GOGA_SECRET_KEY` must stay the same across restarts of the same DB, or
-  provider connection secrets become undecryptable. The harness uses a fixed
-  test key; never use it anywhere real.
+  creates the SQLite file and applies the schema itself; there is no seed data.
+  `GOGA_BOOTSTRAP_ADMIN` only seeds one `admins` row (email, no password); it
+  issues no key and there is no bootstrap route (ADR-6).
+- `GOGA_SECRET_KEY` must stay the same across restarts of the same DB: it
+  encrypts provider connection secrets and signs the session cookie. The
+  harness uses a fixed test key; never use it anywhere real.
 - **Ready** means `GET /healthz` returns 200, not that a log line appeared.
   `v_launch` polls it for 15 s and also fails fast if the process died.
-- Teardown: `kill -TERM <pid>` (the binary shuts down gracefully, exit 0). The
-  harness kills only the PID it started, never by process name.
+- Teardown: `kill -TERM <pid>` (the binary shuts down gracefully). The harness
+  kills only the PID it started, never by process name.
 
 Two instances can run side by side (separate port + separate DB file); the
-harness currently runs one, since all drives are HTTP and serial.
+harness runs one, since all drives are HTTP and serial.
 
 ## Doctor
 
@@ -62,51 +62,64 @@ drives in `.verify/drives/` in this order (later ones need earlier state):
 
 | drive | feature | what it does |
 |---|---|---|
-| `f1-bootstrap.sh` | F1 | `POST /admin/api/bootstrap`, then console calls with the key |
-| `f2-providers.sh` | F2 | `PUT /admin/api/providers/0`, `GET /admin/api/providers` |
-| `f3-chat.sh` | F3 | `POST /v1/chat/completions` (non-stream and `stream:true`) |
-| `f5-logs.sh` | F5 | `GET /admin/api/logs` with filters |
-| `f4-keys.sh` | F4 | `POST /admin/api/users`, issue/list/revoke keys, then proxy with the revoked key |
+| `f0-page.sh` | F0 | page, assets, shell handles, traversal 404 |
+| `f1-admin-auth.sh` | F1 | first login, gate, weak password, set password, re-login, logout; leaves the cookie jar |
+| `f2-providers.sh` | F2 | `PUT /admin/api/providers/0`, list, get, update, 422, 404 |
+| `f3-chat.sh` | F3 | creates a user + key, then `POST /v1/chat/completions` (non-stream and `stream:true`) |
+| `f5-logs.sh` | F5 | `GET /admin/api/logs` with filters and cursor |
+| `f4-keys.sh` | F4 | user, issue/list/revoke keys, key works then is refused, key is not a console session |
 
 Stable handles used: HTTP paths and methods, JSON fields (`.error.code`,
-`.rows[].status`), and the `sk-goga-` key prefix. No coordinates, no tab order,
-no test-only endpoints: everything is what a real client or console calls.
+`.rows[].status`), the `sk-goga-` key prefix, and page element ids
+(`#login-form`, `#user-table`, ...). No coordinates, no tab order, no
+test-only endpoints: everything is what a real client or browser calls.
+
+Sessions and keys between drives travel through files: the admin cookie jar
+`.verify/run/cookies.txt` (`$V_JAR`) and `.verify/run/user-key`. `v_login` in
+`lib.sh` re-establishes a full admin session (login, set password on a fresh DB).
 
 The stub provider (`.verify/stub-provider.py`) stands in for the external
 provider: that is the production boundary already isolated behind `base_url`,
 so mocking it there is legitimate. It answers `/v1/chat/completions` with a
 fixed completion, or an SSE stream when `stream:true`.
 
+Not driven (verified-unreachable): the Auth0 bearer session needs an external
+tenant (`AUTH0_DOMAIN` + JWKS); prerequisite is a real Auth0 app, route
+attempted `Authorization: Bearer <RS256 JWT>` on `/admin/api/users`. It is
+covered by unit tests (`internal/console/auth_test.go`).
+
 ## Evidence
 
 Each drive writes raw responses to `.verify/evidence/<run>/<feature>/` (the run
-id is `smoke` by default, or `RUN_ID=...`):
-status codes, JSON bodies, the SSE transcript, and the error envelopes.
+id is `smoke` by default, or `RUN_ID=...`): status codes, JSON bodies, the SSE
+transcript, the page and its assets, and the cookie jar copy.
 Evidence is written **outside** the instance dir, so teardown cannot delete it;
 `smoke.sh` checks the evidence still exists before it cleans up.
 
 What counts as proof: the real user path (curl to the real binary), both the
 action and the resulting state (request, then the response and the log row),
 and side effects checked where they are observable (the request log row after a
-chat; the key being refused after revocation). A response alone is not enough
-when the effect is stored.
+chat; the key being refused after revocation; the key not opening the console).
+A response alone is not enough when the effect is stored.
 
 ## Cleanup
 
 `smoke.sh` traps EXIT/INT/TERM and: stops the stub provider, sends SIGTERM to
 the goga PID it started (SIGKILL only if it ignores that for 10 s), and removes
-`.verify/run/` (binary, DB, logs). It never touches `.verify/evidence/`.
+`.verify/run/` (binary, DB, logs, cookie jar). It never touches
+`.verify/evidence/`.
 
 ## Helpers
 
 - `.verify/lib.sh`: shared functions (`v_build`, `v_free_port`, `v_launch`,
-  `v_doctor`, `v_stop`, `v_ev`, `v_check`, `v_check_contains`, `v_api`,
-  `v_code`, `v_bootstrap`, `v_stub_provider`, `v_stop_stub`). Sourced, not run.
+  `v_doctor`, `v_stop`, `v_ev`, `v_check`, `v_check_contains`, `v_login`,
+  `v_api`, `v_code`, `v_stub_provider`, `v_stop_stub`). Sourced, not run.
 - `.verify/stub-provider.py <port>`: OpenAI-compatible stub provider.
 - `.verify/smoke.sh`: the orchestrator (`bash .verify/smoke.sh`; called by
   `scripts/verify.sh` as the `smoke` stage).
 - `.verify/drives/<feature>.sh <run-id>`: one drive each; they source `lib.sh`
   and inherit the instance state from `smoke.sh`.
+- `.verify/docker-smoke.sh <run-id>`: optional container check (needs docker).
 
 ## Mutation proof (the harness can fail)
 
@@ -117,8 +130,8 @@ detects a real regression:
 - **Feature broken:** F2 providers (the smoke stage drives it).
 - **Breakage:** in `internal/console/handlers.go`, `handleProviders` answered
   `GET /admin/api/providers` with an empty list instead of the stored
-  providers: the `c.JSON(fiber.Map{"providers": providers})` line was replaced
-  by `_ = providers` + `c.JSON(fiber.Map{"providers": []registry.ProviderView{}})`.
+  providers: the list call was replaced by
+  `return c.JSON(fiber.Map{"providers": []registry.ProviderView{}})`.
 - **Command:** `bash scripts/verify.sh`
 - **Failing output (first lines):**
 
@@ -129,15 +142,16 @@ detects a real regression:
 PASS: provider created (stub)
 PASS: connection secret not echoed (null)
 FAIL: provider listed: want 1, got 0
+FAIL: connection prefix shown: want sk-provider-, got null
 ...
 drive f2-providers FAILED
 ...
 verify FAILED at stage: smoke
 ```
 
-  Worth noting: the unit and e2e suites still passed under this breakage (the
-  console test only checks the route answers), so only the `smoke` stage caught
-  it. That is exactly the gap this harness exists to close.
+  Worth noting: the unit and e2e suites still passed under this breakage
+  (`ok goga/internal/console 0.504s`), so only the `smoke` stage caught it.
+  That is exactly the gap this harness exists to close.
 
 - **Restored:** the line was reverted and `bash scripts/verify.sh` exited 0.
 

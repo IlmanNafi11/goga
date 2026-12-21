@@ -5,14 +5,18 @@ Seeing what the gateway did with each request.
 ## Sub-features
 
 - Every authenticated proxy request (success or failure) writes one row:
-  `request_id`, user, key, provider/connection, model, status, `error_code`,
-  attempts, tokens, latency, `started_at`.
-- Written asynchronously (batched, flush within ~250 ms) so it never delays the
-  client; rows already written survive a crash (`kill -9`).
-- Purged automatically after 1 day.
+  `request_id`, `user_id`, `api_key_id`, `provider_id`, `connection_id`,
+  `endpoint`, `model`, `status`, `error_code`, `attempts`, prompt/completion
+  tokens, `latency_ms`, `user_agent`, `started_at`. Auth failures write none.
+- Written asynchronously (batched, flush within ~250 ms); a full queue falls
+  back to a synchronous insert in the request path. The last unwritten batch
+  can be lost on a crash (`kill -9`); flushed rows survive.
+- Retained 1 day, purged every minute in batches (a row can outlive the mark
+  by up to the purge interval).
 - `GET /admin/api/logs` (O8): filters `user_id`, `model`, `status`,
-  `error_code`, `from`, `to`, `limit` (1-200), and cursor pagination
-  (`next_cursor`). Newest first.
+  `error_code`, `from`, `to`, `limit` (1-200, default 50), and cursor
+  pagination (`next_cursor`). Newest first. `user_id=0`/`status=0` mean "no
+  filter" (zero value); a bad value is 422 `validation_failed`.
 
 ## How to get to it (user POV)
 
@@ -22,17 +26,18 @@ status.
 
 ## Driving it with the harness
 
-`.verify/drives/f5-logs.sh` (after F3 made requests):
+`.verify/drives/f5-logs.sh` (after F3 made requests; `jar` is F1's cookie jar):
 
 ```sh
-curl -H "Authorization: Bearer $KEY" 'http://127.0.0.1:<port>/admin/api/logs?limit=50'
-curl -H "Authorization: Bearer $KEY" 'http://127.0.0.1:<port>/admin/api/logs?status=200&model=m'
-curl -H "Authorization: Bearer $KEY" 'http://127.0.0.1:<port>/admin/api/logs?limit=500'   # 422
+curl -b jar 'http://127.0.0.1:<port>/admin/api/logs?limit=50'
+curl -b jar 'http://127.0.0.1:<port>/admin/api/logs?status=200&model=m'
+curl -b jar 'http://127.0.0.1:<port>/admin/api/logs?limit=500'   # 422
 ```
 
 Checks: rows exist; a success row has status 200, the model, a `req_` id; the
-filter returns only status 200; a non-matching model gives no rows; `limit`
-out of range is 422 `validation_failed`.
+filter returns only status 200; a non-matching model gives no rows; a
+`limit=1` page's `next_cursor` returns a different row; `limit` out of range is
+422 `validation_failed`.
 
 ## Gotchas
 
