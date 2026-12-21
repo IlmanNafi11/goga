@@ -215,6 +215,26 @@ func TestEndToEnd(t *testing.T) {
 	} else {
 		resp.Body.Close()
 	}
+
+	// The console page and its assets are served by the binary itself.
+	page := inst.url("/admin/")
+	if resp, err := http.Get(page); err != nil {
+		t.Fatal(err)
+	} else {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || !strings.Contains(resp.Header.Get("Content-Type"), "text/html") || !strings.Contains(string(body), "app.js") {
+			t.Fatalf("/admin/ = %d %q %q", resp.StatusCode, resp.Header.Get("Content-Type"), body[:min(200, len(body))])
+		}
+	}
+	if resp, err := http.Get(inst.url("/admin/static/app.js")); err != nil {
+		t.Fatal(err)
+	} else {
+		resp.Body.Close()
+		if resp.StatusCode != 200 || !strings.Contains(resp.Header.Get("Content-Type"), "javascript") {
+			t.Fatalf("/admin/static/app.js = %d %s", resp.StatusCode, resp.Header.Get("Content-Type"))
+		}
+	}
 	if resp := chat(t, inst, "", false); resp.StatusCode != 401 {
 		t.Fatalf("no key = %d, want 401", resp.StatusCode)
 	} else {

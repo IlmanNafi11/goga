@@ -22,6 +22,12 @@ type UI struct{}
 
 func (k *Console) ui() *UI { return &UI{} }
 
+// UIPage serves the embedded console page at /admin and /admin/.
+func (k *Console) UIPage() fiber.Handler { return k.ui().Page("index") }
+
+// UIStatic serves the page's assets at /admin/static/<file>.
+func (k *Console) UIStatic() fiber.Handler { return k.ui().Static() }
+
 // Page serves the embedded index page for any of its known names.
 func (u *UI) Page(name string) fiber.Handler {
 	return func(c fiber.Ctx) error {
