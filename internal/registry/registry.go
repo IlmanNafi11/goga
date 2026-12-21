@@ -40,18 +40,18 @@ type Connection struct {
 
 // ConnectionView is the console-facing connection: prefix only.
 type ConnectionView struct {
-	ID           int64
-	APIKeyPrefix string
-	Enabled      bool
+	ID           int64  `json:"id"`
+	APIKeyPrefix string `json:"api_key_prefix"`
+	Enabled      bool   `json:"enabled"`
 }
 
 // ProviderView is the console-facing provider (O7 output).
 type ProviderView struct {
-	ID          int64
-	Name        string
-	BaseURL     string
-	Enabled     bool
-	Connections []ConnectionView
+	ID          int64            `json:"id"`
+	Name        string           `json:"name"`
+	BaseURL     string           `json:"base_url"`
+	Enabled     bool             `json:"enabled"`
+	Connections []ConnectionView `json:"connections"`
 }
 
 // ConnectionInput is one connection in an O7 PUT body. Empty APIKey on an

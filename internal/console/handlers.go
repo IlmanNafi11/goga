@@ -284,8 +284,9 @@ func (k *Console) handleLogs(c fiber.Ctx) error {
 	}
 	if v, ok := parse("limit"); ok {
 		n, err := strconv.Atoi(v)
-		if err != nil {
-			return k.fail(c, 422, openaiapi.CodeValidationFailed, "limit tidak valid")
+		// An explicit limit must be in range; 0 would otherwise mean "default".
+		if err != nil || n < 1 || n > 200 {
+			return k.fail(c, 422, openaiapi.CodeValidationFailed, "limit harus 1-200")
 		}
 		f.Limit = n
 	}
