@@ -26,6 +26,10 @@ var schemaSQL string
 // new migration step, never as an edit of an applied one.
 const schemaVersion = 1
 
+// ErrNoRows is sql.ErrNoRows, re-exported so data owners can classify a
+// missing row without importing database/sql themselves (arch-check R2).
+var ErrNoRows = sql.ErrNoRows
+
 // Config is what Open needs. No defaults are silent: Path is required.
 type Config struct {
 	Path string // database file; created if missing

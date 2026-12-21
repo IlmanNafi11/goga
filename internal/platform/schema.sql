@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS api_keys (
   expires_at TEXT    NOT NULL,                    -- berlaku divalidasi saat request, bukan saat insert
   revoked_at TEXT,                                -- NULL: belum revoked
   created_at TEXT    NOT NULL,
-  CHECK (status = 'active' OR revoked_at IS NOT NULL)
+  CHECK ((status = 'active') = (revoked_at IS NULL))  -- active <=> belum revoked (dua arah), data.md
 );
 
 CREATE TABLE IF NOT EXISTS providers (
