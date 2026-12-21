@@ -1,0 +1,10 @@
+.git
+.gitignore
+dist/
+*.db
+*.db-wal
+*.db-shm
+*.db.bak-*
+*.key
+.env
+.env.local
