@@ -1,0 +1,155 @@
+// Command goga is the single binary: it opens the database, wires the three
+// core boundaries and the proxy/console edges, and serves HTTP until a
+// shutdown signal. Configuration comes from the environment.
+package main
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+
+	"goga/internal/access"
+	"goga/internal/console"
+	"goga/internal/platform"
+	"goga/internal/proxy"
+	"goga/internal/registry"
+	"goga/internal/usagelog"
+)
+
+func main() {
+	if err := run(); err != nil {
+		slog.Error("goga exited", "err", err)
+		os.Exit(1)
+	}
+}
+
+// config is the environment contract (README runbook documents it).
+type config struct {
+	addr           string
+	dbPath         string
+	secretKey      []byte // GOGA_SECRET_KEY: 64 hex chars (32 bytes) or raw 32 bytes
+	bootstrapAdmin string // GOGA_BOOTSTRAP_ADMIN: email of the first admin user
+}
+
+func loadConfig() (config, error) {
+	c := config{
+		addr:           envOr("GOGA_ADDR", "127.0.0.1:8080"),
+		dbPath:         envOr("GOGA_DB", "goga.db"),
+		bootstrapAdmin: strings.ToLower(strings.TrimSpace(os.Getenv("GOGA_BOOTSTRAP_ADMIN"))),
+	}
+	raw := os.Getenv("GOGA_SECRET_KEY")
+	switch {
+	case raw == "":
+		return c, errors.New("GOGA_SECRET_KEY is required (32 bytes, hex or raw)")
+	case len(raw) == 64 && isHex(raw):
+		b, err := hex.DecodeString(raw)
+		if err != nil {
+			return c, fmt.Errorf("GOGA_SECRET_KEY: %w", err)
+		}
+		c.secretKey = b
+	case len(raw) == registry.MasterKeySize:
+		c.secretKey = []byte(raw)
+	default:
+		return c, fmt.Errorf("GOGA_SECRET_KEY must be 32 bytes (got %d)", len(raw))
+	}
+	return c, nil
+}
+
+func isHex(s string) bool {
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+func envOr(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+func run() error {
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+
+	db, err := platform.Open(platform.Config{Path: cfg.dbPath})
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	acc := access.New(db)
+	reg, err := registry.New(db, cfg.secretKey)
+	if err != nil {
+		return err
+	}
+	logs := usagelog.New(db, usagelog.Config{})
+	defer logs.Close()
+
+	gw := proxy.New(acc, reg, logs)
+
+	app := fiber.New(fiber.Config{
+		AppName:      "goga",
+		ReadTimeout:  30 * time.Second,
+		WriteTimeout: 0, // streams may outlive any fixed write deadline
+		IdleTimeout:  120 * time.Second,
+		ErrorHandler: func(c fiber.Ctx, err error) error {
+			// Any handler error still uses the one envelope.
+			code := fiber.StatusInternalServerError
+			var fe *fiber.Error
+			if errors.As(err, &fe) {
+				code = fe.Code
+			}
+			c.Status(code)
+			return c.SendString(`{"error":{"message":"internal","type":"server_error","code":"internal_error","param":null,"request_id":""}}`)
+		},
+	})
+
+	app.Get("/healthz", func(c fiber.Ctx) error { return c.SendString("ok") })
+	app.All("/v1/chat/completions", gw.Handler())
+	app.All("/v1/*", gw.Handler())
+	app.All("/v1", gw.Handler())
+
+	admin, err := console.Mount(console.Deps{Access: acc, Registry: reg, UsageLog: logs, BootstrapAdmin: cfg.bootstrapAdmin})
+	if err != nil {
+		return err
+	}
+	app.All("/admin/api/*", admin.Handler())
+	app.All("/admin/api", admin.Handler())
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- app.Listen(cfg.addr, fiber.ListenConfig{
+			GracefulContext:       ctx,
+			DisableStartupMessage: true,
+		})
+	}()
+	slog.Info("goga listening", "addr", cfg.addr, "db", cfg.dbPath)
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, fiber.ErrServiceUnavailable) {
+			return err
+		}
+	case <-ctx.Done():
+		slog.Info("goga shutting down")
+		if err := app.Shutdown(); err != nil {
+			return err
+		}
+		<-errCh
+	}
+	return nil
+}
