@@ -12,6 +12,8 @@ implementation units in [`tasks/plan.md`](tasks/plan.md).
 ```sh
 # required
 export GOGA_SECRET_KEY=$(openssl rand -hex 32)   # 32 bytes, hex or raw; encrypts provider secrets
+# Keep it stable: changing or losing it leaves existing connection secrets
+# undecryptable (they must be re-entered in the console after a change).
 # optional
 export GOGA_ADDR=127.0.0.1:8080 # listen address (default)
 export GOGA_DB=goga.db        # SQLite file (default)
