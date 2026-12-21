@@ -46,7 +46,7 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 | `status='active'` ⇔ belum revoked | DB (CHECK `(status='active') = (revoked_at IS NULL)`, dua arah) | constraint SQLite |
 | Secret connection tidak pernah plaintext di DB | kode Registry (AES-GCM saat tulis, decrypt hanya saat forward) | data-check assert (byte bukan `sk-` ASCII) |
 | `connections (provider_id, fingerprint)` unik — dua connection tidak berisi key yang sama | DB (UNIQUE) | constraint SQLite |
-| `error_code=''` ⇔ status 200 | DB (CHECK) | constraint SQLite |
+| `error_code=''` ⇔ status 200, kecuali error mid-stream SSE (200 + kode) | DB (CHECK `status=200 OR error_code<>''`) | constraint SQLite |
 | `connection_id` tanpa `provider_id` tidak mungkin | DB (CHECK) | constraint SQLite |
 | Tepat satu log row per request selesai | kode (UsageLog penulis tunggal, antrean 1 event/request) | integration test hitung baris; PK request_id |
 | Purge harian tak pernah menghapus log < 24 jam | kode (kalkulasi cutoff) | data-check (retensi assert) |
