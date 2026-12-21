@@ -11,3 +11,9 @@
 # env and secrets
 .env
 .env.local
+
+# verification harness scratch (evidence is reproducible)
+.verify/run/
+
+# se-prove decision trail (out of version control by default)
+decisions.tsv

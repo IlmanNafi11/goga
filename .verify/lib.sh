@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# Shared helpers for the Goga verification harness (.verify/).
+# Sourced by smoke.sh and the per-feature drive scripts; never run directly.
+#
+# One launch model: build the binary once per run, then start one long-lived
+# instance on a free loopback port over a throwaway data dir. Every drive talks
+# HTTP to it (CLI/API surfaces), so drives are serial and share one instance.
+# Evidence is written outside the instance dir, so teardown never touches it.
+
+V_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+V_RUN="${V_ROOT}/.verify/run"
+V_EVIDENCE="${V_ROOT}/.verify/evidence"
+V_BIN="${V_RUN}/goga"
+# V_KEY arrives from the environment or from the run dir (written by bootstrap).
+V_KEY="${V_KEY:-}"
+if [ -z "$V_KEY" ] && [ -f "${V_RUN}/key" ]; then V_KEY="$(cat "${V_RUN}/key")"; fi
+V_SECRET="000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" # fixed test key
+
+# V_FAILS counts failed checks across a drive; v_finish exits on it.
+V_FAILS=0
+
+v_log() { printf '%s\n' "$*"; }
+
+v_fail() { printf 'FAIL: %s\n' "$*"; V_FAILS=$((V_FAILS + 1)); }
+
+# v_check <name> <expected> <actual>: exact match, printed either way.
+v_check() {
+  if [ "$2" = "$3" ]; then
+    printf 'PASS: %s (%s)\n' "$1" "$2"
+  else
+    printf 'FAIL: %s: want %s, got %s\n' "$1" "$2" "$3"
+    V_FAILS=$((V_FAILS + 1))
+  fi
+}
+
+# v_check_contains <name> <haystack> <needle>
+v_check_contains() {
+  case "$2" in
+    *"$3"*) printf 'PASS: %s\n' "$1" ;;
+    *) printf 'FAIL: %s: %s does not contain %s\n' "$1" "$2" "$3"; V_FAILS=$((V_FAILS + 1)) ;;
+  esac
+}
+
+v_finish() {
+  [ "$V_FAILS" -eq 0 ] || { printf 'drive failed: %d check(s)\n' "$V_FAILS"; return 1; }
+  return 0
+}
+
+# v_build: compile the binary into the run dir (launch step for a CLI too).
+v_build() {
+  mkdir -p "$V_RUN"
+  ( cd "$V_ROOT" && go build -o "$V_BIN" ./cmd/goga ) || return 1
+}
+
+# v_free_port: an unused loopback port.
+v_free_port() {
+  python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()'
+}
+
+# v_launch <name>: start an instance; sets V_ADDR, V_URL, V_INSTANCE, V_PID, V_DB.
+# The data dir starts empty, so this also proves migrations on a fresh DB.
+v_launch() {
+  V_INSTANCE="${V_RUN}/$1"
+  rm -rf "$V_INSTANCE"
+  mkdir -p "$V_INSTANCE"
+  V_DB="${V_INSTANCE}/goga.db"
+  V_ADDR="127.0.0.1:$(v_free_port)"
+  V_URL="http://${V_ADDR}"
+  GOGA_ADDR="$V_ADDR" GOGA_DB="$V_DB" GOGA_SECRET_KEY="$V_SECRET" \
+    GOGA_BOOTSTRAP_ADMIN=admin@example.com \
+    "$V_BIN" >"${V_INSTANCE}/goga.log" 2>&1 &
+  V_PID=$!
+  # Drives are separate processes: hand them the instance state.
+  export V_ADDR V_URL V_INSTANCE V_DB V_PID V_SECRET
+  # Ready = /healthz answers. Not a log line: a process can log "listening"
+  # before it accepts, and healthz is what clients actually depend on.
+  local deadline=$((SECONDS + 15))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if ! kill -0 "$V_PID" 2>/dev/null; then
+      v_log "goga exited during launch:"
+      cat "${V_INSTANCE}/goga.log"
+      return 1
+    fi
+    if [ "$(curl -s -o /dev/null -w '%{http_code}' "${V_URL}/healthz" 2>/dev/null)" = 200 ]; then
+      v_log "launched goga pid=$V_PID addr=$V_ADDR db=$V_DB"
+      return 0
+    fi
+    sleep 0.05
+  done
+  v_log "goga did not become ready in 15s:"
+  cat "${V_INSTANCE}/goga.log"
+  return 1
+}
+
+# v_doctor: read-only "is this instance worth driving" check. Prints PASS/FAIL
+# per item and returns non-zero if any fails. Run before the first drive and
+# after any failed drive.
+v_doctor() {
+  local bad=0 code owner
+  if kill -0 "$V_PID" 2>/dev/null; then v_log "doctor: process up (pid $V_PID)"; else v_log "doctor: FAIL process $V_PID is gone"; bad=1; fi
+  code="$(curl -s -o /dev/null -w '%{http_code}' "${V_URL}/healthz" 2>/dev/null)"
+  if [ "$code" = 200 ]; then v_log "doctor: /healthz 200"; else v_log "doctor: FAIL /healthz = ${code:-no answer}"; bad=1; fi
+  owner="$(ss -ltnp 2>/dev/null | grep ":${V_ADDR##*:} " | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1)"
+  if [ "$owner" = "$V_PID" ]; then v_log "doctor: port owned by us"; else v_log "doctor: FAIL port ${V_ADDR##*:} owner=${owner:-none}, want $V_PID"; bad=1; fi
+  if [ -f "$V_DB" ]; then v_log "doctor: database present ($(stat -c %s "$V_DB") bytes)"; else v_log "doctor: FAIL database missing at $V_DB"; bad=1; fi
+  return "$bad"
+}
+
+# v_stop: SIGTERM the instance we started, wait for it, never kill by name.
+v_stop() {
+  [ -n "${V_PID:-}" ] || return 0
+  if kill -0 "$V_PID" 2>/dev/null; then
+    kill -TERM "$V_PID" 2>/dev/null
+    local deadline=$((SECONDS + 10))
+    while kill -0 "$V_PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.05; done
+    kill -0 "$V_PID" 2>/dev/null && { v_log "doctor: FAIL instance ignored SIGTERM; killing pid $V_PID"; kill -KILL "$V_PID"; }
+  fi
+  wait "$V_PID" 2>/dev/null
+  v_log "stopped goga pid=$V_PID"
+  V_PID=""
+}
+
+# v_ev <run>/<feature>: create and print the evidence directory for one drive.
+# Evidence lives outside the instance dir, so teardown never removes it.
+v_ev() {
+  local p="${V_EVIDENCE}/$1"
+  mkdir -p "$p"
+  printf '%s' "$p"
+}
+
+# v_bootstrap: mint the first admin key on a fresh DB; sets V_KEY.
+v_bootstrap() {
+  local body
+  body="$(curl -s -X POST "${V_URL}/admin/api/bootstrap")"
+  V_KEY="$(printf '%s' "$body" | jq -r '.api_key // empty')"
+  [ -n "$V_KEY" ] || { v_log "bootstrap failed: $body"; return 1; }
+  v_log "bootstrap admin key prefix ${V_KEY:0:12}"
+}
+
+# v_api <method> <path> [json]: authenticated console call; body on stdout.
+v_api() {
+  local method="$1" path="$2" data="${3:-}"
+  if [ -n "$data" ]; then
+    curl -s -X "$method" "${V_URL}/admin/api${path}" \
+      -H "Authorization: Bearer ${V_KEY}" -H 'Content-Type: application/json' -d "$data"
+  else
+    curl -s -X "$method" "${V_URL}/admin/api${path}" -H "Authorization: Bearer ${V_KEY}"
+  fi
+}
+
+# v_code <method> <path> [json] [auth]: HTTP status of a proxy/console call.
+v_code() {
+  local method="$1" path="$2" data="${3:-}" auth="${4:-yes}" host
+  host="${V_URL}${path}"
+  if [ -n "$data" ]; then
+    if [ "$auth" = yes ]; then
+      curl -s -o /dev/null -w '%{http_code}' -X "$method" "$host" -H "Authorization: Bearer ${V_KEY:-none}" -H 'Content-Type: application/json' -d "$data"
+    else
+      curl -s -o /dev/null -w '%{http_code}' -X "$method" "$host" -H 'Content-Type: application/json' -d "$data"
+    fi
+  else
+    curl -s -o /dev/null -w '%{http_code}' -X "$method" "$host"
+  fi
+}
+
+# v_stub_provider <port>: an OpenAI-compatible stub provider (non-stream and
+# stream), from stub-provider.py. This stands in for the external provider,
+# the production boundary the gateway talks to.
+v_stub_provider() {
+  local port="$1"
+  mkdir -p "$V_RUN"
+  python3 "$V_ROOT/.verify/stub-provider.py" "$port" >"${V_RUN}/stub-$port.log" 2>&1 &
+  V_STUB_PID=$!
+  local deadline=$((SECONDS + 10))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if ss -ltn 2>/dev/null | grep -q "127.0.0.1:${port} "; then
+      V_STUB_PORT="$port"
+      export V_STUB_PORT
+      return 0
+    fi
+    sleep 0.05
+  done
+  v_log "stub provider did not start on $port"
+  return 1
+}
+
+# v_stop_stub: stop only the stub we started.
+v_stop_stub() {
+  [ -n "${V_STUB_PID:-}" ] || return 0
+  kill "$V_STUB_PID" 2>/dev/null
+  wait "$V_STUB_PID" 2>/dev/null
+  V_STUB_PID=""
+}
