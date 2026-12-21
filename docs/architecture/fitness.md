@@ -1,0 +1,65 @@
+# Fitness functions — Goga
+
+Runner: `scripts/arch-check.sh` (R*), `scripts/contract-check.sh` (C*), `scripts/data-check.sh` (D*). Semua scan statis/deterministik, tanpa jaringan; R5 aktif otomatis saat `go.mod` ada. CI: `.github/workflows/ci.yml` (push + PR, `timeout-minutes: 10`; total runtime scan < 5 s; job gagal = merge terblokir via required status check).
+
+## Rule table
+
+| Rule id | Rule | Source artifact | Mechanism | Runs | Failure means |
+|---|---|---|---|---|---|
+| R0 | Tidak ada package junk-drawer (`utils/common/helpers/misc/lib/shared`) | [building-blocks.md](building-blocks.md) | Import scan (directori) | arch-check, tiap push | Seseorang membuat tempat sampah dependensi; hapus/pindahkan ke module pemilik domain |
+| R1 | Fiber hanya boleh di `cmd/`, `internal/proxy`, `internal/console` | [building-blocks.md](building-blocks.md) | Import scan | arch-check, tiap push | Framework bocor ke core boundary; pemilik module yang meng-import memindahkannya ke adapter |
+| R2 | `internal/platform` + `database/sql` + driver SQLite hanya di data owner (`access`, `registry`, `usagelog`, `cmd`) | [building-blocks.md](building-blocks.md), ADR-1 | Import scan | arch-check, tiap push | Module non-pemilik menyentuh DB; melanggar satu-tabel-satu-penulis; pemilik module harus lewat boundary pemilik tabel |
+| R3 | Ban peer-import antar core module; `proxy`/`console` hanya di-import `cmd` | [building-blocks.md](building-blocks.md) | Import scan | arch-check, tiap push | Dependensi lintas boundary terbalik/silang; arah dependensi dibetulkan oleh pembuat edge baru |
+| R4 | `pkg/openaiapi` tidak meng-import package internal atau fiber | [building-blocks.md](building-blocks.md), ADR-4 | Import scan | arch-check, tiap push | Published language ternoda framework/detail internal; kontrak wire jadi tidak stabil |
+| R5 | Tidak ada import cycle / compile error | [building-blocks.md](building-blocks.md) | `go list ./...` | arch-check, tiap push (saat go.mod ada) | Satu boundary salah letak; pemilik module memindah kode/kontrak |
+| C1 | Tiap operasi di contracts.md punya 7 field (Intent…Volume) | [contracts.md](contracts.md) | Static scan (markdown + jq) | contract-check, tiap push | Operasi baru tidak lengkap; pengedit contracts.md melengkapi sebelum merge |
+| C2 | Amplop error tunggal: `code/type/message/request_id`, tanpa `stack` | [contracts.md](contracts.md), ADR-4 | Static scan (jq) | contract-check, tiap push | Bentuk error kedua bermunculan; satukan ke amplop + kode mesin |
+| C3 | Secret (`api_key` penuh, `secret`, `authorization`) tidak pernah di response provider atau baris log | [contracts.md](contracts.md), [data.md](data.md) | Static scan (jq) | contract-check, tiap push | Kebocoran key; pengedit example memakai `api_key_prefix` dan menghapus field secret |
+| C4 | Contoh response valid terhadap bentuk kontrak — rename field di producer membuat check gagal | [contracts.md](contracts.md), ADR-4 | Contract test (jq terhadap contoh) | contract-check, tiap push | Field di-rename/di-tipis-kan; pembuat perubahan menaikkan versi path atau membatalkan |
+| D1 | Invariant data ditolak DB: unique `key_hash`, `error_code=''` ⇔ status 200, `connection_id` ⇒ `provider_id` | [data.md](data.md), [schema.sql](schema.sql) | Schema check (negatif insert) | data-check, tiap push | CHECK/UNIQUE hilang atau longgar di migrasi; penulis migrasi memulihkan constraint |
+| D2 | Purge hanya menghapus log lebih tua dari retensi 1 hari, batch ≤ 500 | [data.md](data.md), ADR-5 | Schema check (rehearsal purge) | data-check, tiap push | Kalkulasi cutoff salah — data < 24 jam terhapus; pekerja purge dibetulkan |
+| D3 | Rollback restore `.bak` mengembalikan data; re-apply migrasi idempoten | [data.md](data.md), ADR-1 | Schema check (rehearsal restore) | data-check, tiap push | Jalur pulih rusak (migrasi tidak idempoten / backup salah); penulis migrasi merehearse ulang |
+
+## Coverage
+
+| Rule | Checked | If not, why | Reviewed by |
+|---|---|---|---|
+| QA-1 overhead p99 ≤ 50 ms, median ≤ 10 ms ([quality-attributes.md](quality-attributes.md) skenario 1) | Tidak — butuh binary jalan + provider stub | Belum ada implementasi; load test k6/vegeta ditambahkan bersama slice proxy pertama, dijalankan di CI rilis | Pemilik repo |
+| QA-4 RSS ≤ 256 MB beban penuh (skenario 4) | Tidak — butuh binary + profil beban | Idem; diukur dari benchmark skenario 1 | Pemilik repo |
+| ADR-4: caller lama tetap bekerja pada perubahan additive | Sebagian — C4 menjaga contoh; test kontrak runtime menyusul | Belum ada kode producer/consumer; test kontrak Go dibuat saat `pkg/openaiapi` berisi tipe | Pemilik repo |
+| ADR-2: kebijakan hash/expiry benar (integration) | Tidak — butuh modul Access | Test Access dengan clock palsu dibuat saat implementasi modul | Pemilik repo |
+| Purge worker berjalan tiap menit di runtime (bukan hanya benar) | Tidak — butuh runtime | Metric/log heartbeat worker; dicek saat Usage Log diimplementasi | Pemilik repo |
+
+Aturan yang tidak bisa diamati dari kode/skema dibiarkan sebagai review step, bukan check palsu yang selalu hijau.
+
+## Bukti bisa gagal (deliberate violation, 2026-12-21)
+
+`arch-check` — sisip `internal/access/bad.go` (import fiber) + `internal/proxy/bad.go` (import platform):
+
+```
+FAIL: fiber import outside cmd/proxy/console: ./internal/access/bad.go
+FAIL: platform import outside data owners: ./internal/proxy/bad.go
+rc=1
+```
+
+`contract-check` — salinan contracts.md dengan `prompt_tokens` di-rename `input_tokens`:
+
+```
+FAIL: log row block missing required fields
+FAIL: chat.completion block missing required fields (id/created/model/choices/usage.prompt_tokens/usage.completion_tokens/usage.total_tokens)
+rc=1
+```
+
+`data-check` — insert `status=200` + `error_code='internal_error'` ke DB hasil apply schema.sql:
+
+```
+### NEG data-check: schema CHECK rejected bad row -> CHECK constraint failed: (error_code = '') = (status = 200)
+```
+
+Semua pelanggaran sengaja di-revert setelah capture; tree kini hijau (`arch-check: OK`, `contract-check: OK (17 JSON blocks, 8 operations)`, `data-check: OK`).
+
+## Arti kegagalan dan pemilik perbaikan
+
+- `arch-check` FAIL → siapa pun yang menyentuh import: perbaiki di commit itu sendiri (aturan berlaku tiap push, tidak ada bypass tanpa ADR baru).
+- `contract-check` FAIL → pengedit `contracts.md` atau producer JSON: lengkapi 7 field / kembalikan bentuk / buka path baru per ADR-4.
+- `data-check` FAIL → penulis perubahan `schema.sql`/`data.md`: constraint tidak boleh dilonggarkan; buat ADR + migrasi expand/contract bila aturan memang berubah.

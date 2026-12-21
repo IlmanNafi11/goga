@@ -1,0 +1,13 @@
+# build output
+/goga
+/goga.exe
+/dist/
+# local databases and keys
+*.db
+*.db-wal
+*.db-shm
+*.db.bak-*
+*.key
+# env and secrets
+.env
+.env.local
