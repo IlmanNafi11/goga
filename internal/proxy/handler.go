@@ -100,6 +100,9 @@ type requestState struct {
 	prompt     int
 	completion int
 	hasUsage   bool
+	// latencyOverride pins LatencyMS to the sentinel 0 (mid-stream SSE error:
+	// first byte was sent, so wall time is not the request latency).
+	latencyOverride bool
 }
 
 // Handler serves the completions endpoint. Anything else is unsupported.
@@ -271,44 +274,6 @@ func (p *Proxy) forwardNonStream(c fiber.Ctx, st *requestState, body []byte, con
 	return c.Send(last.body)
 }
 
-// forwardStream is the buffered stream relay of U5: it forwards an SSE
-// response correctly (failover still applies before the first byte). U6
-// replaces the buffering with a true passthrough and mid-stream error events.
-func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, conns []registry.Connection) error {
-	var last upstreamResult
-	for _, conn := range p.fo.order(conns) {
-		if st.attempts >= maxAttempts {
-			break
-		}
-		last = p.attempt(c, st, body, conn)
-		if retryable(last.status, last.err) {
-			continue
-		}
-		break
-	}
-	if last.err != nil || retryable(last.status, nil) || last.status == 0 {
-		st.status, st.errCode = 502, string(openaiapi.CodeProviderUnavailable)
-		p.submitLog(st)
-		return writeError(c, st.id, openaiapi.CodeProviderUnavailable, "semua connection provider gagal; coba lagi dengan backoff")
-	}
-	st.status = last.status
-	if last.status != 200 {
-		st.errCode = codeForStatus(last.status)
-		p.submitLog(st)
-		c.Status(last.status)
-		return c.Send(last.body)
-	}
-	// Buffered relay: the whole SSE body arrives in one write.
-	if u, ok := parseUsage(last.body); ok {
-		st.prompt, st.completion, st.hasUsage = u.PromptTokens, u.CompletionTokens, true
-	}
-	p.submitLog(st)
-	c.Set("Content-Type", "text/event-stream")
-	c.Set("Cache-Control", "no-cache")
-	c.Status(200)
-	return c.Send(last.body)
-}
-
 // codeForStatus maps an upstream HTTP status passed to the client onto the
 // closed machine-code list (request_log requires non-empty for non-200).
 func codeForStatus(status int) string {
@@ -348,10 +313,11 @@ func (p *Proxy) submitLog(st *requestState) {
 	if st.status != 200 && st.errCode == "" {
 		st.errCode = codeForStatus(st.status)
 	}
-	if st.status == 200 {
-		st.errCode = ""
+	// A 200 normally has no error code, but a mid-stream SSE error keeps it
+	// (contract O4: status 200 + error_code, latency sentinel 0).
+	if !st.latencyOverride {
+		st.latencyMS = int(time.Since(st.started).Milliseconds())
 	}
-	st.latencyMS = int(time.Since(st.started).Milliseconds())
 	ev := usagelog.LogEvent{
 		RequestID:        st.id,
 		UserID:           st.principal.UserID,

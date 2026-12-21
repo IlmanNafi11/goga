@@ -1,0 +1,192 @@
+package proxy
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gofiber/fiber/v3"
+
+	"goga/internal/registry"
+	"goga/pkg/openaiapi"
+)
+
+// sseBuf is the read buffer per upstream chunk; small so bytes leave as soon
+// as the provider flushes them (rank 1: streaming must never be buffered whole).
+const sseBuf = 4 << 10
+
+// forwardStream relays an SSE completion as a true passthrough: each provider
+// chunk is written to the client and flushed before the next is read. Failover
+// is allowed only before the first byte. After the first byte, an upstream
+// error becomes one SSE error event with the contract envelope, then
+// data: [DONE]; the log row keeps status 200 with error_code set and the
+// latency sentinel 0.
+//
+// The log row is submitted from inside the stream writer, when the stream has
+// actually ended: fasthttp serves the body after the handler returns, so the
+// handler cannot wait for the outcome without delaying the response.
+func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, conns []registry.Connection) error {
+	// Idle timeout: cancel the upstream request when no chunk arrives for
+	// p.idleTimeout. Reset on every line read.
+	ctx, cancel := context.WithCancel(c.Context())
+	timer := time.AfterFunc(p.idleTimeout, cancel)
+
+	resp, ok := p.openStream(ctx, c, st, body, conns)
+	if !ok {
+		timer.Stop()
+		cancel()
+		return nil // error response already written and logged
+	}
+
+	c.Set("Content-Type", "text/event-stream")
+	c.Set("Cache-Control", "no-cache")
+	c.Set("Connection", "keep-alive")
+	c.Set("X-Accel-Buffering", "no")
+	c.Status(http.StatusOK)
+
+	streamErr := c.SendStreamWriter(func(w *bufio.Writer) {
+		defer timer.Stop()
+		defer cancel()
+		defer resp.Body.Close()
+
+		firstByteSent := false
+		wroteDone := false
+		var finalErr error
+		var usage openaiapi.Usage
+		var hasUsage bool
+
+		reader := bufio.NewReaderSize(resp.Body, sseBuf)
+		for {
+			line, err := reader.ReadBytes('\n')
+			timer.Reset(p.idleTimeout)
+			if len(line) > 0 {
+				if u, ok := usageFromEvent(line); ok {
+					usage, hasUsage = u, true
+				}
+				if bytes.Contains(line, []byte("[DONE]")) {
+					wroteDone = true
+				}
+				if _, werr := w.Write(line); werr != nil {
+					finalErr = werr
+					break
+				}
+				if werr := w.Flush(); werr != nil {
+					finalErr = werr
+					break
+				}
+				firstByteSent = true
+			}
+			if err != nil {
+				if err != io.EOF {
+					finalErr = err
+				}
+				break
+			}
+		}
+
+		if finalErr != nil && firstByteSent {
+			// Mid-stream: tell the client in-band, keep status 200.
+			env := openaiapi.NewError(st.id, openaiapi.CodeProviderUnavailable, "stream provider terputus")
+			ev, _ := json.Marshal(env)
+			fmt.Fprintf(w, "data: %s\n\n", ev)
+			if !wroteDone {
+				io.WriteString(w, "data: [DONE]\n\n")
+			}
+			_ = w.Flush()
+		}
+
+		st.status = http.StatusOK
+		if finalErr != nil {
+			st.errCode = string(openaiapi.CodeProviderUnavailable)
+			if firstByteSent {
+				st.latencyOverride = true // sentinel 0
+			}
+		}
+		if hasUsage {
+			st.prompt, st.completion, st.hasUsage = usage.PromptTokens, usage.CompletionTokens, true
+		}
+		p.submitLog(st)
+	})
+	return streamErr
+}
+
+// openStream performs the pre-first-byte phase: selection and failover over
+// retryable upstream responses (connect error, 401, 429, 5xx). A
+// non-retryable non-200 is relayed as-is. ok=false means the response was
+// already written and logged.
+func (p *Proxy) openStream(ctx context.Context, c fiber.Ctx, st *requestState, body []byte, conns []registry.Connection) (*http.Response, bool) {
+	for _, conn := range p.fo.order(conns) {
+		if st.attempts >= maxAttempts {
+			break
+		}
+		resp, err := p.streamAttempt(ctx, c, st, body, conn)
+		if err != nil {
+			continue
+		}
+		if retryable(resp.StatusCode, nil) {
+			resp.Body.Close()
+			continue
+		}
+		return resp, true
+	}
+	st.status, st.errCode = 502, string(openaiapi.CodeProviderUnavailable)
+	p.submitLog(st)
+	writeError(c, st.id, openaiapi.CodeProviderUnavailable, "semua connection provider gagal; coba lagi dengan backoff")
+	return nil, false
+}
+
+// streamAttempt sends the request and returns the open upstream response
+// (body still unread) or a transport error.
+func (p *Proxy) streamAttempt(ctx context.Context, c fiber.Ctx, st *requestState, body []byte, conn registry.Connection) (*http.Response, error) {
+	st.attempts++
+	st.conn = &conn
+	url := strings.TrimRight(conn.BaseURL, "/") + "/chat/completions"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+conn.Secret)
+	req.Header.Set("Content-Type", "application/json")
+	if ua := c.Get("User-Agent"); ua != "" {
+		req.Header.Set("User-Agent", ua)
+	}
+	req.Header.Set("X-Request-Id", st.id)
+	req.Header.Set("Accept", "text/event-stream")
+
+	resp, err := p.client.Do(req)
+	if err != nil {
+		p.fo.fail(conn.ID)
+		return nil, err
+	}
+	if retryable(resp.StatusCode, nil) {
+		p.fo.fail(conn.ID)
+	} else {
+		p.fo.succeed(conn.ID)
+	}
+	return resp, nil
+}
+
+// usageFromEvent extracts usage from one SSE data line when present.
+func usageFromEvent(line []byte) (openaiapi.Usage, bool) {
+	payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+	if !ok {
+		return openaiapi.Usage{}, false
+	}
+	payload = bytes.TrimSpace(payload)
+	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+		return openaiapi.Usage{}, false
+	}
+	var v struct {
+		Usage *openaiapi.Usage `json:"usage"`
+	}
+	if err := json.Unmarshal(payload, &v); err != nil || v.Usage == nil {
+		return openaiapi.Usage{}, false
+	}
+	return *v.Usage, true
+}

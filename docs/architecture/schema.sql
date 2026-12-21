@@ -76,7 +76,7 @@ CREATE TABLE IF NOT EXISTS request_log (
   latency_ms        INTEGER NOT NULL CHECK (latency_ms >= 0),
   user_agent        TEXT,                       -- NULL: client tidak mengirim User-Agent
   started_at        TEXT    NOT NULL,
-  CHECK ((error_code = '') = (status = 200)),  -- error_code '' <=> sukses (status 200), dua arah
+  CHECK (status = 200 OR error_code <> ''),  -- non-200 wajib punya error_code; 200 boleh ber-error_code hanya untuk error mid-stream SSE
   CHECK (connection_id IS NULL OR provider_id IS NOT NULL)
 );
 

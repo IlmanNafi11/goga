@@ -76,9 +76,14 @@ check("one log row per request_id (PK idempotency)", n == 1)
 expect_integrity(conn,
     "INSERT INTO api_keys (user_id,key_hash,key_prefix,status,expires_at,revoked_at,created_at) VALUES (1,?,'sk-goga-dup','active','2026-12-31T00:00:00Z',NULL,?)",
     ("a" * 64, now), "duplicate key_hash rejected by UNIQUE")
+# 200 + error_code is legal (mid-stream SSE error keeps status 200); a
+# non-200 without a code is not.
+conn.execute(LOG, ("req_STREAM_ERR", 1, 1, 1, 1, "/v1/chat/completions", "m", 200, "provider_unavailable", 1, None, None, 0, None, now))
+conn.commit()
+check("status=200 with error_code allowed (mid-stream SSE error)", True)
 expect_integrity(conn, LOG,
-    ("req_BAD1", 1, 1, 1, None, "/v1/chat/completions", "m", 200, "internal_error", 1, 1, 1, 1, None, now),
-    "status=200 with error_code<>'' rejected by CHECK")
+    ("req_BAD1", 1, 1, 1, None, "/v1/chat/completions", "m", 502, "", 1, 1, 1, 1, None, now),
+    "non-200 without error_code rejected by CHECK")
 expect_integrity(conn, LOG,
     ("req_BAD2", 1, 1, None, 1, "/v1/chat/completions", "m", 502, "provider_unavailable", 1, 1, 1, 1, None, now),
     "connection_id set without provider_id rejected by CHECK")
@@ -90,7 +95,7 @@ deleted = conn.execute(
     "(SELECT request_id FROM request_log WHERE started_at < ? LIMIT 500)", (cutoff,)).rowcount
 conn.commit()
 left = conn.execute("SELECT COUNT(*) FROM request_log").fetchone()[0]
-check("purge removed only rows older than 1 day", deleted == 1 and left == 1,
+check("purge removed only rows older than 1 day", deleted == 1 and left == 2,
       f"deleted={deleted} left={left}")
 
 # --- rollback rehearsal: backup -> destroy -> restore ---
