@@ -1,0 +1,247 @@
+package registry
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"goga/internal/platform"
+)
+
+var testKey = bytes.Repeat([]byte{7}, 32)
+
+func newStore(t *testing.T) *Store {
+	t.Helper()
+	db, err := platform.Open(platform.Config{Path: filepath.Join(t.TempDir(), "goga.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	s, err := New(db, testKey)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return s
+}
+
+func mustProvider(t *testing.T, s *Store, name string, conns ...ConnectionInput) ProviderView {
+	t.Helper()
+	p, err := s.SaveProvider(context.Background(), 0, name, "https://api.example.com/v1", conns)
+	if err != nil {
+		t.Fatalf("SaveProvider(%s): %v", name, err)
+	}
+	return p
+}
+
+func conn(key string) ConnectionInput { return ConnectionInput{APIKey: key, Enabled: true} }
+
+// Secrets are never plaintext in the DB, and never returned by a response view.
+func TestSaveProviderEncryptsSecret(t *testing.T) {
+	s := newStore(t)
+	secret := "sk-or-v1-super-secret-value"
+	p := mustProvider(t, s, "openrouter", conn(secret))
+
+	if len(p.Connections) != 1 {
+		t.Fatalf("connections = %d, want 1", len(p.Connections))
+	}
+	if p.Connections[0].APIKeyPrefix == "" || strings.Contains(p.Connections[0].APIKeyPrefix, secret) {
+		t.Fatalf("view leaks secret: %+v", p.Connections[0])
+	}
+
+	var blob []byte
+	if err := s.db.QueryRow(`SELECT secret_enc FROM connections WHERE id = ?`, p.Connections[0].ID).Scan(&blob); err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(blob, []byte(secret)) || bytes.HasPrefix(blob, []byte("sk-")) {
+		t.Fatalf("secret stored as plaintext")
+	}
+	if len(blob) <= len(secret) {
+		t.Fatalf("ciphertext %d bytes not longer than plaintext (nonce+tag expected)", len(blob))
+	}
+}
+
+// Snapshot decrypts for forwarding and carries a generation that rises on Invalidate.
+func TestSnapshotGeneration(t *testing.T) {
+	s := newStore(t)
+	mustProvider(t, s, "p1", conn("sk-a-123456789"))
+
+	snap, gen := s.Snapshot()
+	if len(snap) != 1 || snap[0].Secret != "sk-a-123456789" {
+		t.Fatalf("snapshot = %+v, want decrypted secret", snap)
+	}
+	if !snap[0].Enabled || snap[0].ProviderID == 0 || snap[0].BaseURL == "" {
+		t.Fatalf("snapshot fields incomplete: %+v", snap[0])
+	}
+	if gen == 0 {
+		t.Fatalf("generation 0")
+	}
+
+	s.Invalidate()
+	_, gen2 := s.Snapshot()
+	if gen2 <= gen {
+		t.Fatalf("generation did not rise: %d -> %d", gen, gen2)
+	}
+}
+
+// Disabled providers or connections never reach the proxy.
+func TestSnapshotSkipsDisabled(t *testing.T) {
+	s := newStore(t)
+	p := mustProvider(t, s, "p1", conn("sk-a-123456789"), ConnectionInput{APIKey: "sk-b-123456789", Enabled: false})
+	if _, err := s.SaveProvider(context.Background(), p.ID, "p1", "https://api.example.com/v1",
+		[]ConnectionInput{{ID: p.Connections[0].ID, Enabled: true}, {ID: p.Connections[1].ID, Enabled: false}}); err != nil {
+		t.Fatal(err)
+	}
+	if snap, _ := s.Snapshot(); len(snap) != 1 {
+		t.Fatalf("snapshot = %d connections, want 1 (disabled skipped)", len(snap))
+	}
+	if _, err := s.db.Exec(`UPDATE providers SET enabled = 0`); err != nil {
+		t.Fatal(err)
+	}
+	s.Invalidate()
+	if snap, _ := s.Snapshot(); len(snap) != 0 {
+		t.Fatalf("snapshot = %d, want 0 with provider disabled", len(snap))
+	}
+}
+
+// Provider names are unique case-insensitively -> conflict (409).
+func TestProviderNameUniqueNOCASE(t *testing.T) {
+	s := newStore(t)
+	mustProvider(t, s, "OpenRouter", conn("sk-a-123456789"))
+	_, err := s.SaveProvider(context.Background(), 0, "openrouter", "https://x.example.com/v1", []ConnectionInput{conn("sk-b-123456789")})
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate NOCASE name: %v, want ErrConflict", err)
+	}
+}
+
+// Updating an existing connection with an empty api_key keeps the secret
+// (the UI never pre-fills it).
+func TestUpdateKeepsSecretWhenKeyEmpty(t *testing.T) {
+	s := newStore(t)
+	p := mustProvider(t, s, "p1", conn("sk-keep-123456789"))
+	id := p.Connections[0].ID
+	if _, err := s.SaveProvider(context.Background(), p.ID, "p1", "https://api.example.com/v1",
+		[]ConnectionInput{{ID: id, Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := s.Snapshot()
+	if len(snap) != 1 || snap[0].Secret != "sk-keep-123456789" {
+		t.Fatalf("secret lost on empty-key update: %+v", snap)
+	}
+
+	var fp1, fp2 string
+	if err := s.db.QueryRow(`SELECT secret_fingerprint FROM connections WHERE id = ?`, id).Scan(&fp1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SaveProvider(context.Background(), p.ID, "p1", "https://api.example.com/v1",
+		[]ConnectionInput{{ID: id, APIKey: "sk-new-123456789", Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT secret_fingerprint FROM connections WHERE id = ?`, id).Scan(&fp2); err != nil {
+		t.Fatal(err)
+	}
+	if fp1 == fp2 {
+		t.Fatalf("fingerprint unchanged after new key")
+	}
+}
+
+// A reload that fails keeps serving the last valid snapshot (data.md).
+func TestSnapshotKeepsLastOnReloadError(t *testing.T) {
+	s := newStore(t)
+	mustProvider(t, s, "p1", conn("sk-good-123456789"))
+	if snap, _ := s.Snapshot(); len(snap) != 1 {
+		t.Fatalf("warm snapshot = %d", len(snap))
+	}
+	// Make decryption fail: corrupt the stored ciphertext, then invalidate.
+	if _, err := s.db.Exec(`UPDATE connections SET secret_enc = X'00'`); err != nil {
+		t.Fatal(err)
+	}
+	s.Invalidate()
+	snap, gen := s.Snapshot()
+	if len(snap) != 1 || snap[0].Secret != "sk-good-123456789" {
+		t.Fatalf("failed reload dropped the last good snapshot: %+v (gen %d)", snap, gen)
+	}
+	if s.LastReloadError() == nil {
+		t.Fatalf("reload error not recorded")
+	}
+}
+
+// Concurrent Invalidate+Snapshot runs under the race detector without
+// duplicate reloads corrupting state (single-flight).
+func TestSnapshotSingleFlightConcurrent(t *testing.T) {
+	s := newStore(t)
+	mustProvider(t, s, "p1", conn("sk-a-123456789"))
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Add(2)
+		go func() { defer wg.Done(); s.Invalidate() }()
+		go func() {
+			defer wg.Done()
+			if snap, _ := s.Snapshot(); len(snap) != 1 {
+				t.Errorf("snapshot during concurrent reload = %d", len(snap))
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestValidation(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	cases := []struct {
+		name, pname, baseURL string
+		conns                []ConnectionInput
+		want                 error
+	}{
+		{"bad scheme", "p", "ftp://x", []ConnectionInput{conn("sk-a-123456789")}, ErrValidation},
+		{"no connections", "p", "https://x/v1", nil, ErrValidation},
+		{"new connection without key", "p", "https://x/v1", []ConnectionInput{{Enabled: true}}, ErrValidation},
+		{"empty name", "", "https://x/v1", []ConnectionInput{conn("sk-a-123456789")}, ErrValidation},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if _, err := s.SaveProvider(ctx, 0, c.pname, c.baseURL, c.conns); !errors.Is(err, c.want) {
+				t.Fatalf("err = %v, want %v", err, c.want)
+			}
+		})
+	}
+	// localhost http is allowed (schema CHECK).
+	if _, err := s.SaveProvider(ctx, 0, "local", "http://localhost:8080/v1", []ConnectionInput{conn("sk-a-123456789")}); err != nil {
+		t.Fatalf("localhost http rejected: %v", err)
+	}
+}
+
+func TestNewRejectsBadKey(t *testing.T) {
+	db, err := platform.Open(platform.Config{Path: filepath.Join(t.TempDir(), "goga.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := New(db, []byte("short")); !errors.Is(err, ErrBadMasterKey) {
+		t.Fatalf("short key: %v, want ErrBadMasterKey", err)
+	}
+}
+
+// Duplicate secret in one provider is rejected by the DB unique fingerprint.
+func TestDuplicateSecretInProvider(t *testing.T) {
+	s := newStore(t)
+	_, err := s.SaveProvider(context.Background(), 0, "p", "https://x.example.com/v1",
+		[]ConnectionInput{conn("sk-dup-123456789"), conn("sk-dup-123456789")})
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate secret: %v, want ErrConflict", err)
+	}
+}
+
+// Reload is bounded: a slow reload gives up at the timeout and keeps the snapshot.
+func TestReloadTimeout(t *testing.T) {
+	s := newStore(t)
+	s.reloadTimeout = time.Nanosecond
+	mustProvider(t, s, "p1", conn("sk-a-123456789"))
+	if _, _ = s.Snapshot(); s.LastReloadError() == nil {
+		t.Fatalf("expected timeout error recorded")
+	}
+}
