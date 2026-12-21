@@ -5,6 +5,7 @@
 package platform
 
 import (
+	"context"
 	"database/sql"
 	_ "embed"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -24,7 +26,27 @@ var schemaSQL string
 // Keep internal/platform/schema.sql byte-identical to docs/architecture/schema.sql
 // (TestSchemaMatchesDesign); a change there bumps this constant and ships as a
 // new migration step, never as an edit of an applied one.
-const schemaVersion = 1
+const schemaVersion = 2
+
+// SeedAdmin is called once after Open by the composition root: it seeds the
+// first admin row from GOGA_BOOTSTRAP_ADMIN (email only). Idempotent: an
+// existing row is never touched; a seeded row starts with
+// must_change_password=1 and no password (first login sets it, ADR-6).
+// It issues nothing — no API key, no credential.
+func (d *DB) SeedAdmin(ctx context.Context, email string) error {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return errors.New("platform: seed admin email is required")
+	}
+	ts := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	if _, err := d.ExecContext(ctx,
+		`INSERT INTO admins(email, must_change_password, created_at, updated_at)
+		 VALUES(?, 1, ?, ?) ON CONFLICT(email) DO NOTHING`,
+		email, ts, ts); err != nil {
+		return fmt.Errorf("platform: seed admin: %w", err)
+	}
+	return nil
+}
 
 // ErrNoRows is sql.ErrNoRows, re-exported so data owners can classify a
 // missing row without importing database/sql themselves (arch-check R2).
@@ -118,15 +140,77 @@ func (d *DB) migrate() error {
 			return err
 		}
 	}
-	if _, err := d.Exec(schemaSQL); err != nil {
-		return fmt.Errorf("platform: apply schema v%d: %w", schemaVersion, err)
+	for _, step := range []struct {
+		version int
+		name    string
+		run     func() error
+	}{
+		{1, "v1-initial", func() error {
+			_, err := d.Exec(schemaSQL)
+			return err
+		}},
+		{2, "v2-admin-local-auth", d.migrateV1toV2},
+	} {
+		if step.version < schemaVersion || step.version == schemaVersion {
+			if applied, err := d.versionApplied(step.version); err == nil && applied {
+				continue
+			}
+			if err := step.run(); err != nil {
+				return fmt.Errorf("platform: apply schema v%d: %w", step.version, err)
+			}
+			if _, err := d.Exec(
+				`INSERT INTO schema_migrations(version, name, applied_at) SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = ?)`,
+				step.version, step.name, time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), step.version,
+			); err != nil {
+				return fmt.Errorf("platform: record schema v%d: %w", step.version, err)
+			}
+		}
 	}
-	_, err = d.Exec(
-		`INSERT INTO schema_migrations(version, name, applied_at) SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = ?)`,
-		schemaVersion, "v1-initial", time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), schemaVersion,
-	)
-	if err != nil {
-		return fmt.Errorf("platform: record schema v%d: %w", schemaVersion, err)
+	return nil
+}
+
+// migrateV1toV2 rebuilds `users` without auth0_sub and reshapes `admins`
+// (data.md migration v1→v2). FKs are dropped for the swap and re-armed after,
+// so the old rows keep pointing at the new tables.
+func (d *DB) migrateV1toV2() error {
+	steps := []string{
+		`PRAGMA foreign_keys=OFF`,
+		`BEGIN IMMEDIATE`,
+		`CREATE TABLE users_v2 (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  email      TEXT    NOT NULL UNIQUE CHECK (email = lower(email)),
+  name       TEXT,
+  is_active  INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1)),
+  created_at TEXT    NOT NULL,
+  updated_at TEXT    NOT NULL
+)`,
+		`INSERT INTO users_v2(id, email, name, is_active, created_at, updated_at)
+		 SELECT id, email, name, is_active, created_at, updated_at FROM users`,
+		`DROP TABLE users`,
+		`ALTER TABLE users_v2 RENAME TO users`,
+		`CREATE TABLE admins_v2 (
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  email                TEXT    NOT NULL UNIQUE CHECK (email = lower(email)),
+  password_hash        TEXT,
+  must_change_password INTEGER NOT NULL DEFAULT 1 CHECK (must_change_password IN (0,1)),
+  auth0_sub            TEXT UNIQUE,
+  created_at           TEXT    NOT NULL,
+  updated_at           TEXT    NOT NULL,
+  CHECK (password_hash IS NULL OR password_hash LIKE '$2%')
+)`,
+		`INSERT INTO admins_v2(email, auth0_sub, must_change_password, created_at, updated_at)
+		 SELECT lower(email), auth0_sub, 1, created_at, strftime('%Y-%m-%dT%H:%M:%S.000Z','now') FROM admins`,
+		`DROP TABLE admins`,
+		`ALTER TABLE admins_v2 RENAME TO admins`,
+		`COMMIT`,
+		`PRAGMA foreign_keys=ON`,
+	}
+	for _, s := range steps {
+		if _, err := d.Exec(s); err != nil {
+			_, _ = d.Exec(`ROLLBACK`)
+			_, _ = d.Exec(`PRAGMA foreign_keys=ON`)
+			return err
+		}
 	}
 	return nil
 }

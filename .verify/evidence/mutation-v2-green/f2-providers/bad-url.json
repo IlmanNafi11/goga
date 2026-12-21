@@ -1,0 +1,1 @@
+{"error":{"message":"registry: validation failed: base_url must be https:// or http://localhost","type":"invalid_request_error","code":"validation_failed","param":null,"request_id":"req_06H9GR5NK6SVBZTNQXZ98195D8"}}

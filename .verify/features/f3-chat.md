@@ -19,11 +19,13 @@ What a coding client (opencode, codex, ...) actually uses.
 ## How to get to it (user POV)
 
 Point an OpenAI-compatible client's base URL at `http://127.0.0.1:<port>/v1`
-with a Goga key as the API key, and send a chat request.
+with a Goga **user-issued** API key (`sk-goga-…` from a user's detail page;
+an admin console session is a cookie, not a key) and send a chat request.
 
 ## Driving it with the harness
 
-`.verify/drives/f3-chat.sh` (needs F2's provider):
+`.verify/drives/f3-chat.sh` (needs the F1 session and F2's provider; it creates
+its own user and key, `$KEY`):
 
 ```sh
 curl -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
@@ -36,8 +38,8 @@ curl -N -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
 
 Checks: 401 without a key; 200 with `object=chat.completion` and content
 `Halo!`; the provider secret never appears in the client response; the stream
-has `chat.completion.chunk` events and ends with `data: [DONE]`; `/v1/models`
-is 404.
+has `chat.completion.chunk` events and ends with `data: [DONE]` (the gateway
+passes the provider's stream through unchanged); `/v1/models` is 404.
 
 ## Gotchas
 

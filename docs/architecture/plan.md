@@ -1,8 +1,27 @@
 # Architecture work plan — Goga
 
+## Routing v2 — konsep user/auth admin (2026-12-21)
+
+Restated request: Goga memperbaiki konsep user & auth — hanya admin terotentikasi yang mengakses console; CRUD user murni pendataan customer tanpa kaitan identitas Auth0; tidak ada mekanisme bootstrap-apikey (admin di-seed sekali saat deployment, password diatur saat login pertama); console satu page berubah jadi multi-page dengan sidebar responsive; apikey diterbitkan dari halaman detail user tanpa input user_id; CRUD provider tanpa input id; semua menu berupa data table + tombol "Tambah [Entitas]" dengan dialog create.
+
+Primary skill: `arch-record-decision` — keputusan mahal dibalik (mengubah skema `users`/`admins`, model auth console, dan menghapus mekanisme bootstrap): ADR-6. Propagasi wajib: `arch-design-interfaces` (contracts.md: operasi admin baru + klasifikasi breaking ADR-4), `arch-design-data` (data.md + schema.sql v2: drop `users.auth0_sub`, kolom password admin), `se-plan-verifiable-units` (tasks/plan.md v2 untuk implementasi). UI (sidebar, dialog, data table) = implementasi U10-v2; kontrak datanya tetap contracts.md.
+
+| Unit | Done when | Proof |
+|---|---|---|
+| D1 ADR-6 | docs/architecture/decisions/ADR-6-admin-local-auth-no-bootstrap.md ada: Status/Date/Deciders/Related, Options ≥2 + rejected, Decision (admin = tabel admins + password bcrypt; user = pendataan customer tanpa kolom IdP; tidak ada bootstrap route), Consequences harder + check; menaut balik artifact yang berubah | grep -c '^## Rejected options' docs/architecture/decisions/ADR-6-*.md && grep -c 'ADR-6' docs/architecture/architecture.md |
+| D2 contracts | contracts.md: seksi auth admin (login/password-first-login), O9 login, O10 set-password-first, O11 create user (tanpa auth0_sub), O5 masuk detail user, klasifikasi perubahan breaking di aturan ADR-4; contract-check tetap OK | ./scripts/contract-check.sh |
+| D3 data + schema v2 | schema.sql v2 (users tanpa auth0_sub; admins berisi email+password_hash+must_change_password) + data.md (owner, shape, NULL, invariant password-hash, migrasi expand/contract step 1-6 + rollback); data-check OK | ./scripts/data-check.sh |
+| D4 domain + building-blocks + fitness | domain.md (definisi User/Admin/baru: first login, seeded admin; invariants baru: admins.password_hash bcrypt, tanpa plaintext), building-blocks.md (Admin Console exposes auth), fitness.md (aturan D-satu-tabel-satu-owner tetap; C3 tetap) konsisten dengan ADR-6 | ./scripts/arch-check.sh && grep -c 'first login' docs/architecture/domain.md |
+| D5 tasks v2 | tasks/plan.md punya blok "v2" berunit bernomor (migrasi, auth backend, console API, UI multi-page) dengan Does/Done when/Proof/Touches/Depends on; tasks/todo.md menampungnya | awk '/^### V/{n++}END{exit(n>=6?0:1)}' tasks/plan.md |
+| D6 gate | arch-check + contract-check + data-check exit 0; index architecture.md konsisten (jumlah tautan vs file dijelaskan) | ./scripts/arch-check.sh && ./scripts/contract-check.sh && ./scripts/data-check.sh |
+
+Asumsi (pemilik belum dipertanyakan): (1) satu admin (solo maintainer, constraints.md) — seeding via env satu email cukup; (2) password hash memakai bcrypt via `golang.org/x/crypto` (sudah indirect dep, gratis, open-source); (3) Auth0 tetap dipakai untuk login admin (constraint Q2), tetapi bukan satu-satunya — fallback password lokal dibutuhkan karena bootstrap apikey dihapus. Falsifier A1: ada admin kedua → seeding env jadi daftar, mekanisme sama. Falsifier A3: pemilik memutuskan Auth0 penuh tanpa password lokal → ADR-6 direvisi.
+
+Catatan implementasi berjalan: endpoint `POST /admin/api/bootstrap` di beta hidup karena `GOGA_BOOTSTRAP_ADMIN` ter-set dan DB fresh; key hasilnya sudah direvoke dan bootstrap kini 409. Env `GOGA_BOOTSTRAP_ADMIN` wajib dihapus saat deploy v2 (U-V1).
+
 Restated request: Goga ada sebagai single-binary gateway OpenAI-compatible (Go/Fiber, SQLite, Auth0 admin auth) yang meneruskan request client coding ke provider OpenAI-compatible, dengan manajemen user/apikey/provider dan logging per request, secara andal dan hemat resource.
 
-Routed skill sequence: `arch-interview-constraints` → `arch-define-quality-attributes` → `arch-model-domain` → `arch-design-module-boundaries` → `arch-design-interfaces` → `arch-design-data` → `arch-record-decision` → `arch-define-fitness-functions` (selesai 2026-12-21; semua bukti di bawah terverifikasi exit 0 pada 2026-12-21).
+Routed skill sequence: `arch-interview-constraints` → `arch-define-quality-attributes` → `arch-model-domain` → `arch-design-module-boundaries` → `arch-design-interfaces` → `arch-design-data` → `arch-record-decision` → `arch-define-fitness-functions` (selesai 2026-12-21; semua bukti di bawah terverifikasi exit 0 pada 2026-12-21). Routing v2 (konsep user/auth admin, UI multi-page) di atas: primary `arch-record-decision` + propagasi contracts/data/tasks.
 
 ## Routing implementasi (2026-12-21)
 

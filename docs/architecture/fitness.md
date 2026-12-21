@@ -28,6 +28,8 @@ Runner: `scripts/arch-check.sh` (R*), `scripts/contract-check.sh` (C*), `scripts
 | QA-4 RSS ≤ 256 MB beban penuh (skenario 4) | Tidak — butuh binary + profil beban | Idem; diukur dari benchmark skenario 1 | Pemilik repo |
 | ADR-4: caller lama tetap bekerja pada perubahan additive | Sebagian — C4 menjaga contoh; test kontrak runtime menyusul | Belum ada kode producer/consumer; test kontrak Go dibuat saat `pkg/openaiapi` berisi tipe | Pemilik repo |
 | ADR-2: kebijakan hash/expiry benar (integration) | Tidak — butuh modul Access | Test Access dengan clock palsu dibuat saat implementasi modul | Pemilik repo |
+| ADR-6: gate first-login (`password_required` sebelum password diset) dan penolakan plaintext password | Ya (D1: CHECK bcrypt `password_hash LIKE '$2%'`, data-check negatif insert) / gate runtime menyusul | Test console v2 menutup gate saat implementasi unit V3 | Pemilik repo |
+| ADR-6: tanpa endpoint penerbitan kredensial tanpa sesi (bootstrap dihapus) | Ya (C4: contracts.md tanpa route `bootstrap`; test negatif menyusul di unit V3) | grep kontrak + test 404 `POST /admin/api/bootstrap` | Pemilik repo |
 | Purge worker berjalan tiap menit di runtime (bukan hanya benar) | Tidak — butuh runtime | Metric/log heartbeat worker; dicek saat Usage Log diimplementasi | Pemilik repo |
 
 Aturan yang tidak bisa diamati dari kode/skema dibiarkan sebagai review step, bukan check palsu yang selalu hijau.

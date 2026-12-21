@@ -68,35 +68,54 @@ func (k *Console) failUsage(c fiber.Ctx, err error) error {
 	return k.fail(c, 500, openaiapi.CodeInternalError, "kesalahan internal")
 }
 
-// handleBootstrap mints the first admin user + key once (fresh deployment).
-func (k *Console) handleBootstrap(c fiber.Ctx) error {
-	if k.deps.BootstrapAdmin == "" {
-		return k.fail(c, 404, openaiapi.CodeNotFound, "bootstrap tidak aktif (GOGA_BOOTSTRAP_ADMIN kosong)")
+// handleLogin is O9: password login, session cookie, first-login marker.
+func (k *Console) handleLogin(c fiber.Ctx) error {
+	var body struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
 	}
-	users, err := k.deps.Access.ListUsers(c.Context())
+	if err := c.Bind().Body(&body); err != nil {
+		return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON login yang valid")
+	}
+	if strings.TrimSpace(body.Email) == "" {
+		return k.fail(c, 422, openaiapi.CodeValidationFailed, "email wajib")
+	}
+	a, err := k.deps.Access.AuthenticateAdmin(c.Context(), body.Email, body.Password)
 	if err != nil {
+		return k.fail(c, 401, openaiapi.CodeInvalidCredentials, "email atau password salah")
+	}
+	Issue(c, k.deps.Secret, a)
+	if a.MustChangePassword {
+		c.Status(200)
+		return c.JSON(fiber.Map{"must_change_password": true})
+	}
+	return c.SendStatus(204)
+}
+
+// handleSetPassword is O10: set (first login) or change the admin password.
+func (k *Console) handleSetPassword(c fiber.Ctx) error {
+	var body struct {
+		Password string `json:"password"`
+	}
+	if err := c.Bind().Body(&body); err != nil {
+		return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON yang valid")
+	}
+	admin, err := k.deps.Session.Authenticate(c)
+	if err != nil {
+		return k.renderSessionError(c, err)
+	}
+	if err := k.deps.Access.SetPassword(c.Context(), admin.ID, body.Password); err != nil {
+		if errors.Is(err, access.ErrWeakPassword) {
+			return k.fail(c, 422, openaiapi.CodeWeakPassword, "password minimal 12 karakter")
+		}
 		return k.failAccess(c, err)
 	}
-	if len(users) > 0 {
-		return k.fail(c, 409, openaiapi.CodeConflict, "bootstrap hanya sekali: user sudah ada")
+	// Refresh the cookie so the first-login scope lifts immediately.
+	fresh, err := k.deps.Access.GetAdmin(c.Context(), admin.ID)
+	if err == nil {
+		Issue(c, k.deps.Secret, fresh)
 	}
-	u, err := k.deps.Access.CreateUser(c.Context(), k.deps.BootstrapAdmin, "Admin", "bootstrap|"+k.deps.BootstrapAdmin)
-	if err != nil {
-		return k.failAccess(c, err)
-	}
-	issued, err := k.deps.Access.IssueAPIKey(c.Context(), u.ID, time.Now().Add(365*24*time.Hour))
-	if err != nil {
-		return k.failAccess(c, err)
-	}
-	c.Status(201)
-	c.Set("Content-Type", "application/json")
-	return c.JSON(fiber.Map{
-		"user_id":        u.ID,
-		"id":             issued.ID,
-		"api_key":        issued.APIKey,
-		"api_key_prefix": issued.APIKeyPrefix,
-		"expires_at":     issued.ExpiresAt.UTC().Format(time.RFC3339),
-	})
+	return c.SendStatus(204)
 }
 
 // handleUsers: POST /users (create), GET /users (list), POST /users/{id}/apikeys (O5).
@@ -111,14 +130,13 @@ func (k *Console) handleUsers(c fiber.Ctx, rest string) error {
 
 	case rest == "" && c.Method() == fiber.MethodPost:
 		var body struct {
-			Email    string `json:"email"`
-			Name     string `json:"name"`
-			Auth0Sub string `json:"auth0_sub"`
+			Email string `json:"email"`
+			Name  string `json:"name"`
 		}
 		if err := c.Bind().Body(&body); err != nil {
 			return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON user yang valid")
 		}
-		u, err := k.deps.Access.CreateUser(c.Context(), body.Email, body.Name, body.Auth0Sub)
+		u, err := k.deps.Access.CreateUser(c.Context(), body.Email, body.Name)
 		if err != nil {
 			return k.failAccess(c, err)
 		}
