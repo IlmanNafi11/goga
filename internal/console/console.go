@@ -42,7 +42,8 @@ type Deps struct {
 	Registry       *registry.Store
 	UsageLog       *usagelog.Store
 	Session        Session
-	BootstrapAdmin string // email of the first admin; enables the one-shot bootstrap route
+	Auth0          Auth0Config // zero Domain = Auth0 disabled; local key session remains
+	BootstrapAdmin string      // email of the first admin; enables the one-shot bootstrap route
 }
 
 // Console is the mounted admin API.
@@ -56,7 +57,15 @@ func Mount(d Deps) (*Console, error) {
 		return nil, errors.New("console: access, registry and usagelog are required")
 	}
 	if d.Session == nil {
-		d.Session = &bootstrapSession{adminEmail: d.BootstrapAdmin, access: d.Access}
+		// Auth0 first (when configured), then the local Goga-key session:
+		// bootstrap and e2e keep working without Auth0 credentials.
+		local := &bootstrapSession{access: d.Access}
+		if d.Auth0.Domain != "" {
+			a := NewAuth0Session(d.Auth0)
+			d.Session = &chain{sessions: []Session{a, local}}
+		} else {
+			d.Session = local
+		}
 	}
 	return &Console{deps: d}, nil
 }

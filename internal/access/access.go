@@ -330,3 +330,31 @@ func isUniqueViolation(err error) bool {
 	msg := err.Error()
 	return strings.Contains(msg, "UNIQUE constraint failed") || strings.Contains(msg, "constraint failed: UNIQUE")
 }
+
+// EnsureAdmin upserts an admin row for an Auth0 subject. Auth0 owns the
+// identity (ADR-2); this table only records who may operate the console.
+func (s *Store) EnsureAdmin(ctx context.Context, auth0Sub, email string) error {
+	auth0Sub = strings.TrimSpace(auth0Sub)
+	email = strings.ToLower(strings.TrimSpace(email))
+	if auth0Sub == "" || email == "" {
+		return fmt.Errorf("%w: auth0_sub and email are required", ErrValidation)
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO admins(auth0_sub, email, created_at) VALUES(?,?,?)
+		 ON CONFLICT(auth0_sub) DO UPDATE SET email = excluded.email`,
+		auth0Sub, email, formatTS(now()))
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return nil
+}
+
+// IsAdmin reports whether the subject may operate the console.
+func (s *Store) IsAdmin(ctx context.Context, auth0Sub string) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM admins WHERE auth0_sub = ?`, auth0Sub).Scan(&n)
+	if err != nil {
+		return false, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return n > 0, nil
+}
