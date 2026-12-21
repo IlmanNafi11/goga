@@ -74,7 +74,7 @@ func newEnv(t *testing.T, opts ...Option) *testEnv {
 	t.Cleanup(func() { db.Close() })
 
 	acc := access.New(db)
-	u, err := acc.CreateUser(context.Background(), "dev@example.com", "Dev", "auth0|dev")
+	u, err := acc.CreateUser(context.Background(), "dev@example.com", "Dev")
 	if err != nil {
 		t.Fatal(err)
 	}

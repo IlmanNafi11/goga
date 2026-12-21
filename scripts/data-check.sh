@@ -46,8 +46,10 @@ check("apply v1: purge indexes present", {"idx_rl_started", "idx_rl_user_started
 
 # --- seed (now = 2025-12-21T10:00Z) ---
 now = "2025-12-21T10:00:00Z"
-conn.execute("INSERT INTO users (email,name,is_active,auth0_sub,created_at,updated_at) VALUES (?,?,?,?,?,?)",
-             ("dev@example.com", None, 1, "auth0|123", now, now))
+conn.execute("INSERT INTO users (email,name,is_active,created_at,updated_at) VALUES (?,?,?,?,?)",
+             ("dev@example.com", None, 1, now, now))
+conn.execute("INSERT INTO admins (email,password_hash,must_change_password,auth0_sub,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+             ("admin@example.com", None, 1, None, now, now))
 conn.execute("INSERT INTO api_keys (user_id,key_hash,key_prefix,status,expires_at,revoked_at,created_at) VALUES (?,?,?,?,?,?,?)",
              (1, "a" * 64, "sk-goga-7Qm2", "active", "2026-12-31T00:00:00Z", None, now))
 conn.execute("INSERT INTO providers (name,base_url,enabled,created_at,updated_at) VALUES (?,?,?,?,?)",
@@ -76,6 +78,18 @@ check("one log row per request_id (PK idempotency)", n == 1)
 expect_integrity(conn,
     "INSERT INTO api_keys (user_id,key_hash,key_prefix,status,expires_at,revoked_at,created_at) VALUES (1,?,'sk-goga-dup','active','2026-12-31T00:00:00Z',NULL,?)",
     ("a" * 64, now), "duplicate key_hash rejected by UNIQUE")
+expect_integrity(conn,
+    "INSERT INTO admins (email,password_hash,must_change_password,created_at,updated_at) VALUES ('x@example.com',?,'0',?,?)",
+    ("hunter2plaintext", now, now), "plaintext password rejected by bcrypt CHECK")
+conn.execute("INSERT INTO admins (email,password_hash,must_change_password,created_at,updated_at) VALUES (?,?,?,?,?)",
+             ("y@example.com", "$2a$10$" + "x" * 53, 0, now, now))
+conn.commit()
+check("bcrypt hash accepted, must_change_password 0 allowed", True)
+expect_integrity(conn,
+    "INSERT INTO admins (email,password_hash,must_change_password,created_at,updated_at) VALUES ('y@example.com','$2a$10$' || 'y', '0', ?, ?)",
+    (now, now), "duplicate admin email rejected by UNIQUE")
+cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
+check("users has no auth0_sub column (ADR-6)", "auth0_sub" not in cols)
 # 200 + error_code is legal (mid-stream SSE error keeps status 200); a
 # non-200 without a code is not.
 conn.execute(LOG, ("req_STREAM_ERR", 1, 1, 1, 1, "/v1/chat/completions", "m", 200, "provider_unavailable", 1, None, None, 0, None, now))

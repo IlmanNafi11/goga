@@ -37,7 +37,7 @@ type config struct {
 	addr           string
 	dbPath         string
 	secretKey      []byte // GOGA_SECRET_KEY: 64 hex chars (32 bytes) or raw 32 bytes
-	bootstrapAdmin string // GOGA_BOOTSTRAP_ADMIN: email of the first admin user
+	bootstrapAdmin string // GOGA_BOOTSTRAP_ADMIN: email of the first admin (seed once; empty = skip)
 	auth0Domain    string // AUTH0_DOMAIN
 	auth0Audience  string // AUTH0_AUDIENCE
 }
@@ -46,7 +46,7 @@ func loadConfig() (config, error) {
 	c := config{
 		addr:           envOr("GOGA_ADDR", "127.0.0.1:8080"),
 		dbPath:         envOr("GOGA_DB", "goga.db"),
-		bootstrapAdmin: strings.ToLower(strings.TrimSpace(os.Getenv("GOGA_BOOTSTRAP_ADMIN"))),
+		bootstrapAdmin: strings.ToLower(strings.TrimSpace(os.Getenv("GOGA_BOOTSTRAP_ADMIN"))), // seed email, no credential
 		auth0Domain:    strings.TrimSpace(os.Getenv("AUTH0_DOMAIN")),
 		auth0Audience:  strings.TrimSpace(os.Getenv("AUTH0_AUDIENCE")),
 	}
@@ -124,8 +124,13 @@ func run() error {
 	app.All("/v1/*", gw.Handler())
 	app.All("/v1", gw.Handler())
 
+	if cfg.bootstrapAdmin != "" {
+		if err := db.SeedAdmin(context.Background(), cfg.bootstrapAdmin); err != nil {
+			return err
+		}
+	}
 	admin, err := console.Mount(console.Deps{
-		Access: acc, Registry: reg, UsageLog: logs, BootstrapAdmin: cfg.bootstrapAdmin,
+		Access: acc, Registry: reg, UsageLog: logs, Secret: cfg.secretKey,
 		Auth0: console.Auth0Config{Domain: cfg.auth0Domain, Audience: cfg.auth0Audience, Access: acc},
 	})
 	if err != nil {

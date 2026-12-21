@@ -20,3 +20,12 @@ Checklist dari [plan.md](plan.md). Satu unit = satu commit. Unit maju hanya bila
 ^- [x] U10 — Console UI (M, U9)
 ^- [x] U11 — Dockerfile + runbook (S, U7 U10)
 ^- [x] **CP4** — final gate: `make verify` + 3 arch script + smoke docker
+
+## v2 — konsep user/auth admin ([plan.md §Routing v2](plan.md))
+
+^- [x] V1 — migrasi skema v1→v2 + seeding admin idempoten (M, U11)
+^- [x] V2 — access: admins baru + password bcrypt + set-password (M, V1)
+^- [x] V3 — console API: auth/login + auth/password + gate first-login, hapus bootstrap (L, V2)
+^- [x] V4 — console UI multi-page + sidebar + dialog + detail user (L, V3)
+^- [x] V5 — e2e alur admin baru + runbook README (M, V4)
+^- [x] **CP-V** — `make verify` + 3 arch scripts + smoke docker

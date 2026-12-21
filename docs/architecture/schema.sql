@@ -1,4 +1,5 @@
--- Goga schema v1 — 2026-12-21. Sumber kebenaran bentuk: docs/architecture/data.md.
+-- Goga schema v2 — 2026-12-21 (ADR-6: admin lokal + tanpa bootstrap + users tanpa auth0_sub).
+-- Sumber kebenaran bentuk: docs/architecture/data.md.
 -- Owner: Access = users, api_keys, admins; Provider Registry = providers, connections;
 -- Usage Log = request_log. platform membaca tabel schema_migrations; tidak ada yang lain menulisnya.
 -- Semua timestamp TEXT RFC3339 UTC berakhiran 'Z' (millisecond untuk started_at).
@@ -13,18 +14,26 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 CREATE TABLE IF NOT EXISTS users (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,   -- id tidak pernah dipakai ulang
   email      TEXT    NOT NULL UNIQUE CHECK (email = lower(email)),
-  name       TEXT,                                -- NULL: IdP tidak memberikan nama
+  name       TEXT,                                -- NULL: belum diisi admin
   is_active  INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1)),
-  auth0_sub  TEXT    NOT NULL UNIQUE,             -- subject dari Auth0 id_token
   created_at TEXT    NOT NULL,
   updated_at TEXT    NOT NULL
 );
 
+-- Admin = operator console (ADR-6). Row di-seed sekali saat startup dari
+-- GOGA_BOOTSTRAP_ADMIN (email saja; skip bila row sudah ada). Row seed mulai
+-- dengan must_change_password = 1 dan password_hash NULL; setelah auth/password
+-- sukses, hash terisi (bcrypt, prefix $2) dan flag 0. auth0_sub opsional:
+-- hanya terisi bila admin memakai login sekunder Auth0.
 CREATE TABLE IF NOT EXISTS admins (
-  id         INTEGER PRIMARY KEY AUTOINCREMENT,
-  auth0_sub  TEXT    NOT NULL UNIQUE,
-  email      TEXT    NOT NULL CHECK (email = lower(email)),
-  created_at TEXT    NOT NULL
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  email                TEXT    NOT NULL UNIQUE CHECK (email = lower(email)),
+  password_hash        TEXT,                   -- NULL: belum menyetel password (first login)
+  must_change_password INTEGER NOT NULL DEFAULT 1 CHECK (must_change_password IN (0,1)),
+  auth0_sub            TEXT UNIQUE,            -- NULL: login password lokal saja
+  created_at           TEXT    NOT NULL,
+  updated_at           TEXT    NOT NULL,
+  CHECK (password_hash IS NULL OR password_hash LIKE '$2%')  -- bcrypt saja, bukan plaintext
 );
 
 CREATE TABLE IF NOT EXISTS api_keys (

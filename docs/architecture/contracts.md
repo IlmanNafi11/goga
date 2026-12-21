@@ -2,6 +2,23 @@
 
 Turunan [domain.md](domain.md) (context map) dan [building-blocks.md](building-blocks.md) (exposes). Satu bentuk error untuk seluruh sistem. Semua angka volume dari [quality-attributes.md](quality-attributes.md): puncak 50 SSE stream + 20 rps non-stream (~70 rps).
 
+## Sesi admin (v2 — [ADR-6](decisions/ADR-6-admin-local-auth-no-bootstrap.md))
+
+- Console dijaga sesi cookie: `goga_session`, httpOnly, SameSite=Strict, Secure saat HTTPS; berisi token ter-sign HMAC (`GOGA_SECRET_KEY`), TTL 12 jam, kedaluwarsa = 401 `unauthorized_admin`.
+- Admin di-seed sekali saat startup dari `GOGA_BOOTSTRAP_ADMIN` (email saja, skip jika row sudah ada — bukan mekanisme penerbitan apikey). Row seed mulai dengan `must_change_password = 1` dan tanpa hash.
+- Login pertama: setelah `auth/login` sukses, sesi first-login hanya boleh memanggil `auth/password`; semua endpoint lain menjawab 403 `password_required` sampai password diset.
+- Auth0 Bearer JWT tetap diterima sebagai sesi sekunder bila `AUTH0_DOMAIN` ter-set (adapter lama, `admins` wajib berisi row-nya); tanpa Auth0, password lokal satu-satunya jalan masuk.
+- Tidak ada route unauthenticated lain; route `bootstrap` dan env `GOGA_BOOTSTRAP_ADMIN`-mints-a-key dihapus.
+- `auth0_sub` tidak ada di `users`; CRUD user murni pendataan customer ([ADR-6](decisions/ADR-6-admin-local-auth-no-bootstrap.md)).
+
+Kode error baru v2 (masuk daftar tertutup):
+
+| code | HTTP | Arti | Langkah caller |
+|---|---|---|---|
+| `invalid_credentials` | 401 | email/password salah pada login | perbaiki input; jangan retry berulang |
+| `password_required` | 403 | sesi first-login belum menyetel password | panggil `auth/password` dulu |
+| `weak_password` | 422 | password tidak memenuhi minimum (≥ 12 karakter) | perbaiki input |
+
 ## Konsumen
 
 | Operasi | Caller (pemilik) | Callee | Konsumen lain | Cara tahu kalau ada yang lain |
@@ -223,10 +240,12 @@ Contoh output:
 
 ### O5 — `POST /admin/api/users/{user_id}/apikeys` (Admin Console → Access)
 
+Dipanggil dari halaman detail user (v2: admin tidak pernah mengetik user_id — UI mengambilnya dari baris user yang sedang dibuka). Key hanya terbit eksplisit di sini; tidak ada jalur bootstrap ([ADR-6](decisions/ADR-6-admin-local-auth-no-bootstrap.md)).
+
 | Field | Isi |
 |---|---|
 | **Intent** | Menerbitkan apikey baru untuk satu user; plaintext hanya dikembalikan sekali di response ini, selanjutnya hanya hash yang disimpan |
-| **Input** | Path `user_id` (int64, wajib), sesi admin Auth0 (cookie/Bearer, wajib), body `{"expires_at": "<RFC3339 UTC>"}` (wajib, tidak boleh null — tidak ada key permanen) |
+| **Input** | Path `user_id` (int64, wajib), sesi admin (cookie `goga_session` atau Bearer Auth0, wajib, password sudah diset), body `{"expires_at": "<RFC3339 UTC>"}` (wajib, tidak boleh null — tidak ada key permanen) |
 | **Output** | 201: `{"id": int64, "user_id": int64, "api_key": "sk-goga-…", "api_key_prefix": "sk-goga-7Qm2", "expires_at": "RFC3339"}`; `api_key` plaintext hanya di response ini |
 | **Failures** | `unauthorized_admin` 401 (login ulang); `forbidden_admin` 403 (jangan retry); `user_not_found` 404; `validation_failed` 422 (format `expires_at` / sudah lewat); `internal_error` 500 |
 | **Idempotency** | Tidak idempoten — retry tanpa sadar menerbitkan key kedua; console harus menampilkan daftar key untuk memeriksa sebelum retry manual |
@@ -369,6 +388,97 @@ Contoh response (200):
 }
 ```
 
+### O9 — `POST /admin/api/auth/login` (Admin Console → Access)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Mengautentikasi admin lokal (email + password bcrypt) dan menerbitkan sesi cookie; satu-satunya route login console |
+| **Input** | Body `{"email": string, "password": string}`; tanpa sesi (route ini publik) |
+| **Output** | 204 + `Set-Cookie: goga_session=<token HMAC>; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200` (+ `Secure` saat HTTPS); bila `must_change_password=1`, response 200 dengan `{"must_change_password": true}` dan sesi first-login |
+| **Failures** | `invalid_credentials` 401 (email tak dikenal / password salah); `validation_failed` 422 (email/password kosong); `internal_error` 500. Admin seed yang belum menyetel password login dengan email saja → 200 + `must_change_password: true` + sesi first-login (hanya `auth/password` yang bisa dipanggil) |
+| **Idempotency** | Idempoten — login berulang menerbitkan sesi baru, state tidak berubah |
+| **Timeout & retry** | p95 ≤ 100 ms (bcrypt ~100 ms sengaja); rate: jangan retry berulang tanpa jeda |
+| **Volume** | Sangat rendah, hanya interaksi admin |
+
+Contoh request:
+
+```json
+{
+  "email": "admin@example.com",
+  "password": "correct horse battery staple"
+}
+```
+
+Contoh response (200, first login):
+
+```json
+{
+  "must_change_password": true
+}
+```
+
+### O10 — `POST /admin/api/auth/password` (Admin Console → Access)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Menyetel (first login) atau mengganti password admin; setelah sukses `must_change_password` = 0 dan sesi menjadi sesi penuh |
+| **Input** | Sesi admin (cookie; first-login sesi cukup di sini); body `{"password": string}` — ≥ 12 karakter |
+| **Output** | 204 tanpa body; cookie sesi diperbarui jadi sesi penuh |
+| **Failures** | `unauthorized_admin` 401 (tanpa sesi); `weak_password` 422 (< 12 karakter); `validation_failed` 422 (body tidak valid); `internal_error` 500. Sesi first-login BOLEH memanggil endpoint ini — memang itu satu-satunya yang boleh |
+| **Idempotency** | Tidak idempoten (mengubah hash) tapi aman dipanggil ulang dengan nilai sama |
+| **Timeout & retry** | p95 ≤ 150 ms (bcrypt saat tulis); aman retry dengan body sama |
+| **Volume** | Sangat rendah; biasanya sekali per admin |
+
+Contoh request:
+
+```json
+{
+  "password": "correct horse battery staple"
+}
+```
+
+Contoh response (204, body kosong):
+
+```json
+{
+  "set": true
+}
+```
+
+### O11 — `POST /admin/api/users` (Admin Console → Access) — dimodifikasi v2
+
+| Field | Isi |
+|---|---|
+| **Intent** | Mendaftarkan user/customer baru (pendataan saja; user tidak punya akses console dan tidak punya identitas IdP) |
+| **Input** | Sesi admin (cookie/Bearer, password sudah diset); body `{"email": string, "name": string opsional}` — tanpa `auth0_sub` ([ADR-6](decisions/ADR-6-admin-local-auth-no-bootstrap.md)) |
+| **Output** | 201: `{"id": int64, "email": string, "name": string|null, "is_active": bool, "created_at": RFC3339, "updated_at": RFC3339}` |
+| **Failures** | `unauthorized_admin` 401; `password_required` 403 (first login belum set password); `conflict` 409 (email sudah terdaftar); `validation_failed` 422 (email kosong/bukan email); `internal_error` 500 |
+| **Idempotency** | Tidak idempoten — email sama ditolak 409, tidak membuat duplikat |
+| **Timeout & retry** | p95 ≤ 100 ms; jangan retry tanpa cek 409 |
+| **Volume** | Rendah, ≤ 1 rps |
+
+Contoh request:
+
+```json
+{
+  "email": "dev@example.com",
+  "name": "Dev Intern"
+}
+```
+
+Contoh response (201):
+
+```json
+{
+  "id": 8,
+  "email": "dev@example.com",
+  "name": "Dev Intern",
+  "is_active": true,
+  "created_at": "2026-12-21T10:00:00Z",
+  "updated_at": "2026-12-21T10:00:00Z"
+}
+```
+
 ## Aturan perubahan (breaking change)
 
 - **Additive only, tanpa nomor versi** untuk `/v1` dan `/admin/api`: producer menambah field hanya sebagai opsional; consumer JSON mengabaikan field tak dikenal (Go: jangan pakai `DisallowUnknownFields`); producer tidak pernah memakai ulang nama field dengan makna baru.
@@ -378,6 +488,9 @@ Contoh response (200):
   - Menambah `error.request_id` dan header `X-Request-Id` ke draft amplop error → **non-breaking** (field tambahan; consumer mengabaikan unknown field).
   - Menghapus `error.stack` dari draft amplop error → secara aturan **breaking** (field response dihapus), tetapi belum pernah dikonsumsi caller mana pun (repo kosong, belum ada rilis) sehingga tidak ada caller yang berhenti bekerja; diizinkan sebelum rilis pertama.
   - Mengganti arti `request_log.status` dari "status upstream" menjadi "status HTTP ke Client" (diputuskan di domain.md) → **breaking** secara makna; ditolak setelah rilis, diizinkan sekarang karena belum ada producer.
+  - Menghapus route `POST /admin/api/bootstrap` dan perilaku `GOGA_BOOTSTRAP_ADMIN`-mints-a-key ([ADR-6](decisions/ADR-6-admin-local-auth-no-bootstrap.md)) → **breaking** (endpoint dihapus); hanya konsumennya adalah operator deployment pertama — diganti seeding admin otomatis + first-login password, dan route lama pernah menjadi lubang keamanan (mint kredensial tanpa sesi saat DB fresh), jadi dihapus tanpa periode deprecation.
+  - Menghapus field `auth0_sub` dari `POST /admin/api/users` dan dari row `users` → **breaking** (field request wajib hilang); belum ada consumer produksi, dan keberadaannya sendiri adalah cacat konsep (user = pendataan customer).
+  - Menambah O9 `auth/login`, O10 `auth/password`, cookie sesi `goga_session`, kode `invalid_credentials`/`password_required`/`weak_password` → **non-breaking** (operasi/field baru; caller lama mengabaikan).
 
 ## Check
 

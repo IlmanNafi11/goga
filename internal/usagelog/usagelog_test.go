@@ -18,7 +18,7 @@ func newStore(t *testing.T, tune func(*Config)) *fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	seed, err := db.Exec(`INSERT INTO users(email, auth0_sub, created_at, updated_at) VALUES('a@example.com','auth0|a','2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`)
+	seed, err := db.Exec(`INSERT INTO users(email, created_at, updated_at) VALUES('a@example.com','2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`)
 	if err != nil {
 		t.Fatal(err)
 	}

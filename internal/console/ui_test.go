@@ -18,7 +18,7 @@ import (
 func mounted(t *testing.T) *Console {
 	t.Helper()
 	e := newEnv(t)
-	k, err := Mount(Deps{Access: e.access, Registry: e.reg, UsageLog: e.logs, Session: e.sess})
+	k, err := Mount(Deps{Access: e.access, Registry: e.reg, UsageLog: e.logs, Session: e.sess, Secret: make([]byte, 32)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,21 +45,44 @@ func TestUIPageServed(t *testing.T) {
 	if code != 200 || !strings.Contains(ct.Get("Content-Type"), "text/html") {
 		t.Fatalf("= %d %s", code, ct.Get("Content-Type"))
 	}
-	// The page must have the publish-once warning and the provider form
-	// without any secret field pre-filled.
+	// The page must be the v2 shell: sidebar menus, data tables, dialogs,
+	// the publish-once warning, and no secret pre-filled anywhere.
 	for _, want := range []string{
-		"sekali",     // publish-once warning
-		"api_key",    // provider form field
-		"expires_at", // issue form field
-		"log-table",  // log viewer
-		"app.js",     // client script
+		"sidebar",    // responsive sidebar
+		"user-table", // data table per menu
+		"provider-table",
+		"log-table",
+		"dlg-user", // create dialogs
+		"dlg-provider",
+		"dlg-password", // first-login password form
+		"user-detail",  // per-user key issuing page
+		"sekali",       // publish-once warning
+		"expires_at",   // issue form field
+		"app.js",       // client script
 	} {
 		if !strings.Contains(strings.ToLower(body), strings.ToLower(want)) {
 			t.Errorf("page missing %q", want)
 		}
 	}
+	// ADR-6: the removed user field must not come back in any form.
+	if strings.Contains(strings.ToLower(body), "auth0_sub") {
+		t.Error("page still contains auth0_sub (ADR-6: users carry no IdP identity)")
+	}
 	if strings.Contains(body, "sk-or-") || strings.Contains(body, "sk-goga-") {
 		t.Error("page contains what looks like a full key")
+	}
+}
+
+// The UI references no apikey/token prompt: console access is login-based.
+func TestUINoTokenPrompt(t *testing.T) {
+	k := mounted(t)
+	app := fiber.New()
+	app.Get("/admin/", k.ui().Page("index"))
+	_, body, _ := get(t, app, "/admin/")
+	for _, bad := range []string{"Bearer token", "apikey Goga", "goga_admin_token"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("page still references %q (ADR-6: no key/token console login)", bad)
+		}
 	}
 }
 
