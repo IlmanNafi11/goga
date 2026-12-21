@@ -11,9 +11,13 @@ V_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 V_RUN="${V_ROOT}/.verify/run"
 V_EVIDENCE="${V_ROOT}/.verify/evidence"
 V_BIN="${V_RUN}/goga"
-# V_KEY arrives from the environment or from the run dir (written by bootstrap).
-V_KEY="${V_KEY:-}"
-if [ -z "$V_KEY" ] && [ -f "${V_RUN}/key" ]; then V_KEY="$(cat "${V_RUN}/key")"; fi
+# Admin session (ADR-6): email+password login, cookie jar shared by drives.
+V_ADMIN_EMAIL="${V_ADMIN_EMAIL:-admin@example.com}"
+V_ADMIN_PASS="${V_ADMIN_PASS:-correct horse battery}"
+V_JAR="${V_RUN}/cookies.txt"
+# A user API key (for /v1) travels between drives via a file, like the jar.
+V_USER_KEY="${V_USER_KEY:-}"
+if [ -z "$V_USER_KEY" ] && [ -f "${V_RUN}/user-key" ]; then V_USER_KEY="$(cat "${V_RUN}/user-key")"; fi
 V_SECRET="000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" # fixed test key
 
 # V_FAILS counts failed checks across a drive; v_finish exits on it.
@@ -71,7 +75,7 @@ v_launch() {
     "$V_BIN" >"${V_INSTANCE}/goga.log" 2>&1 &
   V_PID=$!
   # Drives are separate processes: hand them the instance state.
-  export V_ADDR V_URL V_INSTANCE V_DB V_PID V_SECRET
+  export V_ADDR V_URL V_INSTANCE V_DB V_PID V_SECRET V_ADMIN_EMAIL V_ADMIN_PASS V_JAR
   # Ready = /healthz answers. Not a log line: a process can log "listening"
   # before it accepts, and healthz is what clients actually depend on.
   local deadline=$((SECONDS + 15))
@@ -128,23 +132,43 @@ v_ev() {
   printf '%s' "$p"
 }
 
-# v_bootstrap: mint the first admin key on a fresh DB; sets V_KEY.
-v_bootstrap() {
-  local body
-  body="$(curl -s -X POST "${V_URL}/admin/api/bootstrap")"
-  V_KEY="$(printf '%s' "$body" | jq -r '.api_key // empty')"
-  [ -n "$V_KEY" ] || { v_log "bootstrap failed: $body"; return 1; }
-  v_log "bootstrap admin key prefix ${V_KEY:0:12}"
+# v_login: log in as the seeded admin, set the first password if none exists,
+# and keep the full session cookie in $V_JAR. A seeded admin with no hash
+# accepts any password and answers 200 must_change_password; once the hash
+# exists the same call with the right password answers 204. No API key is
+# involved: keys are not console credentials (ADR-6).
+v_login() {
+  mkdir -p "$V_RUN"
+  rm -f "$V_JAR"
+  local body code
+  body="$(curl -s -c "$V_JAR" -w '\n%{http_code}' -X POST "${V_URL}/admin/api/auth/login" \
+    -H 'Content-Type: application/json' \
+    -d "{\"email\":\"${V_ADMIN_EMAIL}\",\"password\":\"${V_ADMIN_PASS}\"}")"
+  code="${body##*$'\n'}"; body="${body%$'\n'*}"
+  case "$code" in
+    200)
+      # First login: the session may only set the password.
+      code="$(curl -s -b "$V_JAR" -c "$V_JAR" -o /dev/null -w '%{http_code}' -X POST \
+        "${V_URL}/admin/api/auth/password" -H 'Content-Type: application/json' \
+        -d "{\"password\":\"${V_ADMIN_PASS}\"}")"
+      [ "$code" = 204 ] || { v_log "set password failed: $code"; return 1; } ;;
+    204) : ;; # password already set (a re-login on an existing DB)
+    *) v_log "admin login failed: $code $body"; return 1 ;;
+  esac
+  # Prove the session opens the console before any drive relies on it.
+  code="$(curl -s -b "$V_JAR" -o /dev/null -w '%{http_code}' "${V_URL}/admin/api/users")"
+  [ "$code" = 200 ] || { v_log "admin session does not open the console: $code"; return 1; }
+  v_log "admin session ready (${V_ADMIN_EMAIL})"
 }
 
-# v_api <method> <path> [json]: authenticated console call; body on stdout.
+# v_api <method> <path> [json]: console call with the admin cookie; body on stdout.
 v_api() {
   local method="$1" path="$2" data="${3:-}"
   if [ -n "$data" ]; then
-    curl -s -X "$method" "${V_URL}/admin/api${path}" \
-      -H "Authorization: Bearer ${V_KEY}" -H 'Content-Type: application/json' -d "$data"
+    curl -s -b "$V_JAR" -c "$V_JAR" -X "$method" "${V_URL}/admin/api${path}" \
+      -H 'Content-Type: application/json' -d "$data"
   else
-    curl -s -X "$method" "${V_URL}/admin/api${path}" -H "Authorization: Bearer ${V_KEY}"
+    curl -s -b "$V_JAR" -c "$V_JAR" -X "$method" "${V_URL}/admin/api${path}"
   fi
 }
 
@@ -154,10 +178,12 @@ v_code() {
   host="${V_URL}${path}"
   if [ -n "$data" ]; then
     if [ "$auth" = yes ]; then
-      curl -s -o /dev/null -w '%{http_code}' -X "$method" "$host" -H "Authorization: Bearer ${V_KEY:-none}" -H 'Content-Type: application/json' -d "$data"
+      curl -s -b "$V_JAR" -c "$V_JAR" -o /dev/null -w '%{http_code}' -X "$method" "$host" -H 'Content-Type: application/json' -d "$data"
     else
       curl -s -o /dev/null -w '%{http_code}' -X "$method" "$host" -H 'Content-Type: application/json' -d "$data"
     fi
+  elif [ "$auth" = yes ]; then
+    curl -s -b "$V_JAR" -c "$V_JAR" -o /dev/null -w '%{http_code}' -X "$method" "$host"
   else
     curl -s -o /dev/null -w '%{http_code}' -X "$method" "$host"
   fi

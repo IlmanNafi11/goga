@@ -2,13 +2,13 @@
 # Harness smoke: the real binary, driven like a user, evidence kept.
 # Called by scripts/verify.sh (stage "smoke") and runnable alone.
 # Drives in order, on one instance (later drives need earlier state):
-#   F1 bootstrap -> F2 providers -> F3 chat -> F5 logs -> F4 keys
-# F4 is last because it revokes the key it issued.
+#   F0 page -> F1 admin auth -> F2 providers -> F3 chat -> F5 logs -> F4 keys
+# F1 leaves the admin cookie jar that F2-F5 use; F4 runs last because it
+# revokes the user key it issued.
 # Evidence: .verify/evidence/smoke/<feature>/ survives teardown.
 set -u
 RUN_ID="${RUN_ID:-smoke}"
 . "$(dirname "$0")/lib.sh"
-V_KEY="" # set by F1 bootstrap, reused by later drives
 
 cleanup() {
   v_stop_stub
@@ -24,14 +24,15 @@ v_launch smoke || { v_log "launch failed"; exit 1; }
 v_doctor || { v_log "doctor failed after launch"; exit 1; }
 
 v_stub_provider "$(v_free_port)" || { v_log "stub provider failed"; exit 1; }
-
+# F1 (admin auth) establishes the cookie session; F2-F5 depend on its order.
 
 fail=0
 drive() {
   local name="$1"
   v_log "== drive $name"
   # Each drive is a child process that re-sources lib.sh and inherits the
-  # exported instance state; what later drives need travels via $V_RUN/key.
+  # exported instance state; what later drives need travels via the cookie
+  # jar ($V_JAR) and $V_RUN/user-key.
   # The instance lifecycle stays here, never in a drive.
   bash "${V_ROOT}/.verify/drives/${name}.sh" "$RUN_ID" || {
     v_log "drive $name FAILED"
@@ -40,8 +41,8 @@ drive() {
   }
 }
 
-drive f1-bootstrap
 drive f0-page
+drive f1-admin-auth
 drive f2-providers
 drive f3-chat
 drive f5-logs
