@@ -45,23 +45,23 @@ type Principal struct {
 
 // User is a console-facing user row.
 type User struct {
-	ID        int64
-	Email     string
-	Name      *string
-	IsActive  bool
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	ID        int64     `json:"id"`
+	Email     string    `json:"email"`
+	Name      *string   `json:"name"`
+	IsActive  bool      `json:"is_active"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // APIKeyView is a console-facing key row: metadata and prefix, never the key.
 type APIKeyView struct {
-	ID           int64
-	UserID       int64
-	APIKeyPrefix string
-	Status       string
-	ExpiresAt    time.Time
-	RevokedAt    *time.Time
-	CreatedAt    time.Time
+	ID           int64      `json:"id"`
+	UserID       int64      `json:"user_id"`
+	APIKeyPrefix string     `json:"api_key_prefix"`
+	Status       string     `json:"status"`
+	ExpiresAt    time.Time  `json:"expires_at"`
+	RevokedAt    *time.Time `json:"revoked_at"`
+	CreatedAt    time.Time  `json:"created_at"`
 }
 
 // IssuedAPIKey is the one-time result of O5: the plaintext key exists only here.
