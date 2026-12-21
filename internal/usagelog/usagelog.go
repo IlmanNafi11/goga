@@ -1,0 +1,446 @@
+// Package usagelog is the Usage Log boundary: it owns request_log, writes it
+// asynchronously in batches (WAL), purges it on the 1-day retention, and
+// serves the console's read queries. Source of truth:
+// docs/architecture/contracts.md (O4, O8) + ADR-5. Imports platform only;
+// never fiber, never another core boundary.
+package usagelog
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"goga/internal/platform"
+)
+
+var (
+	ErrQueueFull        = errors.New("usagelog: queue full")
+	ErrStoreUnavailable = errors.New("usagelog: store unavailable")
+	ErrValidation       = errors.New("usagelog: validation failed")
+)
+
+// LogEvent is O4's input: one completed client request. It never carries
+// chat content, api keys or connection secrets.
+type LogEvent struct {
+	RequestID        string
+	UserID           int64
+	APIKeyID         int64
+	ProviderID       int64 // 0 = NULL: rejected before a provider was chosen
+	ConnectionID     int64 // 0 = NULL
+	Endpoint         string
+	Model            string
+	Status           int // HTTP status to the client
+	ErrorCode        string
+	Attempts         int
+	PromptTokens     int    // -1 = NULL: provider did not report usage
+	CompletionTokens int    // -1 = NULL
+	LatencyMS        int    // 0 only for a mid-stream SSE error
+	UserAgent        string // "" = NULL
+	StartedAt        time.Time
+}
+
+// LogRow is an O8 read row.
+type LogRow struct {
+	RequestID        string    `json:"request_id"`
+	UserID           int64     `json:"user_id"`
+	APIKeyID         int64     `json:"api_key_id"`
+	ProviderID       *int64    `json:"provider_id"`
+	ConnectionID     *int64    `json:"connection_id"`
+	Endpoint         string    `json:"endpoint"`
+	Model            string    `json:"model"`
+	Status           int       `json:"status"`
+	ErrorCode        string    `json:"error_code"`
+	Attempts         int       `json:"attempts"`
+	PromptTokens     *int      `json:"prompt_tokens"`
+	CompletionTokens *int      `json:"completion_tokens"`
+	LatencyMS        int       `json:"latency_ms"`
+	UserAgent        *string   `json:"user_agent"`
+	StartedAt        time.Time `json:"started_at"`
+}
+
+// QueryFilter is O8's input.
+type QueryFilter struct {
+	UserID    int64
+	Model     string
+	Status    int
+	ErrorCode string
+	From, To  time.Time
+	Cursor    string
+	Limit     int
+}
+
+// Page is O8's output.
+type Page struct {
+	Rows       []LogRow `json:"rows"`
+	NextCursor *string  `json:"next_cursor"`
+}
+
+// Config tunes the writer. Zero values take the documented defaults
+// (flush 250 ms / 256 rows, queue 1024, retention 24 h).
+type Config struct {
+	FlushInterval time.Duration
+	BatchSize     int
+	QueueSize     int
+	Retention     time.Duration
+	PurgeInterval time.Duration
+}
+
+// Defaults from contracts.md O4 / ADR-5.
+const (
+	DefaultFlushInterval = 250 * time.Millisecond
+	DefaultBatchSize     = 256
+	DefaultQueueSize     = 1024
+	DefaultRetention     = 24 * time.Hour
+	DefaultPurgeInterval = time.Minute
+	purgeBatchLimit      = 500
+)
+
+// Store is the Usage Log service.
+type Store struct {
+	db     *platform.DB
+	cfg    Config
+	queue  chan LogEvent
+	nudge  chan struct{} // wake the writer when a full batch is queued
+	done   chan struct{}
+	closed sync.Once
+	wg     sync.WaitGroup
+
+	mu      sync.Mutex
+	dropped int64 // events that could not be persisted even synchronously
+}
+
+// New builds the Usage Log and starts its flush and purge workers.
+// Call Close to stop them.
+func New(db *platform.DB, cfg Config) *Store {
+	if cfg.FlushInterval <= 0 {
+		cfg.FlushInterval = DefaultFlushInterval
+	}
+	if cfg.BatchSize <= 0 {
+		cfg.BatchSize = DefaultBatchSize
+	}
+	if cfg.QueueSize <= 0 {
+		cfg.QueueSize = DefaultQueueSize
+	}
+	if cfg.Retention <= 0 {
+		cfg.Retention = DefaultRetention
+	}
+	if cfg.PurgeInterval <= 0 {
+		cfg.PurgeInterval = DefaultPurgeInterval
+	}
+	s := &Store{db: db, cfg: cfg, queue: make(chan LogEvent, cfg.QueueSize), nudge: make(chan struct{}, 1), done: make(chan struct{})}
+	s.wg.Add(2)
+	go s.writeLoop()
+	go s.purgeLoop()
+	return s
+}
+
+// Close flushes what is queued, stops the workers and waits for them.
+func (s *Store) Close() {
+	s.closed.Do(func() { close(s.done) })
+	s.wg.Wait()
+}
+
+// Submit is O4: enqueue, never blocking the request path. On a full queue it
+// falls back to one synchronous insert. It returns non-nil only when the row
+// could not be persisted at all; callers still finish the client response.
+func (s *Store) Submit(e LogEvent) error {
+	if e.RequestID == "" {
+		return fmt.Errorf("%w: request_id is required", ErrValidation)
+	}
+	select {
+	case s.queue <- e:
+		// A full batch should not wait for the 250 ms tick.
+		if len(s.queue) >= s.cfg.BatchSize {
+			select {
+			case s.nudge <- struct{}{}:
+			default:
+			}
+		}
+		return nil
+	default:
+	}
+	if err := s.insertBatch(context.Background(), []LogEvent{e}); err != nil {
+		s.mu.Lock()
+		s.dropped++
+		s.mu.Unlock()
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return nil
+}
+
+// Flush persists everything queued so far (used by tests and graceful shutdown).
+func (s *Store) Flush() {
+	for {
+		batch := s.takeBatch(s.cfg.BatchSize)
+		if len(batch) == 0 {
+			return
+		}
+		_ = s.insertBatch(context.Background(), batch)
+	}
+}
+
+// Dropped counts events lost even after the synchronous fallback.
+func (s *Store) Dropped() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dropped
+}
+
+func (s *Store) writeLoop() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(s.cfg.FlushInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.done:
+			s.Flush()
+			return
+		case <-s.nudge:
+			s.Flush()
+		case <-ticker.C:
+			s.Flush()
+		}
+	}
+}
+
+func (s *Store) purgeLoop() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(s.cfg.PurgeInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-ticker.C:
+			_, _ = s.PurgeOnce(context.Background())
+		}
+	}
+}
+
+// takeBatch drains up to max events already in the queue (non-blocking).
+func (s *Store) takeBatch(max int) []LogEvent {
+	batch := make([]LogEvent, 0, max)
+	for len(batch) < max {
+		select {
+		case e := <-s.queue:
+			batch = append(batch, e)
+		default:
+			return batch
+		}
+	}
+	return batch
+}
+
+// insertBatch writes events in one transaction. INSERT OR IGNORE makes it
+// idempotent per request_id (the primary key).
+func (s *Store) insertBatch(ctx context.Context, batch []LogEvent) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+	stmt, err := tx.PrepareContext(ctx, `
+		INSERT OR IGNORE INTO request_log
+			(request_id, user_id, api_key_id, provider_id, connection_id, endpoint, model,
+			 status, error_code, attempts, prompt_tokens, completion_tokens, latency_ms, user_agent, started_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, e := range batch {
+		attempts := e.Attempts
+		if attempts < 1 {
+			attempts = 1
+		}
+		if attempts > 3 {
+			attempts = 3
+		}
+		if _, err := stmt.ExecContext(ctx,
+			e.RequestID, e.UserID, e.APIKeyID, nullID(e.ProviderID), nullID(e.ConnectionID),
+			e.Endpoint, e.Model, e.Status, e.ErrorCode, attempts,
+			nullInt(e.PromptTokens), nullInt(e.CompletionTokens), max(e.LatencyMS, 0),
+			nullStr(e.UserAgent), e.StartedAt.UTC().Format("2006-01-02T15:04:05.000Z"),
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func nullID(v int64) any {
+	if v == 0 {
+		return nil
+	}
+	return v
+}
+
+func nullInt(v int) any {
+	if v < 0 {
+		return nil
+	}
+	return v
+}
+
+func nullStr(v string) any {
+	if v == "" {
+		return nil
+	}
+	return v
+}
+
+// PurgeOnce deletes rows older than the retention, in batches of 500, and
+// returns how many rows it removed. It never deletes a row younger than the
+// window (cutoff computed from one clock read).
+func (s *Store) PurgeOnce(ctx context.Context) (int64, error) {
+	cutoff := time.Now().UTC().Add(-s.cfg.Retention).Format("2006-01-02T15:04:05.000Z")
+	var total int64
+	for {
+		res, err := s.db.ExecContext(ctx, `
+			DELETE FROM request_log WHERE request_id IN
+				(SELECT request_id FROM request_log WHERE started_at < ? LIMIT ?)`, cutoff, purgeBatchLimit)
+		if err != nil {
+			return total, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return total, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		total += n
+		if n < purgeBatchLimit {
+			return total, nil
+		}
+	}
+}
+
+// Query is O8: filtered, newest-first, keyset pagination by
+// (started_at, request_id) encoded in an opaque cursor.
+func (s *Store) Query(ctx context.Context, f QueryFilter) (Page, error) {
+	if f.Limit == 0 {
+		f.Limit = 50
+	}
+	if f.Limit < 1 || f.Limit > 200 {
+		return Page{}, fmt.Errorf("%w: limit must be 1-200", ErrValidation)
+	}
+	if !f.From.IsZero() && !f.To.IsZero() && f.From.After(f.To) {
+		return Page{}, fmt.Errorf("%w: from is after to", ErrValidation)
+	}
+
+	var where []string
+	var args []any
+	if f.UserID != 0 {
+		where = append(where, "user_id = ?")
+		args = append(args, f.UserID)
+	}
+	if f.Model != "" {
+		where = append(where, "model = ?")
+		args = append(args, f.Model)
+	}
+	if f.Status != 0 {
+		where = append(where, "status = ?")
+		args = append(args, f.Status)
+	}
+	if f.ErrorCode != "" {
+		where = append(where, "error_code = ?")
+		args = append(args, f.ErrorCode)
+	}
+	if !f.From.IsZero() {
+		where = append(where, "started_at >= ?")
+		args = append(args, f.From.UTC().Format("2006-01-02T15:04:05.000Z"))
+	}
+	if !f.To.IsZero() {
+		where = append(where, "started_at <= ?")
+		args = append(args, f.To.UTC().Format("2006-01-02T15:04:05.000Z"))
+	}
+	if f.Cursor != "" {
+		ts, id, err := decodeCursor(f.Cursor)
+		if err != nil {
+			return Page{}, fmt.Errorf("%w: bad cursor", ErrValidation)
+		}
+		where = append(where, "(started_at < ? OR (started_at = ? AND request_id < ?))")
+		args = append(args, ts, ts, id)
+	}
+	q := `SELECT request_id, user_id, api_key_id, provider_id, connection_id, endpoint, model,
+	             status, error_code, attempts, prompt_tokens, completion_tokens, latency_ms, user_agent, started_at
+	      FROM request_log`
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " ORDER BY started_at DESC, request_id DESC LIMIT ?"
+	args = append(args, f.Limit+1) // one extra row tells us there is a next page
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return Page{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer rows.Close()
+	var out []LogRow
+	for rows.Next() {
+		var r LogRow
+		var providerID, connectionID, prompt, completion *int64
+		var ua *string
+		var started string
+		if err := rows.Scan(&r.RequestID, &r.UserID, &r.APIKeyID, &providerID, &connectionID, &r.Endpoint, &r.Model,
+			&r.Status, &r.ErrorCode, &r.Attempts, &prompt, &completion, &r.LatencyMS, &ua, &started); err != nil {
+			return Page{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		r.ProviderID, r.ConnectionID = providerID, connectionID
+		if prompt != nil {
+			v := int(*prompt)
+			r.PromptTokens = &v
+		}
+		if completion != nil {
+			v := int(*completion)
+			r.CompletionTokens = &v
+		}
+		r.UserAgent = ua
+		r.StartedAt, _ = time.Parse("2006-01-02T15:04:05.000Z", started)
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return Page{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+
+	page := Page{Rows: out}
+	if len(out) > f.Limit {
+		page.Rows = out[:f.Limit]
+		last := page.Rows[len(page.Rows)-1]
+		cur := encodeCursor(last.StartedAt, last.RequestID)
+		page.NextCursor = &cur
+	}
+	if page.Rows == nil {
+		page.Rows = []LogRow{}
+	}
+	return page, nil
+}
+
+func encodeCursor(ts time.Time, id string) string {
+	raw := ts.UTC().Format("2006-01-02T15:04:05.000Z") + "|" + id
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func decodeCursor(c string) (string, string, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(c)
+	if err != nil {
+		return "", "", err
+	}
+	ts, id, ok := strings.Cut(string(raw), "|")
+	if !ok || ts == "" || id == "" {
+		return "", "", errors.New("malformed cursor")
+	}
+	if _, err := time.Parse("2006-01-02T15:04:05.000Z", ts); err != nil {
+		return "", "", err
+	}
+	return ts, id, nil
+}
+
+// FormatID is a small helper for opaque numeric ids in the console.
+func FormatID(id int64) string { return strconv.FormatInt(id, 10) }

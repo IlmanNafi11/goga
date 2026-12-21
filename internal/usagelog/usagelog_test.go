@@ -1,0 +1,229 @@
+package usagelog
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"goga/internal/platform"
+)
+
+func newStore(t *testing.T, tune func(*Config)) *fixture {
+	t.Helper()
+	db, err := platform.Open(platform.Config{Path: filepath.Join(t.TempDir(), "goga.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	seed, err := db.Exec(`INSERT INTO users(email, auth0_sub, created_at, updated_at) VALUES('a@example.com','auth0|a','2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, _ := seed.LastInsertId()
+	key, err := db.Exec(`INSERT INTO api_keys(user_id, key_hash, key_prefix, expires_at, created_at) VALUES(?,?,?,'2027-01-01T00:00:00Z','2026-12-21T00:00:00Z')`,
+		uid, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "sk-goga-7Qm2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kid, _ := key.LastInsertId()
+	cfg := Config{FlushInterval: 250 * time.Millisecond, BatchSize: 256, QueueSize: 1024, Retention: 24 * time.Hour}
+	if tune != nil {
+		tune(&cfg)
+	}
+	return &fixture{Store: New(db, cfg), uid: uid, kid: kid}
+}
+
+func ev(id string, status int, errorCode string) LogEvent {
+	return LogEvent{
+		RequestID: id, Endpoint: "/v1/chat/completions", Model: "m",
+		Status: status, ErrorCode: errorCode, Attempts: 1,
+		StartedAt: time.Now().UTC(),
+	}
+}
+
+// fixture wires a Store to the seeded user/key ids the log rows reference.
+type fixture struct {
+	*Store
+	uid, kid int64
+}
+
+func (f *fixture) event(id string, status int, errorCode string) LogEvent {
+	e := ev(id, status, errorCode)
+	e.UserID, e.APIKeyID = f.uid, f.kid
+	return e
+}
+
+func countRows(t *testing.T, f *fixture) int {
+	t.Helper()
+	var n int
+	if err := f.db.QueryRow(`SELECT COUNT(*) FROM request_log`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// Submit is non-blocking; a batch is flushed within the interval.
+func TestSubmitFlushesWithinInterval(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	start := time.Now()
+	if err := s.Submit(s.event("req_A", 200, "")); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for countRows(t, s) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("row not flushed within 2s (flush interval 250ms)")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("flush took %v, want well under 250ms + slack", elapsed)
+	}
+}
+
+// Exactly one row per request_id; resubmitting the same event is ignored.
+func TestDuplicateRequestIDIgnored(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	e := s.event("req_DUP", 200, "")
+	for range 3 {
+		if err := s.Submit(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Flush()
+	if n := countRows(t, s); n != 1 {
+		t.Fatalf("rows = %d, want 1", n)
+	}
+}
+
+// A batch also flushes on size, not only on time.
+func TestBatchSizeFlush(t *testing.T) {
+	s := newStore(t, func(c *Config) { c.FlushInterval = time.Hour; c.BatchSize = 3 })
+	defer s.Close()
+	for i, id := range []string{"req_1", "req_2", "req_3"} {
+		if err := s.Submit(s.event(id, 200, "")); err != nil {
+			t.Fatal(err)
+		}
+		_ = i
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for countRows(t, s) < 3 {
+		if time.Now().After(deadline) {
+			t.Fatalf("batch-size flush did not happen: rows=%d", countRows(t, s))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// Purge removes only rows older than the retention window, in bounded batches.
+func TestPurgeOnlyOlderThanRetention(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	old := s.event("req_OLD", 200, "")
+	old.StartedAt = time.Now().Add(-25 * time.Hour).UTC()
+	recent := s.event("req_NEW", 200, "")
+	if err := s.Submit(old); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Submit(recent); err != nil {
+		t.Fatal(err)
+	}
+	s.Flush()
+	if n := countRows(t, s); n != 2 {
+		t.Fatalf("rows before purge = %d, want 2", n)
+	}
+	deleted, err := s.PurgeOnce(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 1 {
+		t.Fatalf("purged %d, want 1", deleted)
+	}
+	var got string
+	if err := s.db.QueryRow(`SELECT request_id FROM request_log`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got != "req_NEW" {
+		t.Fatalf("kept %q, want req_NEW", got)
+	}
+}
+
+// A write failure never fails the caller (rank 2: log must not break the request).
+func TestSubmitNeverFailsCallerOnStoreError(t *testing.T) {
+	s := newStore(t, nil)
+	if err := s.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Submit(s.event("req_X", 200, "")); err != nil && !errors.Is(err, ErrStoreUnavailable) {
+		t.Fatalf("Submit error = %v, want nil or ErrStoreUnavailable", err)
+	}
+	s.Flush()
+	s.Close()
+}
+
+// Queue full -> synchronous insert fallback, still exactly one row.
+func TestQueueFullFallsBackToSync(t *testing.T) {
+	s := newStore(t, func(c *Config) { c.FlushInterval = time.Hour; c.QueueSize = 1; c.BatchSize = 1000 })
+	defer s.Close()
+	var stored atomic.Int64
+	for i := range 5 {
+		if err := s.Submit(s.event("req_Q"+string(rune('A'+i)), 200, "")); err != nil {
+			stored.Add(1)
+		}
+	}
+	s.Flush()
+	if n := countRows(t, s); n < 5 {
+		t.Fatalf("rows = %d, want all 5 persisted (queue + sync fallback)", n)
+	}
+}
+
+// Query (O8) filters and pages by cursor, newest first.
+func TestQueryFiltersAndCursor(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	base := time.Now().Add(-time.Hour).UTC()
+	for i := range 5 {
+		e := s.event("req_Q"+string(rune('0'+i)), 200, "")
+		if i == 4 {
+			e.Status, e.ErrorCode = 502, "provider_unavailable"
+		}
+		e.StartedAt = base.Add(time.Duration(i) * time.Minute)
+		if err := s.Submit(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Flush()
+
+	page, err := s.Query(context.Background(), QueryFilter{Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Rows) != 2 || page.Rows[0].RequestID != "req_Q4" || page.NextCursor == nil {
+		t.Fatalf("page1 = %+v (next %v), want newest 2 and a cursor", page.Rows, page.NextCursor)
+	}
+	page2, err := s.Query(context.Background(), QueryFilter{Limit: 2, Cursor: *page.NextCursor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page2.Rows) != 2 || page2.Rows[0].RequestID != "req_Q2" {
+		t.Fatalf("page2 = %+v", page2.Rows)
+	}
+	errPage, err := s.Query(context.Background(), QueryFilter{ErrorCode: "provider_unavailable", Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(errPage.Rows) != 1 || errPage.Rows[0].Status != 502 {
+		t.Fatalf("filtered = %+v", errPage.Rows)
+	}
+	if _, err := s.Query(context.Background(), QueryFilter{Limit: 201}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("limit 201: %v, want ErrValidation", err)
+	}
+	if _, err := s.Query(context.Background(), QueryFilter{Limit: 10, Cursor: "not-a-cursor"}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("bad cursor: %v, want ErrValidation", err)
+	}
+}
