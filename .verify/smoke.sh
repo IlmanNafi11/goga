@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Harness smoke: the real binary, driven like a user, evidence kept.
+# Called by scripts/verify.sh (stage "smoke") and runnable alone.
+# Drives in order, on one instance (later drives need earlier state):
+#   F1 bootstrap -> F2 providers -> F3 chat -> F5 logs -> F4 keys
+# F4 is last because it revokes the key it issued.
+# Evidence: .verify/evidence/smoke/<feature>/ survives teardown.
+set -u
+RUN_ID="${RUN_ID:-smoke}"
+. "$(dirname "$0")/lib.sh"
+V_KEY="" # set by F1 bootstrap, reused by later drives
+
+cleanup() {
+  v_stop_stub
+  v_stop
+  rm -rf "$V_RUN"
+}
+trap cleanup EXIT INT TERM
+
+v_log "== smoke run $RUN_ID"
+v_build || { v_log "build failed"; exit 1; }
+
+v_launch smoke || { v_log "launch failed"; exit 1; }
+v_doctor || { v_log "doctor failed after launch"; exit 1; }
+
+v_stub_provider "$(v_free_port)" || { v_log "stub provider failed"; exit 1; }
+
+
+fail=0
+drive() {
+  local name="$1"
+  v_log "== drive $name"
+  # Each drive is a child process that re-sources lib.sh and inherits the
+  # exported instance state; what later drives need travels via $V_RUN/key.
+  # The instance lifecycle stays here, never in a drive.
+  bash "${V_ROOT}/.verify/drives/${name}.sh" "$RUN_ID" || {
+    v_log "drive $name FAILED"
+    v_doctor || v_log "doctor failed after drive $name"
+    fail=1
+  }
+}
+
+drive f1-bootstrap
+drive f0-page
+drive f2-providers
+drive f3-chat
+drive f5-logs
+drive f4-keys
+
+if [ "$fail" -ne 0 ]; then
+  v_log "smoke FAILED; instance log follows"
+  cat "${V_INSTANCE}/goga.log"
+  exit 1
+fi
+
+# Evidence must outlive teardown: check it now, before the trap removes the run.
+v_log "== evidence"
+found=0
+for d in "$V_EVIDENCE"/"$RUN_ID"/*/; do
+  found=$((found + 1))
+  printf 'kept: %s (%s file(s))\n' "$d" "$(find "$d" -type f | wc -l)"
+done
+[ "$found" -gt 0 ] || { v_log "no evidence captured"; exit 1; }
+v_log "smoke: OK"

@@ -1,0 +1,1 @@
+{"providers":[{"id":1,"name":"stub","base_url":"http://localhost:34839/v1","enabled":true,"connections":[{"id":1,"api_key_prefix":"sk-provider-","enabled":true}]}]}

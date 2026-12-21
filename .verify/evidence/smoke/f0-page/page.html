@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Goga Console</title>
+  <link rel="stylesheet" href="/admin/static/style.css">
+</head>
+<body>
+  <header>
+    <h1>Goga Console</h1>
+    <p class="hint">Admin API: <code>/admin/api</code>. Login: Bearer token Auth0 (atau apikey Goga lokal).</p>
+  </header>
+
+  <main>
+    <section id="users">
+      <h2>Users</h2>
+      <form id="user-form">
+        <input name="email" type="email" placeholder="email" required>
+        <input name="name" placeholder="nama (opsional)">
+        <input name="auth0_sub" placeholder="auth0_sub" required>
+        <button type="submit">Tambah user</button>
+      </form>
+      <ul id="user-list"></ul>
+
+      <h3>Terbitkan apikey</h3>
+      <p class="warn">Key hanya ditampilkan <strong>sekali</strong>. Salin sekarang; tidak bisa dilihat lagi.</p>
+      <form id="key-form">
+        <input name="user_id" type="number" placeholder="user id" required>
+        <input name="expires_at" type="datetime-local" required>
+        <button type="submit">Terbitkan</button>
+      </form>
+      <pre id="key-once" hidden></pre>
+    </section>
+
+    <section id="providers">
+      <h2>Providers</h2>
+      <form id="provider-form">
+        <input name="id" type="number" value="0" min="0" title="0 = baru">
+        <input name="name" placeholder="nama" required>
+        <input name="base_url" placeholder="https://…/v1" required>
+        <input name="api_key" placeholder="api key (kosong = tidak berubah)" autocomplete="off">
+        <label><input name="enabled" type="checkbox" checked> enabled</label>
+        <button type="submit">Simpan</button>
+      </form>
+      <p class="hint">Secret tidak pernah ditampilkan ulang atau di-pre-fill.</p>
+      <ul id="provider-list"></ul>
+    </section>
+
+    <section id="logs">
+      <h2>Request log</h2>
+      <form id="log-form">
+        <input name="user_id" placeholder="user_id">
+        <input name="model" placeholder="model">
+        <input name="status" placeholder="status">
+        <input name="error_code" placeholder="error_code">
+        <input name="limit" type="number" value="50" min="1" max="200">
+        <button type="submit">Filter</button>
+      </form>
+      <table id="log-table">
+        <thead><tr><th>waktu</th><th>request</th><th>user</th><th>status</th><th>kode</th><th>attempts</th><th>ms</th><th>model</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <button id="log-more" hidden>Muat lebih banyak</button>
+    </section>
+  </main>
+
+  <footer><p id="status" role="status"></p></footer>
+  <script src="/admin/static/app.js"></script>
+</body>
+</html>

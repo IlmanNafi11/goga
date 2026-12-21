@@ -1,0 +1,1 @@
+{"rows":[{"request_id":"req_06H9DHQYKZB7X7YYDG5NAGG6CG","user_id":1,"api_key_id":1,"provider_id":1,"connection_id":1,"endpoint":"/v1/chat/completions","model":"m","status":200,"error_code":"","attempts":1,"prompt_tokens":8,"completion_tokens":2,"latency_ms":1,"user_agent":null,"started_at":"2026-12-21T04:05:53.439Z"}],"next_cursor":null}
