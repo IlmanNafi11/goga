@@ -25,7 +25,7 @@ func newStore(t *testing.T) *Store {
 
 func mustUser(t *testing.T, s *Store) User {
 	t.Helper()
-	u, err := s.CreateUser(context.Background(), "dev@example.com", "Dev", "auth0|dev")
+	u, err := s.CreateUser(context.Background(), "dev@example.com", "Dev")
 	if err != nil {
 		t.Fatalf("CreateUser: %v", err)
 	}
@@ -208,11 +208,12 @@ func TestValidateStoreUnavailable(t *testing.T) {
 	}
 }
 
-// Duplicate email / auth0 sub surface a conflict the console maps to 409.
+// Duplicate email surfaces a conflict the console maps to 409 (ADR-6: users
+// carry no IdP identity).
 func TestCreateUserConflict(t *testing.T) {
 	s := newStore(t)
 	mustUser(t, s)
-	if _, err := s.CreateUser(context.Background(), "dev@example.com", "Again", "auth0|other"); !errors.Is(err, ErrConflict) {
+	if _, err := s.CreateUser(context.Background(), "dev@example.com", "Again"); !errors.Is(err, ErrConflict) {
 		t.Fatalf("duplicate email: %v, want ErrConflict", err)
 	}
 }

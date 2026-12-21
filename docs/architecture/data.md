@@ -1,6 +1,8 @@
 # Data — Goga
 
-Skema: [schema.sql](schema.sql). Kontrak bentuk: [contracts.md](contracts.md). Semua keputusan di file ini mengikuti constraint stack (SQLite tunggal, tanpa service lain).
+Skema: [schema.sql](schema.sql) (v2, 2026-12-21 — [ADR-6](decisions/ADR-6-admin-local-auth-no-bootstrap.md)). Kontrak bentuk: [contracts.md](contracts.md). Semua keputusan di file ini mengikuti constraint stack (SQLite tunggal, tanpa service lain).
+
+Perubahan v2 → v2.1 (ADR-6): `users` kehilangan `auth0_sub` (user = pendataan customer, tanpa identitas IdP); `admins` berbentuk baru (email unik, `password_hash` bcrypt, `must_change_password`, `auth0_sub` opsional); tidak ada mekanisme bootstrap-apikey.
 
 ## Owner per entitas (satu penulis, tidak ada penulis kedua)
 
@@ -19,8 +21,8 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 
 | Tabel | Field kunci | Nullability (arti NULL) |
 |---|---|---|
-| `users` | `id` PK autoincrement, `email` unique lowercase, `auth0_sub` unique | `name` NULL = IdP tidak memberi nama |
-| `admins` | `auth0_sub` unique | — (semua field wajib) |
+| `users` | `id` PK autoincrement, `email` unique lowercase | `name` NULL = belum diisi admin (v2: tanpa kolom IdP — user murni pendataan customer, ADR-6) |
+| `admins` | `email` unique, `password_hash` (bcrypt `$2%` atau NULL), `must_change_password` (0/1), `auth0_sub` unique opsional | `password_hash` NULL = belum menyetel password (first login; sesi first-login hanya boleh `auth/password`); `auth0_sub` NULL = tidak pernah login via Auth0 |
 | `api_keys` | `key_hash` unique (hex sha-256), `key_prefix`, `status('active'\|'revoked')`, `expires_at` | `revoked_at` NULL = belum dicabut; CHECK: `status='active'` ⇒ `revoked_at` NULL |
 | `providers` | `name` unique NOCASE, `base_url` (https atau localhost http) | — |
 | `connections` | `provider_id` FK, `secret_enc` (AES-256-GCM), `secret_fingerprint` unique per provider | — |
@@ -36,6 +38,8 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 | Money | — | tidak ada kolom uang di v1 (biaya token dihitung di luar Goga; kalau nanti ada: integer minor units + kode currency, bukan float) |
 | Soft delete | `users.is_active`, `api_keys.status`, `providers.enabled`, `connections.enabled` | nilai `0`/`'revoked'` = ditolak runtime tapi baris + riwayat log tetap; setiap query auth/runtime harus memfilternya (divalidasi test Access/Registry) |
 | Status | `api_keys.status` | transisi satu arah `active → revoked`; tidak ada kembali ke active (cabut = terbitkan key baru) |
+| Secret | `admins.password_hash` | hanya bcrypt (CHECK `$2%`); plaintext password tidak pernah ditulis ke DB/log/response; seed startup menulis row dengan hash NULL + `must_change_password=1`, bukan password default |
+| State | `admins.must_change_password` | seed = 1; setelah `auth/password` sukses = 0 (satu arah); sesi first-login dibatasi `auth/password` sampai flag 0 |
 
 ## Invariants (DB vs kode)
 
@@ -43,6 +47,8 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 |---|---|---|
 | Apikey plaintext tidak pernah tersimpan (hanya sha-256) | kode Access (hash saat tulis) | data-check assert + test Access |
 | `key_hash` unik global | DB (UNIQUE) | constraint SQLite |
+| Password admin tersimpan hanya sebagai bcrypt hash; plaintext tidak pernah ditulis ke mana pun | kode Access (bcrypt saat `auth/password`); CHECK `password_hash LIKE '$2%'` di DB | data-check (negatif insert plaintext) + test Access |
+| Admin seed idempoten: startup menambah row hanya bila email belum ada; row lama tidak pernah diubah saat seed | kode platform/wiring (satu penulis `admins` = Access) | test e2e restart ganda (row tunggal, flag tak berubah) |
 | `status='active'` ⇔ belum revoked | DB (CHECK `(status='active') = (revoked_at IS NULL)`, dua arah) | constraint SQLite |
 | Secret connection tidak pernah plaintext di DB | kode Registry (AES-GCM saat tulis, decrypt hanya saat forward) | data-check assert (byte bukan `sk-` ASCII) |
 | `connections (provider_id, fingerprint)` unik — dua connection tidak berisi key yang sama | DB (UNIQUE) | constraint SQLite |
@@ -57,6 +63,19 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 - **Read-your-writes untuk cache Registry**: generation bump saat `Invalidate()`; reload single-flight; bila reload gagal, proxy memakai snapshot sebelumnya. Staleness terburuk = 1 request, dan nilainya adalah snapshot valid terakhir, bukan data kosong.
 - **Eventual, stated lag ≤ 250 ms** untuk `request_log`: antrean batch flush tiap 250 ms; konsekuensi user-visible: log permintaan yang baru selesai bisa belum terlihat di console maksimal 250 ms; crash dapat kehilangan baris log beberapa ratus ms terakhir (diterima di quality-attributes rank 2; response client tidak pernah ikut hilang).
 - Lag punya bound dan reconciler: flush timer + fallback insert sinkron saat antrean penuh; tidak ada jalur "eventual tanpa batas".
+
+## Migration v1 → v2 (ADR-6; skema terganti sebelum ada data produksi)
+
+Deployment saat ini (beta) berisi data uji, bukan produksi. Strategi: migrasi expand/contract penuh, dijalankan startup v2:
+
+| Step | Ships alone | What it does | Verified by | Rollback |
+|---|---|---|---|---|
+| 1 expand | ya | Buat tabel `admins_v2` bentuk baru; salin `admins` lama (email + `auth0_sub`, `password_hash` NULL, `must_change_password=1`) | `SELECT COUNT(*) FROM admins_v2` = COUNT lama | drop `admins_v2` |
+| 2 drop `users.auth0_sub` | ya | SQLite tidak mendukung `DROP COLUMN` lama: buat `users_v2` tanpa kolom itu, `INSERT ... SELECT` semua kolom lain, ganti nama | `COUNT(users_v2)` = COUNT users; FK `api_keys`/`request_log` di-recreate dan menghitung sama | restore `.bak` file DB |
+| 3 contract | ya | Rename `admins_v2` → `admins`; drop tabel lama; backup `.bak-2` dibuat sebelum langkah apa pun | schema_migrations versi 2 tercatat | restore `.bak-2` |
+| 4 seed admin | ya | Bila `GOGA_BOOTSTRAP_ADMIN` ter-set dan email belum ada di `admins`: insert row (hash NULL, flag 1). Skip bila sudah ada — tidak pernah menimpa | restart ganda = row tunggal | hapus row seed (manual, runbook) |
+
+Rollback: restore file `.bak-2` (copy startup, data.go mengikuti mekanisme yang sudah di-rehearse). Key apikey/revoke milik `api_keys` tidak tersentuh migrasi ini.
 
 ## Migration (expand–contract; v1 = fondasi, langkah di bawah untuk perubahan berikutnya)
 

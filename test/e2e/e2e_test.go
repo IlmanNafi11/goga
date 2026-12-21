@@ -114,25 +114,80 @@ func (i *instance) stop(t *testing.T) {
 
 func (i *instance) url(path string) string { return "http://" + i.addr + path }
 
-// bootstrap issues the first admin apikey via the one-shot admin route.
-func (i *instance) bootstrapKey(t *testing.T) string {
+// adminCookie logs in as the seeded admin and, on the first run, sets the
+// first-login password (ADR-6: no bootstrap route exists anymore). Returns
+// the goga_session cookie for later console calls.
+func (i *instance) adminCookie(t *testing.T, firstRun bool) string {
 	t.Helper()
-	resp, err := http.Post(i.url("/admin/api/bootstrap"), "application/json", nil)
+	if firstRun {
+		// First login with a seeded admin needs only the email; the marker
+		// must say a password is required.
+		resp, err := http.Post(i.url("/admin/api/auth/login"), "application/json",
+			strings.NewReader(`{"email":"admin@example.com","password":""}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var v struct {
+			MustChangePassword bool `json:"must_change_password"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&v)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || !v.MustChangePassword {
+			t.Fatalf("first login = %d, want 200 must_change_password", resp.StatusCode)
+		}
+		cookie := sessionCookie(t, resp)
+		setResp := i.postJSON(t, "/admin/api/auth/password", `{"password":"correct horse battery"}`, cookie)
+		if setResp.StatusCode != 204 {
+			t.Fatalf("set password = %d", setResp.StatusCode)
+		}
+		setResp.Body.Close()
+		cookie = sessionCookie(t, setResp)
+		return cookie
+	}
+	resp, err := http.Post(i.url("/admin/api/auth/login"), "application/json",
+		strings.NewReader(`{"email":"admin@example.com","password":"correct horse battery"}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 201 {
-		body, _ := io.ReadAll(resp.Body)
-		t.Fatalf("bootstrap status = %d: %s", resp.StatusCode, body)
+	if resp.StatusCode != 204 {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("login = %d: %s", resp.StatusCode, b)
 	}
-	var v struct {
-		APIKey string `json:"api_key"`
+	return sessionCookie(t, resp)
+}
+
+// sessionCookie pulls goga_session out of a response's Set-Cookie headers.
+func sessionCookie(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	for _, c := range resp.Cookies() {
+		if c.Name == "goga_session" && c.Value != "" {
+			return c.Name + "=" + c.Value
+		}
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&v); err != nil || v.APIKey == "" {
-		t.Fatalf("bootstrap key decode: %v", err)
+	t.Fatal("no goga_session cookie in response")
+	return ""
+}
+
+// toID renders an int64 id for URL paths.
+func toID(id int64) string {
+	b, _ := json.Marshal(id)
+	return string(b)
+}
+
+// postJSON posts a body with an optional Cookie header.
+func (i *instance) postJSON(t *testing.T, path, body, cookie string) *http.Response {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodPost, i.url(path), strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	if cookie != "" {
+		req.Header.Set("Cookie", cookie)
 	}
-	return v.APIKey
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
 }
 
 // stubProvider returns a local OpenAI-compatible server and its base URL.
@@ -163,8 +218,8 @@ func stubProvider(t *testing.T) string {
 	return strings.Replace(srv.URL, "127.0.0.1", "localhost", 1) + "/v1"
 }
 
-// registerProvider creates a provider via the console API using an admin key.
-func registerProvider(t *testing.T, inst *instance, adminKey, baseURL string) {
+// registerProvider creates a provider via the console API using a session cookie.
+func registerProvider(t *testing.T, inst *instance, cookie, baseURL string) {
 	t.Helper()
 	body, _ := json.Marshal(map[string]any{
 		"name":     "stub",
@@ -174,7 +229,7 @@ func registerProvider(t *testing.T, inst *instance, adminKey, baseURL string) {
 		},
 	})
 	req, _ := http.NewRequest(http.MethodPut, inst.url("/admin/api/providers/0"), bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer "+adminKey)
+	req.Header.Set("Cookie", cookie)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -205,7 +260,16 @@ func TestEndToEnd(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "goga.db")
 	inst := start(t, dbPath)
-	adminKey := inst.bootstrapKey(t)
+	// The deleted bootstrap route must not mint anything (ADR-6).
+	if resp, err := http.Post(inst.url("/admin/api/bootstrap"), "application/json", nil); err != nil {
+		t.Fatal(err)
+	} else {
+		resp.Body.Close()
+		if resp.StatusCode != 401 {
+			t.Fatalf("deleted bootstrap = %d, want 401", resp.StatusCode)
+		}
+	}
+	cookie := inst.adminCookie(t, true)
 
 	// Unsupported path and missing key are contract errors.
 	if resp, err := http.Get(inst.url("/v1/models")); err != nil {
@@ -241,14 +305,61 @@ func TestEndToEnd(t *testing.T) {
 		resp.Body.Close()
 	}
 
-	// No provider yet -> 503.
+	// No provider yet -> 503. The proxy path needs a Goga apikey, issued from
+	// the console as the admin (create user, then issue explicitly).
+	var issued struct {
+		APIKey string `json:"api_key"`
+	}
+	{
+		body, _ := json.Marshal(map[string]any{"email": "dev@example.com", "name": "Dev"})
+		req, _ := http.NewRequest(http.MethodPost, inst.url("/admin/api/users"), bytes.NewReader(body))
+		req.Header.Set("Cookie", cookie)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var u struct {
+			ID int64 `json:"id"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&u)
+		resp.Body.Close()
+		if resp.StatusCode != 201 || u.ID == 0 {
+			t.Fatalf("create user = %d", resp.StatusCode)
+		}
+		body, _ = json.Marshal(map[string]any{"expires_at": time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)})
+		req, _ = http.NewRequest(http.MethodPost, inst.url("/admin/api/users/"+toID(u.ID)+"/apikeys"), bytes.NewReader(body))
+		req.Header.Set("Cookie", cookie)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err = http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&issued)
+		resp.Body.Close()
+		if resp.StatusCode != 201 || issued.APIKey == "" {
+			t.Fatalf("issue key = %d", resp.StatusCode)
+		}
+	}
+	adminKey := issued.APIKey
+
+	// Without a session the console rejects the admin API…
+	if resp, err := http.Get(inst.url("/admin/api/users")); err != nil {
+		t.Fatal(err)
+	} else {
+		resp.Body.Close()
+		if resp.StatusCode != 401 {
+			t.Fatalf("no session = %d, want 401", resp.StatusCode)
+		}
+	}
+
 	if resp := chat(t, inst, adminKey, false); resp.StatusCode != 503 {
 		t.Fatalf("no provider = %d, want 503", resp.StatusCode)
 	} else {
 		resp.Body.Close()
 	}
 
-	registerProvider(t, inst, adminKey, stubProvider(t))
+	registerProvider(t, inst, cookie, stubProvider(t))
 
 	// Non-stream.
 	resp := chat(t, inst, adminKey, false)
@@ -274,7 +385,8 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("stream = %d %q", resp.StatusCode, text)
 	}
 
-	// Restart with the same DB: user, key and provider persist.
+	// Restart with the same DB: user, key, provider and the admin's password
+	// persist; the seeded admin row is not duplicated.
 	inst.stop(t)
 	inst2 := start(t, dbPath)
 	resp = chat(t, inst2, adminKey, false) // same key still valid
@@ -282,6 +394,10 @@ func TestEndToEnd(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("after restart = %d %s (persistence failed)", resp.StatusCode, body)
+	}
+	cookie2 := inst2.adminCookie(t, false) // password login survives restart
+	if cookie2 == "" {
+		t.Fatal("second-run login failed")
 	}
 
 	// Graceful shutdown: SIGTERM exits 0 and the finished log rows are kept.
@@ -294,18 +410,55 @@ func TestLogSurvivesKill9(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "goga.db")
 	inst := start(t, dbPath)
-	adminKey := inst.bootstrapKey(t)
-	registerProvider(t, inst, adminKey, stubProvider(t))
+	cookie := inst.adminCookie(t, true)
+	registerProvider(t, inst, cookie, stubProvider(t))
 
-	resp := chat(t, inst, adminKey, false)
+	resp := chat(t, inst, "sk-goga-nonexistent-key-000000", false)
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("unknown key = %d, want 401", resp.StatusCode)
+	}
+
+	// A real client key: issue one from the console first.
+	{
+		body, _ := json.Marshal(map[string]any{"email": "k9@example.com", "name": ""})
+		req, _ := http.NewRequest(http.MethodPost, inst.url("/admin/api/users"), bytes.NewReader(body))
+		req.Header.Set("Cookie", cookie)
+		req.Header.Set("Content-Type", "application/json")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var u struct {
+			ID int64 `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&u)
+		r.Body.Close()
+		body, _ = json.Marshal(map[string]any{"expires_at": time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)})
+		req, _ = http.NewRequest(http.MethodPost, inst.url("/admin/api/users/"+toID(u.ID)+"/apikeys"), bytes.NewReader(body))
+		req.Header.Set("Cookie", cookie)
+		req.Header.Set("Content-Type", "application/json")
+		r, err = http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var iss struct {
+			APIKey string `json:"api_key"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&iss)
+		r.Body.Close()
+
+		resp = chat(t, inst, iss.APIKey, false)
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
 
 	// Wait until the row is readable through the console API (async <= 250ms).
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		req, _ := http.NewRequest(http.MethodGet, inst.url("/admin/api/logs"), nil)
-		req.Header.Set("Authorization", "Bearer "+adminKey)
+		req.Header.Set("Cookie", cookie)
 		r, err := http.DefaultClient.Do(req)
 		if err == nil {
 			var page struct {
@@ -328,8 +481,9 @@ func TestLogSurvivesKill9(t *testing.T) {
 
 	inst2 := start(t, dbPath)
 	defer inst2.stop(t)
+	cookie2 := inst2.adminCookie(t, false)
 	req, _ := http.NewRequest(http.MethodGet, inst2.url("/admin/api/logs"), nil)
-	req.Header.Set("Authorization", "Bearer "+adminKey)
+	req.Header.Set("Cookie", cookie2)
 	r, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)

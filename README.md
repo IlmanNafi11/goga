@@ -17,27 +17,29 @@ export GOGA_SECRET_KEY=$(openssl rand -hex 32)   # 32 bytes, hex or raw; encrypt
 # optional
 export GOGA_ADDR=127.0.0.1:8080 # listen address (default)
 export GOGA_DB=goga.db        # SQLite file (default)
-export GOGA_BOOTSTRAP_ADMIN=you@example.com  # enables the one-shot first-admin route
-export AUTH0_DOMAIN=tenant.eu.auth0.com      # enables Auth0 admin tokens
+export GOGA_BOOTSTRAP_ADMIN=you@example.com  # seeds the first admin (email only, once; skip if present)
+export AUTH0_DOMAIN=tenant.eu.auth0.com      # optional secondary admin login via Auth0
 export AUTH0_AUDIENCE=goga-api
 
 go run ./cmd/goga
 ```
 
-First admin key on a fresh database (once; returns the key in the response):
+First admin login (once per deployment; the console shows this flow itself):
 
-```sh
-curl -X POST http://127.0.0.1:8080/admin/api/bootstrap
-```
+1. Open <http://127.0.0.1:8080/admin/>.
+2. Log in with the seeded admin's email — no password yet, so the console
+   asks for the first password (minimum 12 characters).
+3. The password is stored hashed (bcrypt); it never leaves your browser
+   except over HTTPS.
 
-Then configure a provider (the console API; `id=0` creates):
+If the seeded admin's password is lost, delete the row directly in SQLite
+(`DELETE FROM admins WHERE email = '…'`) and restart — the seed runs again.
+`GOGA_BOOTSTRAP_ADMIN` seeds an admin row only; it never issues an API key
+and there is no bootstrap route (ADR-6).
 
-```sh
-curl -X PUT http://127.0.0.1:8080/admin/api/providers/0 \
-  -H "Authorization: Bearer sk-goga-..." -H "Content-Type: application/json" \
-  -d '{"name":"openrouter","base_url":"https://openrouter.ai/api/v1",
-       "connections":[{"api_key":"sk-or-...","enabled":true}]}'
-```
+Configure a provider in the console (Provider → Tambah Provider), then issue
+a client key from a user's detail page (Management User → Detail → Terbitkan
+apikey). The plaintext key is shown once.
 
 Client request:
 
@@ -46,8 +48,6 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -H "Authorization: Bearer sk-goga-..." -H "Content-Type: application/json" \
   -d '{"model":"openai/gpt-4o-mini","messages":[{"role":"user","content":"halo"}]}'
 ```
-
-Console UI: <http://127.0.0.1:8080/admin/>.
 
 ## Docker
 

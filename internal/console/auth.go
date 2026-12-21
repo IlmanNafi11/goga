@@ -1,12 +1,15 @@
 package console
 
-// Auth0 adapter (U9). Auth0 owns admin identity (ADR-2): this file verifies
-// the RS256 access token against the tenant's JWKS and maps `sub` to the
-// admins table. No other package knows about Auth0.
+// Admin session (v2, ADR-6): password-local primary, Auth0 optional secondary.
+// CookieSession verifies the HMAC-signed goga_session cookie against the
+// admins table; Auth0Session keeps verifying RS256 bearer tokens against the
+// tenant JWKS and maps `sub` to the admins table. No other package knows
+// about either mechanism.
 
 import (
 	"context"
 	"crypto"
+	"crypto/hmac"
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
@@ -15,6 +18,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -50,7 +54,9 @@ func NewAuth0Session(cfg Auth0Config) *Auth0Session {
 // Enabled reports whether Auth0 verification is configured.
 func (s *Auth0Session) Enabled() bool { return s.cfg.Domain != "" && s.cfg.Access != nil }
 
-// Authenticate verifies the token and checks admin membership.
+// Authenticate verifies the token and checks admin membership. The row must
+// exist in admins (seeded or created by an operator); auth0_sub is stored on
+// it so the next login maps back to the same row.
 func (s *Auth0Session) Authenticate(c fiber.Ctx) (Admin, error) {
 	raw, ok := strings.CutPrefix(c.Get("Authorization"), "Bearer ")
 	if !ok || strings.Count(raw, ".") != 2 {
@@ -65,14 +71,123 @@ func (s *Auth0Session) Authenticate(c fiber.Ctx) (Admin, error) {
 	if sub == "" {
 		return Admin{}, ErrUnauthorizedAdmin
 	}
-	isAdmin, err := s.cfg.Access.IsAdmin(c.Context(), sub)
+	a, err := s.cfg.Access.GetAdminByEmail(c.Context(), email)
+	if err != nil {
+		return Admin{}, ErrForbiddenAdmin
+	}
+	if a.Auth0Sub != nil && *a.Auth0Sub != sub {
+		return Admin{}, ErrForbiddenAdmin
+	}
+	if a.Auth0Sub == nil {
+		if err := s.cfg.Access.LinkAuth0(c.Context(), a.ID, sub); err != nil {
+			return Admin{}, ErrUnauthorizedAdmin
+		}
+	}
+	return Admin{Subject: sub, Email: email, ID: a.ID, MustChangePassword: a.MustChangePassword}, nil
+}
+
+// CookieSession authenticates the goga_session cookie (HMAC-signed admin id
+// + expiry). Password-primary console login (ADR-6).
+type CookieSession struct {
+	access *access.Store
+	secret []byte
+}
+
+// NewCookieSession builds the cookie verifier.
+func NewCookieSession(store *access.Store, secret []byte) *CookieSession {
+	return &CookieSession{access: store, secret: secret}
+}
+
+// Session token: <adminID>.<unixExpiry>.<hmac(sha256, secret)> over the first
+// two fields. Compact, stateless; revocation = TTL 12 h.
+type sessionClaims struct {
+	ID    int64
+	Exp   int64
+	First bool // first-login scope: only auth/password allowed
+}
+
+func signPayload(secret []byte, payload string) string {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(payload))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func encodeSession(secret []byte, cl sessionClaims) string {
+	payload := strconv.FormatInt(cl.ID, 10) + "." + strconv.FormatInt(cl.Exp, 10) + "." + boolStr(cl.First)
+	return payload + "." + signPayload(secret, payload)
+}
+
+func boolStr(b bool) string {
+	if b {
+		return "1"
+	}
+	return "0"
+}
+
+func decodeSession(secret []byte, token string) (sessionClaims, error) {
+	var cl sessionClaims
+	parts := strings.Split(token, ".")
+	if len(parts) != 4 {
+		return cl, errors.New("session: bad shape")
+	}
+	payload := parts[0] + "." + parts[1] + "." + parts[2]
+	if !hmac.Equal([]byte(signPayload(secret, payload)), []byte(parts[3])) {
+		return cl, errors.New("session: bad signature")
+	}
+	id, err1 := strconv.ParseInt(parts[0], 10, 64)
+	exp, err2 := strconv.ParseInt(parts[1], 10, 64)
+	if err1 != nil || err2 != nil {
+		return cl, errors.New("session: bad fields")
+	}
+	if time.Now().Unix() >= exp {
+		return cl, errors.New("session: expired")
+	}
+	cl.ID, cl.Exp = id, exp
+	cl.First = parts[2] == "1"
+	return cl, nil
+}
+
+// SessionCookieName is the console session cookie.
+const SessionCookieName = "goga_session"
+
+// SessionTTL is how long a full session lives.
+const SessionTTL = 12 * time.Hour
+
+// Issue writes the session cookie for the admin.
+func Issue(c fiber.Ctx, secret []byte, a access.Admin) {
+	first := a.MustChangePassword || a.PasswordHash == nil
+	token := encodeSession(secret, sessionClaims{ID: a.ID, Exp: time.Now().Add(SessionTTL).Unix(), First: first})
+	c.Cookie(&fiber.Cookie{
+		Name: SessionCookieName, Value: token, Path: "/",
+		HTTPOnly: true, SameSite: "Strict", MaxAge: int(SessionTTL.Seconds()),
+	})
+}
+
+// Clear drops the session cookie.
+func Clear(c fiber.Ctx) {
+	c.Cookie(&fiber.Cookie{Name: SessionCookieName, Value: "", Path: "/", HTTPOnly: true, SameSite: "Strict", MaxAge: -1})
+}
+
+// Authenticate verifies the cookie and loads the admin row.
+func (s *CookieSession) Authenticate(c fiber.Ctx) (Admin, error) {
+	token := c.Cookies(SessionCookieName)
+	if token == "" {
+		return Admin{}, ErrUnauthorizedAdmin
+	}
+	cl, err := decodeSession(s.secret, token)
 	if err != nil {
 		return Admin{}, ErrUnauthorizedAdmin
 	}
-	if !isAdmin {
-		return Admin{}, ErrForbiddenAdmin
+	a, err := s.access.GetAdmin(c.Context(), cl.ID)
+	if err != nil {
+		return Admin{}, ErrUnauthorizedAdmin
 	}
-	return Admin{Subject: sub, Email: email}, nil
+	first := a.MustChangePassword || a.PasswordHash == nil
+	if first != cl.First {
+		// Row state changed since issue; re-derive scope from the row.
+		return Admin{}, ErrUnauthorizedAdmin
+	}
+	return Admin{ID: a.ID, Email: a.Email, Subject: "local", MustChangePassword: first}, nil
 }
 
 // verify checks header alg/kid, signature, exp/nbf, iss and aud.

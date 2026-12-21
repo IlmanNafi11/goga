@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -78,7 +79,7 @@ func authEnv(t *testing.T) (*env, *signer, string) {
 		JWKSURL:  jwks.URL,
 		Access:   e.access,
 	})
-	k, err := Mount(Deps{Access: e.access, Registry: e.reg, UsageLog: e.logs, Session: sess})
+	k, err := Mount(Deps{Access: e.access, Registry: e.reg, UsageLog: e.logs, Session: sess, Secret: make([]byte, 32)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,12 +131,92 @@ func TestAuth0NoSession(t *testing.T) {
 
 func TestAuth0ValidTokenMapsToAdmin(t *testing.T) {
 	e, sg, _ := authEnv(t)
-	if err := e.access.EnsureAdmin(context.Background(), "auth0|alice", "alice@example.com"); err != nil {
+	// The admin row must exist (seeded at deployment) and the sub links to it.
+	if err := e.db.SeedAdmin(context.Background(), "alice@example.com"); err != nil {
 		t.Fatal(err)
 	}
-	resp, v := e.doAuth(http.MethodGet, "/admin/api/users", sg.token(t, claims("auth0|alice", nil)))
+	if err := e.access.LinkAuth0(context.Background(), 1, "auth0|alice"); err != nil {
+		t.Fatal(err)
+	}
+	// First login state would gate the route; give the admin a password.
+	if err := e.access.SetPassword(context.Background(), 1, "correct horse battery"); err != nil {
+		t.Fatal(err)
+	}
+	resp, v := e.doAuth(http.MethodGet, "/admin/api/users", sg.token(t, claims("auth0|alice", map[string]any{"email": "alice@example.com"})))
 	if resp.StatusCode != 200 {
 		t.Fatalf("valid admin = %d %v", resp.StatusCode, v)
+	}
+}
+
+// A cookie session logs in with email+password and can call admin routes.
+func TestCookieLoginFlow(t *testing.T) {
+	e := newEnv(t)
+	if err := e.db.SeedAdmin(context.Background(), "admin@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.access.SetPassword(context.Background(), 1, "correct horse battery"); err != nil {
+		t.Fatal(err)
+	}
+	// Mount builds the cookie session itself (no injected Session).
+	k, err := Mount(Deps{Access: e.access, Registry: e.reg, UsageLog: e.logs, Secret: make([]byte, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := fiber.New()
+	app.All("/admin/api/*", k.Handler())
+
+	login := httptest.NewRequest(http.MethodPost, "/admin/api/auth/login", strings.NewReader(`{"email":"admin@example.com","password":"correct horse battery"}`))
+	login.Header.Set("Content-Type", "application/json")
+	resp, err := app.Test(login, fiber.TestConfig{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 204 {
+		t.Fatalf("login = %d", resp.StatusCode)
+	}
+	var cookie string
+	for _, c := range resp.Cookies() {
+		if c.Name == SessionCookieName {
+			cookie = c.Name + "=" + c.Value
+		}
+	}
+	if cookie == "" {
+		t.Fatal("no session cookie issued")
+	}
+	resp.Body.Close()
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/api/users", nil)
+	req.Header.Set("Cookie", cookie)
+	resp2, err := app.Test(req, fiber.TestConfig{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != 200 {
+		t.Fatalf("cookie session = %d, want 200", resp2.StatusCode)
+	}
+}
+
+// A tampered session cookie is rejected (bad signature / expired).
+func TestCookieSessionRejectsGarbage(t *testing.T) {
+	e := newEnv(t)
+	k, err := Mount(Deps{Access: e.access, Registry: e.reg, UsageLog: e.logs, Secret: make([]byte, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := fiber.New()
+	app.All("/admin/api/*", k.Handler())
+	for _, val := range []string{"junk", "1.9999999999.0.badsig", "1.1.1."} {
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/users", nil)
+		req.Header.Set("Cookie", SessionCookieName+"="+val)
+		resp, err := app.Test(req, fiber.TestConfig{Timeout: 5 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 401 {
+			t.Fatalf("cookie %q = %d, want 401", val, resp.StatusCode)
+		}
 	}
 }
 
@@ -151,7 +232,7 @@ func TestAuth0UnknownAdminForbidden(t *testing.T) {
 // Expired, wrong issuer, wrong audience, bad signature: all unauthorized.
 func TestAuth0RejectsBadTokens(t *testing.T) {
 	e, sg, _ := authEnv(t)
-	if err := e.access.EnsureAdmin(context.Background(), "auth0|alice", "alice@example.com"); err != nil {
+	if err := e.db.SeedAdmin(context.Background(), "alice@example.com"); err != nil {
 		t.Fatal(err)
 	}
 	other := newSigner(t) // signs with a key the JWKS does not know
@@ -172,12 +253,11 @@ func TestAuth0RejectsBadTokens(t *testing.T) {
 	}
 }
 
-// A local Goga key still works through the fallback session (bootstrap/e2e).
-// Uses a mounted console without an injected session, so Mount builds the
-// chain itself.
-func TestChainAllowsLocalKey(t *testing.T) {
+// A Goga API key is NOT a console credential anymore (ADR-6): it must be
+// rejected with unauthorized_admin.
+func TestChainRejectsLocalKey(t *testing.T) {
 	e := newEnv(t)
-	k, err := Mount(Deps{Access: e.access, Registry: e.reg, UsageLog: e.logs})
+	k, err := Mount(Deps{Access: e.access, Registry: e.reg, UsageLog: e.logs, Secret: make([]byte, 32)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +275,7 @@ func TestChainAllowsLocalKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		t.Fatalf("local key = %d, want 200", resp.StatusCode)
+	if resp.StatusCode != 401 {
+		t.Fatalf("local key = %d, want 401 (API keys are not console credentials)", resp.StatusCode)
 	}
 }

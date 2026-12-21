@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
 	"goga/internal/platform"
 )
 
@@ -99,12 +101,13 @@ func parseTS(s string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("access: bad timestamp %q", s)
 }
 
-// CreateUser inserts a user. Email is lowercased (schema CHECK) and unique.
-func (s *Store) CreateUser(ctx context.Context, email, name, auth0Sub string) (User, error) {
+// CreateUser inserts a user (O11). Users are customer bookkeeping only: they
+// never log in and carry no identity-provider identity (ADR-6). Email is
+// lowercased (schema CHECK) and unique.
+func (s *Store) CreateUser(ctx context.Context, email, name string) (User, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
-	auth0Sub = strings.TrimSpace(auth0Sub)
-	if email == "" || auth0Sub == "" {
-		return User{}, fmt.Errorf("%w: email and auth0_sub are required", ErrValidation)
+	if email == "" {
+		return User{}, fmt.Errorf("%w: email is required", ErrValidation)
 	}
 	ts := formatTS(now())
 	var nameArg any
@@ -112,11 +115,11 @@ func (s *Store) CreateUser(ctx context.Context, email, name, auth0Sub string) (U
 		nameArg = name
 	}
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO users(email, name, auth0_sub, created_at, updated_at) VALUES(?,?,?,?,?)`,
-		email, nameArg, auth0Sub, ts, ts)
+		`INSERT INTO users(email, name, created_at, updated_at) VALUES(?,?,?,?)`,
+		email, nameArg, ts, ts)
 	if err != nil {
 		if isUniqueViolation(err) {
-			return User{}, fmt.Errorf("%w: user email or auth0_sub already exists", ErrConflict)
+			return User{}, fmt.Errorf("%w: user email already exists", ErrConflict)
 		}
 		return User{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
@@ -331,30 +334,130 @@ func isUniqueViolation(err error) bool {
 	return strings.Contains(msg, "UNIQUE constraint failed") || strings.Contains(msg, "constraint failed: UNIQUE")
 }
 
-// EnsureAdmin upserts an admin row for an Auth0 subject. Auth0 owns the
-// identity (ADR-2); this table only records who may operate the console.
-func (s *Store) EnsureAdmin(ctx context.Context, auth0Sub, email string) error {
-	auth0Sub = strings.TrimSpace(auth0Sub)
+// Admin is a console operator row (ADR-6): seeded once at startup, sets a
+// password at first login. PasswordHash is never returned over the wire.
+type Admin struct {
+	ID                 int64     `json:"id"`
+	Email              string    `json:"email"`
+	PasswordHash       *string   `json:"-"`
+	MustChangePassword bool      `json:"must_change_password"`
+	Auth0Sub           *string   `json:"-"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+// Sentinel errors for the admin password flow (O9/O10): callers map them to
+// invalid_credentials 401 / weak_password 422.
+var (
+	ErrInvalidCredentials = errors.New("access: invalid admin credentials")
+	ErrWeakPassword       = errors.New("access: weak password")
+)
+
+// MinPasswordLen is the console password floor (contracts.md O10).
+const MinPasswordLen = 12
+
+// rowScanner matches *sql.Row; declared as an interface so access does not
+// import database/sql (arch-check R2: database/sql stays in platform).
+type rowScanner interface{ Scan(dest ...any) error }
+
+func scanAdmin(row rowScanner) (Admin, error) {
+	var a Admin
+	var email, created, updated string
+	var hash, sub *string
+	var flag int
+	if err := row.Scan(&a.ID, &email, &hash, &flag, &sub, &created, &updated); err != nil {
+		return Admin{}, err
+	}
+	a.Email = email
+	a.PasswordHash = hash
+	a.MustChangePassword = flag == 1
+	a.Auth0Sub = sub
+	a.CreatedAt, _ = parseTS(created)
+	a.UpdatedAt, _ = parseTS(updated)
+	return a, nil
+}
+
+const adminCols = `id, email, password_hash, must_change_password, auth0_sub, created_at, updated_at`
+
+// GetAdminByEmail reads one admin row (login).
+func (s *Store) GetAdminByEmail(ctx context.Context, email string) (Admin, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
-	if auth0Sub == "" || email == "" {
-		return fmt.Errorf("%w: auth0_sub and email are required", ErrValidation)
+	a, err := scanAdmin(s.db.QueryRowContext(ctx,
+		`SELECT `+adminCols+` FROM admins WHERE email = ?`, email))
+	if errors.Is(err, errNoRows) {
+		return Admin{}, ErrUserNotFound
+	}
+	if err != nil {
+		return Admin{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return a, nil
+}
+
+// GetAdmin reads one admin row by id.
+func (s *Store) GetAdmin(ctx context.Context, id int64) (Admin, error) {
+	a, err := scanAdmin(s.db.QueryRowContext(ctx,
+		`SELECT `+adminCols+` FROM admins WHERE id = ?`, id))
+	if errors.Is(err, errNoRows) {
+		return Admin{}, ErrUserNotFound
+	}
+	if err != nil {
+		return Admin{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return a, nil
+}
+
+// AuthenticateAdmin verifies email + password (bcrypt). A seeded admin with
+// no password yet logs in with email only and gets a first-login session —
+// the caller must gate it to auth/password (O9/O10, ADR-6). Unknown email
+// and wrong password are the same 401 to the caller.
+func (s *Store) AuthenticateAdmin(ctx context.Context, email, password string) (Admin, error) {
+	a, err := s.GetAdminByEmail(ctx, email)
+	if err != nil {
+		return Admin{}, ErrInvalidCredentials
+	}
+	if a.PasswordHash == nil {
+		return a, nil // first login; MustChangePassword decides the scope
+	}
+	if password == "" || bcrypt.CompareHashAndPassword([]byte(*a.PasswordHash), []byte(password)) != nil {
+		return Admin{}, ErrInvalidCredentials
+	}
+	return a, nil
+}
+
+// LinkAuth0 records the optional Auth0 subject on an admin row (secondary
+// login, ADR-6). Idempotent: only fills it when empty.
+func (s *Store) LinkAuth0(ctx context.Context, adminID int64, auth0Sub string) error {
+	auth0Sub = strings.TrimSpace(auth0Sub)
+	if auth0Sub == "" {
+		return fmt.Errorf("%w: auth0_sub is required", ErrValidation)
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO admins(auth0_sub, email, created_at) VALUES(?,?,?)
-		 ON CONFLICT(auth0_sub) DO UPDATE SET email = excluded.email`,
-		auth0Sub, email, formatTS(now()))
+		`UPDATE admins SET auth0_sub = ?, updated_at = ? WHERE id = ? AND auth0_sub IS NULL`,
+		auth0Sub, formatTS(now()), adminID)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	return nil
 }
 
-// IsAdmin reports whether the subject may operate the console.
-func (s *Store) IsAdmin(ctx context.Context, auth0Sub string) (bool, error) {
-	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM admins WHERE auth0_sub = ?`, auth0Sub).Scan(&n)
-	if err != nil {
-		return false, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+// SetPassword stores the bcrypt hash and clears must_change_password (one
+// way). Minimum length enforced here so every caller shares the policy.
+func (s *Store) SetPassword(ctx context.Context, adminID int64, password string) error {
+	if len(password) < MinPasswordLen {
+		return fmt.Errorf("%w: password must be at least %d characters", ErrWeakPassword, MinPasswordLen)
 	}
-	return n > 0, nil
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE admins SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?`,
+		string(hash), formatTS(now()), adminID)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrUserNotFound
+	}
+	return nil
 }
