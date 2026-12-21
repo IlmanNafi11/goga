@@ -4,19 +4,19 @@ Checklist dari [plan.md](plan.md). Satu unit = satu commit. Unit maju hanya bila
 
 ## Units
 
-- [ ] U0 — Toolchain + `pkg/openaiapi` + `make verify` (S, none)
-- [ ] U1 — `internal/platform`: SQLite WAL + migrasi idempoten (S, U0)
-- [ ] U2 — `internal/access`: user/apikey + `ValidateAPIKey` (M, U1)
-- [ ] U3 — `internal/registry`: provider/connection + secret AES-GCM + `Snapshot` (M, U1)
-- [ ] U4 — `internal/usagelog`: async batch + purge 1 hari + query (M, U1)
-- [ ] **CP1** — `make verify` + `./scripts/data-check.sh`
-- [ ] U5 — `internal/proxy`: non-stream + failover error-only (L, U2 U3 U4)
-- [ ] U6 — `internal/proxy`: SSE passthrough + error mid-stream (M, U5)
-- [ ] **CP2** — `make verify` + smoke overhead
-- [ ] U7 — `cmd/goga`: composition root + e2e test (M, U5 U6)
-- [ ] **CP3** — `make verify` + e2e + `kill -9` log tidak hilang
-- [ ] U8 — `internal/console`: CRUD API O5–O8, session stub (L, U2 U3 U4)
-- [ ] U9 — Auth0 admin session (M, U8)
-- [ ] U10 — Console UI (M, U9)
-- [ ] U11 — Dockerfile + runbook (S, U7 U10)
-- [ ] **CP4** — final gate: `make verify` + 3 arch script + smoke docker
+^- [x] U0 — Toolchain + `pkg/openaiapi` + `make verify` (S, none)
+^- [x] U1 — `internal/platform`: SQLite WAL + migrasi idempoten (S, U0)
+^- [x] U2 — `internal/access`: user/apikey + `ValidateAPIKey` (M, U1)
+^- [x] U3 — `internal/registry`: provider/connection + secret AES-GCM + `Snapshot` (M, U1)
+^- [x] U4 — `internal/usagelog`: async batch + purge 1 hari + query (M, U1)
+^- [x] **CP1** — `make verify` + `./scripts/data-check.sh`
+^- [x] U5 — `internal/proxy`: non-stream + failover error-only (L, U2 U3 U4)
+^- [x] U6 — `internal/proxy`: SSE passthrough + error mid-stream (M, U5)
+^- [x] **CP2** — `make verify` + smoke overhead
+^- [x] U7 — `cmd/goga`: composition root + e2e test (M, U5 U6)
+^- [x] **CP3** — `make verify` + e2e + `kill -9` log tidak hilang
+^- [x] U8 — `internal/console`: CRUD API O5–O8, session stub (L, U2 U3 U4)
+^- [x] U9 — Auth0 admin session (M, U8)
+^- [x] U10 — Console UI (M, U9)
+^- [x] U11 — Dockerfile + runbook (S, U7 U10)
+^- [x] **CP4** — final gate: `make verify` + 3 arch script + smoke docker
