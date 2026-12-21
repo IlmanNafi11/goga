@@ -9,9 +9,11 @@ for d in utils common helpers misc lib shared; do
   [ -d "internal/$d" ] && bad "junk-drawer package internal/$d exists"
 done
 
-# importers <pattern> <search-root...>: list .go files whose text contains pattern
+# importers <pattern> <search-root...>: list .go files whose text contains pattern.
+# Paths are normalized ("./x" -> "x") so the case patterns below match what
+# the rule names, whichever root was searched.
 importers() {
-  grep -rl --include='*.go' "$1" "${@:2}" 2>/dev/null || true
+  grep -rl --include='*.go' "$1" "${@:2}" 2>/dev/null | sed 's|^\./||' || true
 }
 
 # R1: fiber only in cmd, internal/proxy, internal/console
