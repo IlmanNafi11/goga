@@ -11,6 +11,9 @@
 
 * { box-sizing: border-box; }
 body { margin: 0; color: var(--fg); background: var(--surface); }
+/* Author display rules below (#login-view, #app-view, form, label) outrank
+   the UA [hidden] rule, so a hidden attribute alone would stay rendered. */
+[hidden] { display: none !important; }
 
 /* login card */
 #login-view { display: grid; place-items: center; min-height: 100vh; }

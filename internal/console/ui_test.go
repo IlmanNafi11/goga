@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -83,6 +84,23 @@ func TestUINoTokenPrompt(t *testing.T) {
 		if strings.Contains(body, bad) {
 			t.Errorf("page still references %q (ADR-6: no key/token console login)", bad)
 		}
+	}
+}
+
+// The UI toggles views with the hidden attribute. Author display rules
+// (#login-view grid, #app-view grid, form/label flex) otherwise override the
+// UA [hidden] { display: none } rule, so the stylesheet must neutralize it
+// explicitly or both the login form and console shell stay rendered.
+func TestUIHiddenAttributeNeutralized(t *testing.T) {
+	k := mounted(t)
+	app := fiber.New()
+	app.Get("/admin/static/*", k.ui().Static())
+	code, body, _ := get(t, app, "/admin/static/style.css")
+	if code != 200 {
+		t.Fatalf("style.css = %d", code)
+	}
+	if !regexp.MustCompile(`\[\s*hidden\s*\][^{]*\{[^}]*display\s*:\s*none`).MatchString(body) {
+		t.Fatal("style.css does not neutralize the hidden attribute; author display rules keep hidden views rendered")
 	}
 }
 
