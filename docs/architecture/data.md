@@ -43,7 +43,7 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 |---|---|---|
 | Apikey plaintext tidak pernah tersimpan (hanya sha-256) | kode Access (hash saat tulis) | data-check assert + test Access |
 | `key_hash` unik global | DB (UNIQUE) | constraint SQLite |
-| `status='active'` ⇔ belum revoked | DB (CHECK `status='active'` OR `revoked_at IS NOT NULL`; revoked_at NULL saat active) | constraint SQLite |
+| `status='active'` ⇔ belum revoked | DB (CHECK `(status='active') = (revoked_at IS NULL)`, dua arah) | constraint SQLite |
 | Secret connection tidak pernah plaintext di DB | kode Registry (AES-GCM saat tulis, decrypt hanya saat forward) | data-check assert (byte bukan `sk-` ASCII) |
 | `connections (provider_id, fingerprint)` unik — dua connection tidak berisi key yang sama | DB (UNIQUE) | constraint SQLite |
 | `error_code=''` ⇔ status 200 | DB (CHECK) | constraint SQLite |
