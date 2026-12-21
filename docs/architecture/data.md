@@ -1,0 +1,91 @@
+# Data — Goga
+
+Skema: [schema.sql](schema.sql). Kontrak bentuk: [contracts.md](contracts.md). Semua keputusan di file ini mengikuti constraint stack (SQLite tunggal, tanpa service lain).
+
+## Owner per entitas (satu penulis, tidak ada penulis kedua)
+
+| Entitas / tabel | Owner (satu-satunya penulis) | Pembaca lain |
+|---|---|---|
+| `users` | Access | Admin Console (via API Access) |
+| `admins` | Access | — |
+| `api_keys` | Access | Usage Log (FK cascade baca-saja via join, tidak pernah menulis) |
+| `providers`, `connections` | Provider Registry | Proxy (Snapshot in-mem), Admin Console (via API Registry) |
+| `request_log` | Usage Log | Admin Console (query read), Proxy tidak pernah membaca log |
+| `schema_migrations` | platform (satu-satunya penulis, saat startup) | semua (baca versi) |
+
+Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah ownership-nya lewat expand/contract, bukan ditulis dari dua module.
+
+## Shape (ringkas; DDL lengkap di schema.sql)
+
+| Tabel | Field kunci | Nullability (arti NULL) |
+|---|---|---|
+| `users` | `id` PK autoincrement, `email` unique lowercase, `auth0_sub` unique | `name` NULL = IdP tidak memberi nama |
+| `admins` | `auth0_sub` unique | — (semua field wajib) |
+| `api_keys` | `key_hash` unique (hex sha-256), `key_prefix`, `status('active'\|'revoked')`, `expires_at` | `revoked_at` NULL = belum dicabut; CHECK: `status='active'` ⇒ `revoked_at` NULL |
+| `providers` | `name` unique NOCASE, `base_url` (https atau localhost http) | — |
+| `connections` | `provider_id` FK, `secret_enc` (AES-256-GCM), `secret_fingerprint` unique per provider | — |
+| `request_log` | `request_id` PK (`req_`+ULID), `status` (HTTP ke client), `error_code` ('' = sukses), `attempts` 1–3 | `provider_id`/`connection_id` NULL = ditolak sebelum connection dipilih; `prompt_tokens`/`completion_tokens` NULL = provider tidak melaporkan usage; `user_agent` NULL = client tidak mengirim UA |
+
+## Field yang wajib punya aturan
+
+| Kind | Field | Aturan |
+|---|---|---|
+| Time | semua timestamp | TEXT RFC3339 UTC berakhiran `Z`; `started_at` presisi milidetik. Tidak pernah waktu lokal tanpa zona |
+| Identity | semua `id` | INTEGER AUTOINCREMENT, dibuat SQLite; id yang terhapus tidak dipakai ulang; `request_id` dibuat proxy, `req_`+ULID, unik global |
+| Personal data | `users.email`, `request_log.user_id` (+ UA, model) | retensi `request_log` 1 hari (purge batch per menit, LIMIT 500); `users` dihapus admin → `ON DELETE CASCADE` membersihkan api_key + log; pembaca data pribadi hanya console (sesi Auth0) |
+| Money | — | tidak ada kolom uang di v1 (biaya token dihitung di luar Goga; kalau nanti ada: integer minor units + kode currency, bukan float) |
+| Soft delete | `users.is_active`, `api_keys.status`, `providers.enabled`, `connections.enabled` | nilai `0`/`'revoked'` = ditolak runtime tapi baris + riwayat log tetap; setiap query auth/runtime harus memfilternya (divalidasi test Access/Registry) |
+| Status | `api_keys.status` | transisi satu arah `active → revoked`; tidak ada kembali ke active (cabut = terbitkan key baru) |
+
+## Invariants (DB vs kode)
+
+| Invariant | Enforced di | Checked by |
+|---|---|---|
+| Apikey plaintext tidak pernah tersimpan (hanya sha-256) | kode Access (hash saat tulis) | data-check assert + test Access |
+| `key_hash` unik global | DB (UNIQUE) | constraint SQLite |
+| `status='active'` ⇔ belum revoked | DB (CHECK `status='active'` OR `revoked_at IS NOT NULL`; revoked_at NULL saat active) | constraint SQLite |
+| Secret connection tidak pernah plaintext di DB | kode Registry (AES-GCM saat tulis, decrypt hanya saat forward) | data-check assert (byte bukan `sk-` ASCII) |
+| `connections (provider_id, fingerprint)` unik — dua connection tidak berisi key yang sama | DB (UNIQUE) | constraint SQLite |
+| `error_code=''` ⇔ status 200 | DB (CHECK) | constraint SQLite |
+| `connection_id` tanpa `provider_id` tidak mungkin | DB (CHECK) | constraint SQLite |
+| Tepat satu log row per request selesai | kode (UsageLog penulis tunggal, antrean 1 event/request) | integration test hitung baris; PK request_id |
+| Purge harian tak pernah menghapus log < 24 jam | kode (kalkulasi cutoff) | data-check (retensi assert) |
+
+## Consistency
+
+- **Strong, satu transaksi** untuk `api_keys`, `providers`, `connections`, `users`, `admins`: tulis via console harus langsung terlihat (terbitkan key lalu langsung dipakai; ubah connection lalu Snapshot baru). Konsekuensi user-visible: setelah PUT provider sukses, request berikutnya memakai connection baru — tidak ada jeda.
+- **Read-your-writes untuk cache Registry**: generation bump saat `Invalidate()`; reload single-flight; bila reload gagal, proxy memakai snapshot sebelumnya. Staleness terburuk = 1 request, dan nilainya adalah snapshot valid terakhir, bukan data kosong.
+- **Eventual, stated lag ≤ 250 ms** untuk `request_log`: antrean batch flush tiap 250 ms; konsekuensi user-visible: log permintaan yang baru selesai bisa belum terlihat di console maksimal 250 ms; crash dapat kehilangan baris log beberapa ratus ms terakhir (diterima di quality-attributes rank 2; response client tidak pernah ikut hilang).
+- Lag punya bound dan reconciler: flush timer + fallback insert sinkron saat antrean penuh; tidak ada jalur "eventual tanpa batas".
+
+## Migration (expand–contract; v1 = fondasi, langkah di bawah untuk perubahan berikutnya)
+
+Aturan: satu langkah satu change; backfill idempoten + resumable; drop hanya setelah satu siklus deploy penuh tanpa pembaca; langkah destruktif selalu change sendiri.
+
+| Step | Ships alone | What it does | Verified by | Rollback |
+|---|---|---|---|---|
+| 1 expand | ya | Tambah tabel/kolom nullable (`schema.sql` penuh; `schema_migrations` mencatat versi) | tabel + kolom ada; tulis lama masih jalan | `DROP TABLE`/drop kolom baru (rehearsed di data-check) |
+| 2 dual write | ya | Tulis bentuk lama + baru | mismatch count = 0 (query verifikasi) | berhenti menulis bentuk baru |
+| 3 backfill | ya | Isi data lama dalam batch 500 (`UPDATE … WHERE <kolom> IS NULL LIMIT 500`, loop) | `SELECT COUNT(*) … WHERE <kolom> IS NULL` = 0 | tidak perlu (idempoten) |
+| 4 switch read | ya | Baca bentuk baru (flag) | error rate + sampel perbandingan lama/baru | balikkan flag |
+| 5 stop old write | ya | Hapus jalur tulis lama | tidak ada penulis lama selama 1 siklus deploy | pulihkan jalur (change terpisah) |
+| 6 contract | ya | Drop kolom/tabel lama | skema cocok; 0 pembaca | restore dari backup file DB (di luar jam traffic) |
+
+Verifikasi backfill (wajib nol sebelum switch):
+
+```sql
+-- contoh untuk kolom baru X pada tabel T:
+SELECT COUNT(*) FROM T WHERE X IS NULL;  -- harus 0 setelah backfill
+```
+
+## Rollback — di-rehearse (bukan klaim)
+
+- Mekanisme: sebelum tiap langkah migrasi, platform menyalin `goga.db` → `goga.db.bak-<versi>` (file copy; WAL checkpoint dulu). Rollback langkah 1–5 = berhenti + jalankan ulang binary versi lama dengan DB hasil restore copy tersebut. Rollback langkah 6 (drop) = restore `goga.db.bak-<versi>` di luar jam traffic (kebijakan kontrak `/v1` menutup kemungkinan kebutuhan ini di jalur data inti).
+- **Rehearsal tercatat 2026-12-21** (`scripts/data-check.sh`, salinan DB di /tmp, bukan produksi): apply skema v1 (6 tabel + indeks + 4 CHECK teruji negatif), seed 1 user + 1 key + 1 provider + 1 connection + 2 log, verifikasi (hash 64-hex, fingerprint, unique api_key gagal, status 200 ⇔ error_code ''), rollback = restore `.bak` → data seed hilang, re-apply migrasi idempoten (`CREATE TABLE IF NOT EXISTS` jalan dua kali tanpa error). Output lengkap tersimpan di log review unit ini.
+- Batas rehearsal: kunci AES-256-GCM diuji sebagai byte acak non-ASCII (bukan plaintext `sk-`), bukan enkripsi berfungsi penuh; purge worker belum di-rehearse (belum ada kode) — checked by-nya test Usage Log saat implementasi.
+
+## Verifikasi menyeluruh
+
+`scripts/data-check.sh` (deterministik, python3 sqlite3, DB di /tmp): apply `schema.sql`, negatif-test CHECK (duplikat key_hash ditolak; status 200 + error_code≠'' ditolak; connection tanpa provider ditolak), assert `key_hash` 64-hex & secret bukan ASCII `sk-`, hitung log per request, purge 1 hari, restore backup, dan re-apply idempoten. Return non-zero bila ada assert gagal.
+
+Keputusan terkait: [ADR-1](decisions/ADR-1-sqlite-single-binary.md) (SQLite tunggal di dalam binary), [ADR-5](decisions/ADR-5-async-request-log-1-day-retention.md) (writer log async, retensi 1 hari).

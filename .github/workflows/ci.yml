@@ -1,0 +1,20 @@
+name: architecture-fitness
+# Gate arsitektur Goga. Aturan + arti kegagalan: docs/architecture/fitness.md.
+# Failing job = merge terblokir (set as required status check on the default branch).
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  fitness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10 # scan < 5s; batas CI jauh di atasnya
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependency rules (R0-R5)
+        run: ./scripts/arch-check.sh
+      - name: Contract examples and error shape (C1-C4)
+        run: ./scripts/contract-check.sh
+      - name: Schema constraints, purge, rollback rehearsal (D1-D3)
+        run: ./scripts/data-check.sh
