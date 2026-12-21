@@ -134,6 +134,12 @@ func run() error {
 	app.All("/admin/api/*", admin.Handler())
 	app.All("/admin/api", admin.Handler())
 
+	// Console UI: the embedded page and its assets. Unauthenticated: the page
+	// itself holds no data; its fetch calls to /admin/api enforce the session.
+	app.Get("/admin", admin.UIPage())
+	app.Get("/admin/", admin.UIPage())
+	app.Get("/admin/static/*", admin.UIStatic())
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 

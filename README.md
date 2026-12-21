@@ -78,3 +78,12 @@ make verify   # arch/contract/data checks + go vet + full test suite
 ```
 
 Requires Go 1.27+, `jq` and `python3` for the fitness scripts.
+
+## Release
+
+Current release: **v0.1.0** (2026-12-21). Pre-publish gate results and accepted
+exceptions: [release review](docs/architecture/reviews/2026-12-21-release-v0.1.0.md).
+
+- The Docker image listens on `0.0.0.0:8080` (distroless, nonroot). For
+  anything beyond loopback, put it behind a reverse proxy: in v0.1.0 Goga has
+  no TLS, no CORS allowlist and no rate limiting of its own.

@@ -17,3 +17,6 @@
 
 # se-prove decision trail (out of version control by default)
 decisions.tsv
+
+# se-audit evidence logs (reproducible; results recorded in the review docs)
+.audit/
