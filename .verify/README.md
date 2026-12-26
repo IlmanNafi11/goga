@@ -119,10 +119,11 @@ it cleans up.
 
 `.verify/evidence/` is **not committed** (`.gitignore`): every run rewrites
 `request_id`, timestamps, the ephemeral `sk-goga-` key and the session cookie,
-and the output is reproducible from `scripts/verify.sh`. Evidence from a
-reviewed run can be kept elsewhere (e.g. a `.audit/` log or a CI artifact) and
-summarized in `docs/architecture/reviews/`; git history stays free of generated
-captures.
+and the output is reproducible by re-running `scripts/verify.sh` (smoke run) or
+the specific drive / `.verify/docker-smoke.sh` / `RUN_ID=...` command that
+produced it. Evidence from a reviewed run should be saved outside git (e.g. a
+CI artifact or `.audit/` log) and summarized in `docs/architecture/reviews/`;
+git history stays free of generated captures.
 
 What counts as proof: the real user path (curl to the real binary), both the
 action and the resulting state (request, then the response and the line in

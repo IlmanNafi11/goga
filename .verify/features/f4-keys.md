@@ -67,7 +67,7 @@ revoked key stays listed with status `revoked` and no plaintext.
 
 - The issued plaintext exists only in that one response; the harness saves it
   in `.verify/evidence/<run>/f4-keys/issued.json` (`<run>` is `smoke` by
-  default, or `RUN_ID=...`).
+  default, or `RUN_ID=...`). `.verify/evidence/` is gitignored, not committed.
 - `GET /admin/api/users/{id}/apikeys` does not check that the user exists: an
   unknown user id answers 200 with `api_keys: null` (no rows), while
   `POST` to the same path is 404 `user_not_found`.
