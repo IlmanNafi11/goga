@@ -180,7 +180,7 @@ export function Providers() {
           <div className="flex items-center justify-between gap-2 px-3 py-3">
             <div>
               <h2 className="text-[17px] font-semibold leading-6">Providers</h2>
-              <p className="text-xs text-[var(--color-muted-foreground)]">OpenAI-compatible</p>
+              <p className="text-xs text-[var(--color-muted-foreground)]">OpenAI-compatible endpoints</p>
             </div>
           </div>
           {loading ? (
