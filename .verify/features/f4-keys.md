@@ -44,5 +44,5 @@ idempotent; the revoked key is 401 `api_key_expired`.
 - The issued plaintext exists only in that one response; the harness saves it
   in `.verify/evidence/smoke/f4-keys/issued.json`.
 - Revoking a user key never affects the console session (they are separate
-  mechanisms); losing the admin password is the real lockout (see F1).
+  mechanisms); losing the Google account is the real lockout (see F1).
 - `expires_at` must be in the future or the issue is refused.

@@ -139,11 +139,12 @@ type googleStub struct {
 	clientSecret string
 	authorizeURL string
 
-	srv      *httptest.Server
-	key      *rsa.PrivateKey
-	kid      string
-	nonces   sync.Map // code -> nonce
-	nextUser func(code string) (sub, email string)
+	srv    *httptest.Server
+	key    *rsa.PrivateKey
+	kid    string
+	mu     sync.Mutex
+	users  map[string][2]string // code -> {sub, email}
+	nonces sync.Map             // code -> nonce
 }
 
 func b64url(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
@@ -160,9 +161,7 @@ func newGoogleStub(t *testing.T) *googleStub {
 		authorizeURL: "https://accounts.google.com/o/oauth2/v2/auth",
 		key:          key,
 		kid:          "e2e-kid",
-	}
-	g.nextUser = func(code string) (string, string) {
-		return "google-sub-admin", "admin@example.com"
+		users:        map[string][2]string{},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
@@ -183,7 +182,10 @@ func newGoogleStub(t *testing.T) *googleStub {
 			return
 		}
 		code := r.PostForm.Get("code")
-		sub, email := g.nextUser(code)
+		g.mu.Lock()
+		u := g.users[code]
+		g.mu.Unlock()
+		sub, email := u[0], u[1]
 		nonce := ""
 		if st, ok := g.nonces.Load(code); ok {
 			nonce = st.(string)
@@ -212,20 +214,29 @@ func newGoogleStub(t *testing.T) *googleStub {
 func (g *googleStub) tokenURL() string { return g.srv.URL + "/token" }
 func (g *googleStub) jwksURL() string  { return g.srv.URL + "/jwks" }
 
-// adminCookie signs in as the seeded admin through the real Google OAuth flow:
-// GET /admin/api/auth/google (state + PKCE), then the callback with a code the
-// fake Google exchanges for a signed ID token. Returns the goga_session cookie.
-func (i *instance) adminCookie(t *testing.T, google *googleStub) string {
+// googleLoginResult is one Google OAuth attempt against the running binary.
+type googleLoginResult struct {
+	status      int
+	body        string
+	session     string // goga_session cookie, empty unless 302 issued one
+	authorize   *url.URL
+	stateCookie string
+}
+
+// googleLogin drives GET /admin/api/auth/google then GET /admin/api/auth/callback
+// through the real OAuth flow. codeSpec is the part of the authorization code
+// before the nonce (default "code"); an empty codeSkip skips the callback.
+func (i *instance) googleLogin(t *testing.T, google *googleStub, sub, email string) googleLoginResult {
 	t.Helper()
 	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	startResp, err := noRedirect.Get(i.url("/admin/api/auth/google"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ := io.ReadAll(startResp.Body)
+	_, _ = io.ReadAll(startResp.Body)
 	startResp.Body.Close()
 	if startResp.StatusCode != http.StatusFound {
-		t.Fatalf("auth/google = %d: %s", startResp.StatusCode, body)
+		t.Fatalf("auth/google = %d, want 302", startResp.StatusCode)
 	}
 	loc, err := url.Parse(startResp.Header.Get("Location"))
 	if err != nil {
@@ -233,32 +244,48 @@ func (i *instance) adminCookie(t *testing.T, google *googleStub) string {
 	}
 	state := loc.Query().Get("state")
 	nonce := loc.Query().Get("nonce")
-	if state == "" || nonce == "" {
-		t.Fatalf("auth/google redirect missing state/nonce: %s", loc)
-	}
 	var stateCookie string
 	for _, c := range startResp.Cookies() {
 		if c.Name == "goga_oauth_state" {
 			stateCookie = c.Name + "=" + c.Value
 		}
 	}
-	if stateCookie == "" {
-		t.Fatal("no oauth state cookie from auth/google")
+	if state == "" || nonce == "" || stateCookie == "" {
+		t.Fatalf("auth/google redirect incomplete: %s", loc)
 	}
 	code := "code-" + state
+	google.mu.Lock()
+	google.users[code] = [2]string{sub, email}
 	google.nonces.Store(code, nonce)
+	google.mu.Unlock()
 	req, _ := http.NewRequest(http.MethodGet, i.url("/admin/api/auth/callback?code="+url.QueryEscape(code)+"&state="+url.QueryEscape(state)), nil)
 	req.Header.Set("Cookie", stateCookie)
 	cbResp, err := noRedirect.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, _ = io.ReadAll(cbResp.Body)
+	body, _ := io.ReadAll(cbResp.Body)
 	cbResp.Body.Close()
-	if cbResp.StatusCode != http.StatusFound {
-		t.Fatalf("auth/callback = %d: %s", cbResp.StatusCode, body)
+	res := googleLoginResult{status: cbResp.StatusCode, body: string(body), authorize: loc, stateCookie: stateCookie}
+	for _, c := range cbResp.Cookies() {
+		if c.Name == "goga_session" && c.Value != "" {
+			res.session = c.Name + "=" + c.Value
+		}
 	}
-	return sessionCookie(t, cbResp)
+	return res
+}
+
+// adminCookie signs in as the seeded admin through the real Google OAuth flow.
+func (i *instance) adminCookie(t *testing.T, google *googleStub) string {
+	t.Helper()
+	res := i.googleLogin(t, google, "google-sub-admin", "admin@example.com")
+	if res.status != http.StatusFound {
+		t.Fatalf("auth/callback = %d: %s", res.status, res.body)
+	}
+	if res.session == "" {
+		t.Fatal("no goga_session cookie from callback")
+	}
+	return res.session
 }
 
 // sessionCookie pulls goga_session out of a response's Set-Cookie headers.
@@ -372,6 +399,36 @@ func TestEndToEnd(t *testing.T) {
 		resp.Body.Close()
 		if resp.StatusCode != 401 {
 			t.Fatalf("deleted bootstrap = %d, want 401", resp.StatusCode)
+		}
+	}
+	// Console auth is Google-only (ADR-7): password routes are gone, a
+	// non-allowlisted Google email is 403, and a bad state is 401.
+	for _, path := range []string{"/admin/api/auth/login", "/admin/api/auth/password"} {
+		resp := inst.postJSON(t, path, `{"email":"admin@example.com","password":"x"}`, "")
+		resp.Body.Close()
+		if resp.StatusCode != 401 {
+			t.Fatalf("POST %s = %d, want 401 (removed by ADR-7)", path, resp.StatusCode)
+		}
+	}
+	if res := inst.googleLogin(t, google, "google-sub-stranger", "stranger@example.com"); res.status != http.StatusForbidden || res.session != "" {
+		t.Fatalf("non-allowlisted Google email = %d session=%q, want 403 without session", res.status, res.session)
+	}
+	if res := inst.googleLogin(t, google, "google-sub-admin", "admin@example.com"); res.authorize == nil ||
+		res.authorize.Query().Get("code_challenge_method") != "S256" ||
+		res.authorize.Query().Get("state") == "" || res.authorize.Query().Get("nonce") == "" {
+		t.Fatalf("auth/google redirect missing PKCE/state/nonce: %v", res.authorize)
+	}
+	{
+		req, _ := http.NewRequest(http.MethodGet, inst.url("/admin/api/auth/callback?code=x&state=wrong"), nil)
+		req.Header.Set("Cookie", "goga_oauth_state=tampered")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 401 || !strings.Contains(string(body), "oauth_state_invalid") {
+			t.Fatalf("bad state callback = %d %s, want 401 oauth_state_invalid", resp.StatusCode, body)
 		}
 	}
 	cookie := inst.adminCookie(t, google)
@@ -519,6 +576,11 @@ func TestEndToEnd(t *testing.T) {
 	cookie2 := inst2.adminCookie(t, google) // Google sign-in survives restart
 	if cookie2 == "" {
 		t.Fatal("second-run login failed")
+	}
+	// The bound google_sub persisted: the same allowlisted email with a
+	// different Google subject is refused after restart.
+	if res := inst2.googleLogin(t, google, "google-sub-someone-else", "admin@example.com"); res.status != http.StatusForbidden || res.session != "" {
+		t.Fatalf("different Google sub after restart = %d session=%q, want 403 without session", res.status, res.session)
 	}
 
 	// Graceful shutdown: SIGTERM exits 0 and the finished log rows are kept.

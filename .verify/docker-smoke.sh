@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # CP4 docker smoke: run the published image against a live stub provider on the
 # host (host network), drive admin login -> provider -> chat, kill the container,
-# restart on the same volume, and check the data persisted (admin password too).
+# restart on the same volume, and check the data persisted (admin allowlist/google_sub too).
 # Usage: .verify/docker-smoke.sh <run-id>
 set -u
 cd "$(dirname "$0")/.." || exit 1

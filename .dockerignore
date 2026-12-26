@@ -8,3 +8,7 @@ dist/
 *.key
 .env
 .env.local
+
+node_modules/
+internal/console/ui/node_modules/
+.verify/
