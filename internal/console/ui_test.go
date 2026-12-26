@@ -104,6 +104,8 @@ func TestUIPageServed(t *testing.T) {
 		"Total requests", "Success rate", "Avg latency", "Total tokens", "Recent requests",
 		"Add new provider", "Refresh models", "Add model", "Probe",
 		"Status", "Time range", "Reset filters", "Request details",
+		"No routing rules yet.", "Create rule", "Create virtual key",
+		"Store this key now. It will not be shown again.", "Allowed IPs",
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("built JS missing %q", want)

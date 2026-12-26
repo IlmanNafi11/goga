@@ -32,7 +32,9 @@ grep -q '/admin/api' "$EV/app.js" && printf 'PASS: client script targets console
 for h in 'Dashboard' 'Providers' 'Routing rules' 'Virtual keys' 'Logs' \
          'Sign in to Goga' 'Continue with Google' '/admin/api/auth/google' \
          'Add new provider' 'Refresh models' 'Add model' 'Probe' \
-         'Status' 'Time range' 'Reset filters' 'Request details'; do
+         'Status' 'Time range' 'Reset filters' 'Request details' \
+         'Create rule' 'Create virtual key' 'Store this key now. It will not be shown again.' \
+         'No routing rules yet.'; do
   grep -q "$h" "$EV/app.js" && printf 'PASS: bundle has %s\n' "$h" || v_fail "bundle missing $h"
 done
 for tok in '--color-primary' '--color-background' '--color-foreground' '--color-muted-foreground' '--color-sidebar' '.dark'; do
