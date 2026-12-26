@@ -31,7 +31,7 @@ Kode v2 yang dihapus bersama password flow: `invalid_credentials`, `password_req
 | O2 `Access.ValidateAPIKey` | Gateway Proxy | Access | Tidak ada (internal, satu caller) | `arch-check.sh` R3: hanya `internal/proxy`/`internal/console` yang boleh import Access |
 | O3 `Registry.Snapshot` | Gateway Proxy | Provider Registry | Admin Console (via CRUD, bukan Snapshot) | sama — R3 |
 | O4 `UsageLog.Submit` | Gateway Proxy | Usage Log | Tidak ada (internal, satu caller) | sama — R3 |
-| O5–O8 `/admin/api/*` | Admin Console (UI) | Access / Provider Registry / Usage Log | Tidak ada (single binary, tidak ada API publik admin) | R3 + binding hanya di `internal/console` |
+| O5–O18 `/admin/api/*` | Admin Console (UI) | Access / Provider Registry / Usage Log | Tidak ada (single binary, tidak ada API publik admin) | R3 + binding hanya di `internal/console` |
 
 Belum ada konsumen produksi (greenfield, repo kosong). `request_log` retensi 1 hari membatasi discovery window; untuk perubahan breaking `/v1` yang dipertanyakan, discovery dilakukan dengan query log sebelum perubahan, dan default-nya perubahan breaking ditolak — tambah operasi baru alih-alih mengubah yang lama.
 
@@ -177,9 +177,9 @@ Contoh output:
 
 | Field | Isi |
 |---|---|
-| **Intent** | Memberikan salinan read-only semua connection aktif (provider enabled, connection enabled) beserta generation cache untuk keputusan pemilihan connection di proxy |
+| **Intent** | Memberikan salinan read-only semua connection aktif (provider enabled, connection enabled) beserta generation cache untuk keputusan pemilihan connection di proxy; `Weight` dipakai proxy untuk membagi traffic antar key milik provider yang sama |
 | **Input** | Tidak ada (snapshot in-mem; generation di-bump oleh `Invalidate()` saat Admin Console mengubah provider/connection) |
-| **Output** | `[]Connection{ID int64, ProviderID int64, BaseURL string, Secret string, Enabled bool}` + `generation uint64`. `Secret` hanya untuk header upstream, tidak pernah keluar ke response/log |
+| **Output** | `[]Connection{ID int64, ProviderID int64, BaseURL string, Secret string, Enabled bool, Weight int}` + `generation uint64`. `Secret` hanya untuk header upstream, tidak pernah keluar ke response/log. `Weight` = integer 1..100 (default 10, `connections.weight`, ADR-8); selection memilih connection enabled secara proporsional terhadap weight |
 | **Failures** | Tidak ada error di hot path; snapshot kosong = proxy menjawab `no_provider_configured` 503; reload gagal setelah `Invalidate()` → proxy memakai snapshot terakhir dan mencatat `internal_error` di log (tidak memblokir traffic) |
 | **Idempotency** | Aman di-retry (read-only, snapshot immutable) |
 | **Timeout & retry** | In-mem, < 1 ms; tanpa retry; reload dari SQLite dijaga single-flight, timeout 2 s |
@@ -196,7 +196,8 @@ Contoh output:
       "providerId": 2,
       "baseUrl": "https://openrouter.ai/api/v1",
       "secret": "sk-or-v1-REDACTED-EXAMPLE",
-      "enabled": true
+      "enabled": true,
+      "weight": 10
     }
   ]
 }
@@ -311,9 +312,9 @@ Contoh response (204, body kosong):
 | Field | Isi |
 |---|---|
 | **Intent** | Membuat (id=0) atau memperbarui provider beserta seluruh connection-nya, lalu `Invalidate()` cache proxy; secret connection tidak pernah dikembalikan di response |
-| **Input** | Path `id` (int64 ≥ 0), sesi admin (`goga_session` cookie); body `{"name": string unik, "base_url": "https://…/v1", "enabled": bool opsional (default true), "connections": [{"id": int64 opsional, "api_key": string opsional — wajib untuk connection baru, kosong = tidak berubah untuk id lama, "enabled": bool}]}` — `connections` boleh kosong (create provider dulu, key ditambah kemudian; v3 additive) |
-| **Output** | 200: `{"id", "name", "base_url", "enabled", "connections": [{"id", "api_key_prefix", "enabled"}]}` — hanya prefix, tidak pernah secret penuh; `connections` selalu array (`[]` bila kosong) |
-| **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `conflict` 409 (nama duplikat); `provider_not_found` 404 (id tidak ada); `validation_failed` 422 (`base_url` bukan http(s), connection tanpa key untuk id baru); `internal_error` 500 |
+| **Input** | Path `id` (int64 ≥ 0), sesi admin (`goga_session` cookie); body `{"name": string unik, "base_url": "https://…/v1", "enabled": bool opsional (default true), "connections": [{"id": int64 opsional, "api_key": string opsional — wajib untuk connection baru, kosong = tidak berubah untuk id lama, "enabled": bool, "weight": int opsional 1..100 default 10}]}` — `connections` boleh kosong (create provider dulu, key ditambah kemudian; v3 additive); `weight` additive v4 (ADR-8) |
+| **Output** | 200: `{"id", "name", "base_url", "enabled", "connections": [{"id", "api_key_prefix", "enabled", "weight"}]}` — hanya prefix, tidak pernah secret penuh; `connections` selalu array (`[]` bila kosong); `weight` selalu 1..100 (default 10) |
+| **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `conflict` 409 (nama duplikat); `provider_not_found` 404 (id tidak ada); `validation_failed` 422 (`base_url` bukan http(s), connection tanpa key untuk id baru, `weight` di luar 1..100 atau bukan bilangan bulat); `internal_error` 500 |
 | **Idempotency** | Idempoten per isi body (PUT penuh; mengirim body sama menghasilkan state sama; id connection baru beda hanya bila id tidak dikirim) |
 | **Timeout & retry** | p95 ≤ 150 ms; aman retry |
 | **Volume** | ≤ 1 rps; payload ≤ 100 KB |
@@ -325,8 +326,8 @@ Contoh request:
   "name": "openrouter",
   "base_url": "https://openrouter.ai/api/v1",
   "connections": [
-    { "api_key": "sk-or-v1-REDACTED-EXAMPLE", "enabled": true },
-    { "id": 1, "enabled": true }
+    { "api_key": "sk-or-v1-REDACTED-EXAMPLE", "enabled": true, "weight": 10 },
+    { "id": 1, "enabled": true, "weight": 5 }
   ]
 }
 ```
@@ -339,8 +340,8 @@ Contoh response (200):
   "name": "openrouter",
   "base_url": "https://openrouter.ai/api/v1",
   "connections": [
-    { "id": 1, "api_key_prefix": "sk-or-v1-RED", "enabled": true },
-    { "id": 2, "api_key_prefix": "sk-or-v1-RED", "enabled": true }
+    { "id": 1, "api_key_prefix": "sk-or-v1-RED", "enabled": true, "weight": 10 },
+    { "id": 2, "api_key_prefix": "sk-or-v1-RED", "enabled": true, "weight": 5 }
   ]
 }
 ```
@@ -548,9 +549,228 @@ Contoh response (204, body kosong):
 }
 ```
 
+### O14 — `GET /admin/api/providers/{id}/models` (Admin Console → Provider Registry)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Membaca daftar model milik satu provider dengan pagination halaman (server-side) untuk tabel Models di halaman Providers dan dropdown model di dialog Routing rules |
+| **Input** | Path `id` (int64 provider, wajib), sesi admin (`goga_session` cookie); query `page` (int ≥ 1, default 1), `page_size` (int 1–100, default 10) |
+| **Output** | 200: `{"models": [{"id": int64, "provider_id": int64, "model": string, "context_tokens": int \| null, "input_cost": number \| null, "output_cost": number \| null, "cache_read_cost": number \| null, "cache_write_cost": number \| null, "created_at": string, "updated_at": string}], "total": int, "page": int, "page_size": int}`. Urutan `ORDER BY id` ascending, deterministik. `null` = `-` di UI; `0` adalah nilai nyata (gratis). Cost dalam USD per 1M token, desimal maksimal 6 angka di belakang titik (disimpan sebagai integer micro-USD di DB, ADR-8) |
+| **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `validation_failed` 422 (id bukan angka, `page` < 1, `page_size` di luar 1–100); `provider_not_found` 404 (provider id tidak ada); `internal_error` 500 |
+| **Idempotency** | Read-only — aman di-retry |
+| **Timeout & retry** | p95 ≤ 50 ms; aman retry |
+| **Volume** | ≤ 5 rps; payload ≤ 100 KB |
+
+Contoh request (parameter):
+
+```json
+{
+  "provider_id": 2,
+  "page": 1,
+  "page_size": 10
+}
+```
+
+Contoh response (200):
+
+```json
+{
+  "models": [
+    {
+      "id": 7,
+      "provider_id": 2,
+      "model": "gpt-4o",
+      "context_tokens": 128000,
+      "input_cost": 2.5,
+      "output_cost": 10.0,
+      "cache_read_cost": 1.25,
+      "cache_write_cost": null,
+      "created_at": "2026-12-26T10:00:00Z",
+      "updated_at": "2026-12-26T10:00:00Z"
+    }
+  ],
+  "total": 42,
+  "page": 1,
+  "page_size": 10
+}
+```
+
+### O15 — `POST /admin/api/providers/{id}/models` (Admin Console → Provider Registry)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Menambah satu baris model manual pada provider (context dan biaya diisi manual, tidak ada auto-detect) |
+| **Input** | Path `id` (int64 provider), sesi admin; body `{"model": string (wajib, 1–200 karakter, unik per provider case-insensitive), "context_tokens": int \| null (opsional, > 0), "input_cost": number \| null (opsional, ≥ 0, USD per 1M token, maks 6 desimal → disimpan micro-USD integer), "output_cost": number \| null, "cache_read_cost": number \| null, "cache_write_cost": number \| null}` |
+| **Output** | 201: model view `{"id", "provider_id", "model", "context_tokens", "input_cost", "output_cost", "cache_read_cost", "cache_write_cost", "created_at", "updated_at"}` |
+| **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `invalid_request` 400 (body bukan JSON); `validation_failed` 422 (model kosong/> 200, context ≤ 0, cost negatif/> 6 desimal); `provider_not_found` 404; `conflict` 409 (model sudah ada pada provider ini, case-insensitive); `internal_error` 500 |
+| **Idempotency** | Tidak idempoten — POST kedua untuk model sama → 409 `conflict` |
+| **Timeout & retry** | p95 ≤ 100 ms; aman retry hanya setelah cek 409 |
+| **Volume** | ≤ 1 rps; payload ≤ 8 KB |
+
+Contoh request:
+
+```json
+{
+  "model": "gpt-4o",
+  "context_tokens": 128000,
+  "input_cost": 2.5,
+  "output_cost": 10.0,
+  "cache_read_cost": 1.25,
+  "cache_write_cost": null
+}
+```
+
+Contoh response (201):
+
+```json
+{
+  "id": 7,
+  "provider_id": 2,
+  "model": "gpt-4o",
+  "context_tokens": 128000,
+  "input_cost": 2.5,
+  "output_cost": 10.0,
+  "cache_read_cost": 1.25,
+  "cache_write_cost": null,
+  "created_at": "2026-12-26T10:00:00Z",
+  "updated_at": "2026-12-26T10:00:00Z"
+}
+```
+
+### O16 — `PUT /admin/api/providers/{id}/models/{model_id}` (Admin Console → Provider Registry)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Mengubah satu baris model milik provider: id model dan seluruh nilai manual (context + empat biaya) diganti penuh; model id boleh diganti nama selama tetap unik per provider |
+| **Input** | Path `id` (int64 provider), `model_id` (int64), sesi admin; body sama dengan O15: `{"model": string, "context_tokens": int \| null, "input_cost": number \| null, "output_cost": number \| null, "cache_read_cost": number \| null, "cache_write_cost": number \| null}` — field yang tidak dikirim = null (`-`), jadi UI selalu mengirim semua field |
+| **Output** | 200: model view yang sama dengan O15 |
+| **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `invalid_request` 400; `validation_failed` 422 (aturan sama dengan O15); `provider_not_found` 404; `not_found` 404 (model_id tidak ada di bawah provider itu); `conflict` 409 (model id baru sudah ada pada provider sama); `internal_error` 500 |
+| **Idempotency** | Idempoten per isi body (PUT penuh) |
+| **Timeout & retry** | p95 ≤ 100 ms; aman retry |
+| **Volume** | ≤ 1 rps; payload ≤ 8 KB |
+
+Contoh request:
+
+```json
+{
+  "model": "gpt-4o",
+  "context_tokens": 128000,
+  "input_cost": 2.5,
+  "output_cost": 10.0,
+  "cache_read_cost": 1.25,
+  "cache_write_cost": 0
+}
+```
+
+Contoh response (200):
+
+```json
+{
+  "id": 7,
+  "provider_id": 2,
+  "model": "gpt-4o",
+  "context_tokens": 128000,
+  "input_cost": 2.5,
+  "output_cost": 10.0,
+  "cache_read_cost": 1.25,
+  "cache_write_cost": 0,
+  "created_at": "2026-12-26T10:00:00Z",
+  "updated_at": "2026-12-26T10:05:00Z"
+}
+```
+
+### O17 — `DELETE /admin/api/providers/{id}/models/{model_id}` (Admin Console → Provider Registry)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Menghapus satu baris model dari provider; routing rule yang menargetkan model itu (nanti) gagal over ke fallback-nya; tidak menyentuh connection/secret |
+| **Input** | Path `id` (int64 provider), `model_id` (int64), sesi admin |
+| **Output** | 204 tanpa body |
+| **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `validation_failed` 422 (id/model_id bukan angka); `provider_not_found` 404 (provider tidak ada); `not_found` 404 (model_id tidak ada di bawah provider itu); `internal_error` 500 |
+| **Idempotency** | Tidak idempoten — panggilan kedua 404 `not_found` (sama dengan O6/O13) |
+| **Timeout & retry** | p95 ≤ 100 ms; jangan retry tanpa cek 404 |
+| **Volume** | ≤ 1 rps |
+
+Contoh request (parameter):
+
+```json
+{
+  "provider_id": 2,
+  "model_id": 7
+}
+```
+
+Contoh response (204, body kosong):
+
+```json
+{
+  "deleted": true
+}
+```
+
+### O18 — `POST /admin/api/providers/{id}/probe` (Admin Console → Provider Registry)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Operator menekan Probe pada satu model: Goga mengirim satu chat completion non-stream minimal ke provider lewat satu connection enabled, mengukur TTFT dan latency, dan mengembalikan hasil sukses/gagal untuk ditampilkan sebagai toast. Bukan health-check berkala (ADR-3, ADR-8) |
+| **Input** | Path `id` (int64 provider), sesi admin; body `{"model": string}` (wajib; harus ada di `provider_models` provider itu) |
+| **Output** | 200 dengan body `{"ok": bool, "model": string, "ttft_ms": int, "latency_ms": int, "http_status": int, "error_code": string, "message": string}`. `ok:true` → `http_status` 200, `error_code` `""`, `message` `"OK"`. `ok:false` → `http_status` = status upstream (0 bila timeout/connect error/tanpa connection enabled), `error_code` salah satu kode tertutup (`invalid_api_key` 401, `not_found` 404, `rate_limited` 429, `provider_unavailable` 5xx/timeout/connect, `no_provider_configured` tanpa connection enabled), `message` ringkas tanpa secret dan tanpa body mentah upstream. `ttft_ms` = waktu sampai byte pertama response provider (0 bila gagal sebelum byte pertama); `latency_ms` = total sampai response selesai. Pemilihan connection = satu attempt dengan weighted selection yang sama dengan proxy; tidak ada failover di dalam probe |
+| **Failures** | Amplop biasa untuk request yang tidak valid: `unauthorized_admin` 401; `forbidden_admin` 403; `invalid_request` 400; `validation_failed` 422 (model kosong/> 200); `provider_not_found` 404 (provider tidak ada); `not_found` 404 (model tidak ada di `provider_models` provider itu); `internal_error` 500. Kegagalan operasional upstream (401/404/429/5xx/timeout/tanpa connection) dijawab 200 `ok:false` agar UI menampilkan toast |
+| **Idempotency** | Tidak idempoten — tiap panggilan mengonsumsi token provider; tanpa retry otomatis |
+| **Timeout & retry** | Timeout server 30 s untuk request ke provider; UI membatalkan setelah 30 s; tanpa retry otomatis; p95 ≤ 30 s |
+| **Volume** | ≤ 1 rps; satu probe per baris model dari UI; payload ≤ 4 KB |
+
+Contoh request:
+
+```json
+{
+  "model": "gpt-4o"
+}
+```
+
+Contoh response (200, sukses):
+
+```json
+{
+  "ok": true,
+  "model": "gpt-4o",
+  "ttft_ms": 420,
+  "latency_ms": 1240,
+  "http_status": 200,
+  "error_code": "",
+  "message": "OK"
+}
+```
+
+Contoh response (200, upstream error):
+
+```json
+{
+  "ok": false,
+  "model": "gpt-4o",
+  "ttft_ms": 0,
+  "latency_ms": 870,
+  "http_status": 502,
+  "error_code": "provider_unavailable",
+  "message": "Upstream returned 502."
+}
+```
+
+Pemetaan alasan error yang ditampilkan UI (spec `specs/providers.md` Probe behaviour):
+
+| Hasil probe | `http_status` | `error_code` | Alasan toast |
+|---|---|---|---|
+| Key ditolak | 401 | `invalid_api_key` | `API key rejected` |
+| Model tidak ada | 404 | `not_found` | `Model not found at this provider` |
+| Kena rate limit | 429 | `rate_limited` | `Rate limited by provider` |
+| Upstream 5xx | 5xx | `provider_unavailable` | `Upstream error <code>` |
+| Timeout | 0 | `provider_unavailable` | `No response within 30s` |
+| Tanpa connection enabled | 0 | `no_provider_configured` | `No enabled connection on this provider` |
+
 ## Aturan perubahan (breaking change)
 
 - **Additive only, tanpa nomor versi** untuk `/v1` dan `/admin/api`: producer menambah field hanya sebagai opsional; consumer JSON mengabaikan field tak dikenal (Go: jangan pakai `DisallowUnknownFields`); producer tidak pernah memakai ulang nama field dengan makna baru.
+- **Daftar kode error tetap tertutup**: ADR-8 tidak menambah kode baru; probe memakai kode yang sudah ada (`invalid_api_key`, `not_found`, `rate_limited`, `provider_unavailable`, `no_provider_configured`) di dalam body 200 `ok:false`, dan kegagalan request memakai amplop biasa.
 - **Breaking** = caller yang benar berhenti bekerja: rename/hapus field response, field opsional jadi wajib, mempersempit tipe/bound, menambah kode error baru untuk caller yang switch ekshaustif, mengubah makna nilai, mengubah urutan/default. Untuk operasi internal Go: menambah method pada interface atau mengubah signature/arti sentinel error = breaking.
 - **Deprecation path**: karena single binary, internal Go tidak butuh versi (kedua sisi deploy bersamaan); external `/v1` tidak pernah menghapus field — bila perlu perubahan besar, buka path `/v2` dan `/v1` tetap hidup minimal 90 hari sejak diumumkan, dengan sinyal pemakaian dari `request_log` (distinct user-agent; retensi 1 hari, jadi query dijalankan sebelum keputusan pencabutan).
 - **Perubahan yang sudah terjadi (diklasifikasikan dengan aturan ini, 2026-12-21, sebelum rilis — belum ada consumer produksi)**:
@@ -561,6 +781,7 @@ Contoh response (204, body kosong):
   - Menghapus field `auth0_sub` dari `POST /admin/api/users` dan dari row `users` → **breaking** (field request wajib hilang); belum ada consumer produksi, dan keberadaannya sendiri adalah cacat konsep (user = pendataan customer).
   - Menambah O9 `auth/login`, O10 `auth/password`, cookie sesi `goga_session`, kode `invalid_credentials`/`password_required`/`weak_password` → **non-breaking** (operasi/field baru; caller lama mengabaikan). (Kemudian dihapus oleh ADR-7 di bawah.)
   - **ADR-7 (2026-12-26)**: mengganti O9 `POST /admin/api/auth/login` dan O10 `POST /admin/api/auth/password` dengan O9 `GET /admin/api/auth/google` dan O10 `GET /admin/api/auth/callback`; menghapus kode `invalid_credentials`, `password_required`, `weak_password`; menambah `oauth_state_invalid`, `oauth_denied`; menghapus Auth0 Bearer. Klasifikasi: **breaking** untuk O9/O10 dan daftar kode error (endpoint/token dihapus) — diizinkan karena belum ada consumer produksi (single binary, rilis v0.1.0 pra-publik, admin operator hanya UI bawaan) sesuai [ADR-7](decisions/ADR-7-google-signin-only.md). `goga_session` cookie tetap nama dan bentuknya (token HMAC berubah ke 3 field `<id>.<exp>.<sig>`).
+  - **ADR-8 (2026-12-26)**: menambah field opsional `weight` (1..100, default 10) pada connection di O7 dan pada output `ConnectionView`, menambah `Weight` pada O3 snapshot, dan menambah ops baru O14–O18 (`GET/POST /admin/api/providers/{id}/models`, `PUT/DELETE /admin/api/providers/{id}/models/{model_id}`, `POST /admin/api/providers/{id}/probe`). Klasifikasi: **non-breaking** (field opsional tambahan; caller lama mengabaikan `weight`; tanpa kode error baru; tanpa mengubah urutan/default field lama). Tidak ada consumer yang berhenti bekerja — sesuai [ADR-4](decisions/ADR-4-additive-contract-evolution.md).
 
 ## Check
 

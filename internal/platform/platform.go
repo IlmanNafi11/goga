@@ -26,7 +26,7 @@ var schemaSQL string
 // Keep internal/platform/schema.sql byte-identical to docs/architecture/schema.sql
 // (TestSchemaMatchesDesign); a change there bumps this constant and ships as a
 // new migration step, never as an edit of an applied one.
-const schemaVersion = 3
+const schemaVersion = 4
 
 // SeedAdmin is called once after Open by the composition root: it seeds the
 // admin allowlist row from GOGA_BOOTSTRAP_ADMIN (email only, google_sub NULL).
@@ -148,6 +148,7 @@ func (d *DB) migrate() error {
 		}},
 		{2, "v2-admin-local-auth", d.migrateV1toV2},
 		{3, "v3-google-signin", d.migrateV2toV3},
+		{4, "v4-provider-models-weight", d.migrateV3toV4},
 	}
 	if !hasData {
 		// Empty file: schema.sql already is the current shape; record every
@@ -278,6 +279,42 @@ func (d *DB) migrateV2toV3() error {
 			_, _ = d.Exec(`PRAGMA foreign_keys=ON`)
 			return err
 		}
+	}
+	return nil
+}
+
+// migrateV3toV4 is additive (ADR-8): connections gains weight (default 10,
+// 1..100) and provider_models is created. Idempotent: both steps are
+// no-ops when the column/table already exist.
+func (d *DB) migrateV3toV4() error {
+	var hasWeight int
+	if err := d.QueryRow(
+		`SELECT COUNT(*) FROM pragma_table_info('connections') WHERE name = 'weight'`,
+	).Scan(&hasWeight); err != nil {
+		return err
+	}
+	if hasWeight == 0 {
+		if _, err := d.Exec(
+			`ALTER TABLE connections ADD COLUMN weight INTEGER NOT NULL DEFAULT 10 CHECK (weight BETWEEN 1 AND 100)`,
+		); err != nil {
+			return err
+		}
+	}
+	if _, err := d.Exec(`
+CREATE TABLE IF NOT EXISTS provider_models (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider_id      INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+  model            TEXT    NOT NULL COLLATE NOCASE CHECK (length(model) BETWEEN 1 AND 200),
+  context_tokens   INTEGER CHECK (context_tokens IS NULL OR context_tokens > 0),
+  input_cost_usd  INTEGER CHECK (input_cost_usd IS NULL OR input_cost_usd >= 0),
+  output_cost_usd INTEGER CHECK (output_cost_usd IS NULL OR output_cost_usd >= 0),
+  cache_read_usd  INTEGER CHECK (cache_read_usd IS NULL OR cache_read_usd >= 0),
+  cache_write_usd INTEGER CHECK (cache_write_usd IS NULL OR cache_write_usd >= 0),
+  created_at       TEXT    NOT NULL,
+  updated_at       TEXT    NOT NULL,
+  UNIQUE (provider_id, model)
+)`); err != nil {
+		return err
 	}
 	return nil
 }

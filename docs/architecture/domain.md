@@ -14,13 +14,15 @@ Sumber istilah: brief proyek + interview pemilik 2026-12-20 (Q1–Q6) + quality-
 | Allowlist | Tabel `admins` (email unik lowercase) = daftar email Google yang boleh masuk console; email di luar daftar ditolak 403 `forbidden_admin` |
 | `google_sub` | Subject Google (`sub` pada ID token) yang terikat ke satu baris `admins` pada login Google pertama sukses; NULL = allowlisted tetapi belum pernah login; satu sub hanya bisa terikat ke satu admin |
 | Provider | Layanan LLM upstream OpenAI-compatible custom yang didaftarkan admin |
-| Connection | Satu entri API key milik satu Provider; satu Provider bisa punya banyak connection (mis. OpenRouter × 3) |
+| Connection | Satu entri API key milik satu Provider; satu Provider bisa punya banyak connection (mis. OpenRouter × 3); setiap connection punya `weight` (1..100, default 10) yang menentukan porsi traffic |
+| Provider model | Model yang didaftarkan manual pada satu Provider beserta context window dan biaya input/output/cache read/cache write (USD per 1M token) — diisi manual, tidak pernah di-auto-detect; `0` = gratis, NULL = `-` ([ADR-8](decisions/ADR-8-provider-models-weight-probe.md)) |
+| Probe | Uji operator-triggered yang mengirim satu chat completion non-stream minimal ke satu Provider lewat satu connection enabled, mengukur TTFT + latency + status; bukan health-check berkala dan tidak menulis log ([ADR-3](decisions/ADR-3-error-only-connection-failover.md), [ADR-8](decisions/ADR-8-provider-models-weight-probe.md)) |
 | Failover | Pindah ke connection/provider berikutnya saat error 401/429/5xx/timeout, hanya sebelum first byte diteruskan |
 | Request log (log) | Satu baris per Client request yang selesai (sukses atau gagal final): model, status, token, latency; retry internal tidak membuat baris baru |
 | Token usage | Jumlah token prompt/completion yang dilaporkan provider, dicatat di log |
 | Expiry | Waktu habis masa berlaku apikey; lewat expiry → ditolak, tanpa perlu dihapus |
 | Base URL | Endpoint OpenAI-compatible yang Goga expose ke Client |
-| Model | Nama model yang diminta Client; diteruskan apa adanya ke Provider (Goga tidak punya katalog model) |
+| Model | Nama model yang diminta Client; diteruskan apa adanya ke Provider (Goga tidak punya katalog model otomatis, tetapi Provider Registry menyimpan daftar model manual per Provider — nama model, context, biaya — sebagai data referensi untuk UI dan routing rules ([ADR-8](decisions/ADR-8-provider-models-weight-probe.md)) |
 
 Term dengan dua makna dipisah: "apikey" selalu berarti kunci Goga milik User; kunci milik Provider selalu disebut "connection". Kata "key" sendiri tidak dipakai tanpa awalan.
 
@@ -29,7 +31,7 @@ Term dengan dua makna dipisah: "apikey" selalu berarti kunci Goga milik User; ku
 | Boundary | Owns state | Owns a term | Changes alone | Fails alone | Tests passed |
 |---|---|---|---|---|---|
 | Access | Ya: tabel user + apikey (hashed) + admin allowlist (`email`, `google_sub`) | "apikey", "User", "Expiry", "Allowlist" | Ya: kebijakan expiry/hash/allowlist berubah sendiri | Tidak: proxy tak bisa auth siapa pun | 3/4 |
-| Provider Registry | Ya: tabel provider + connection | "Provider", "Connection" | Ya: tambah field provider tanpa sentuh proxy | Ya: cache in-mem tetap melayani forward | 4/4 |
+| Provider Registry | Ya: tabel provider + connection + provider_models | "Provider", "Connection", "Provider model", "Weight", "Probe" | Ya: tambah field provider/model tanpa sentuh proxy | Ya: cache in-mem tetap melayani forward | 4/4 |
 | Gateway Proxy | Ya: state request in-flight (pilihan connection, timer); tidak menulis tabel lain | "Failover", "Base URL" | Ya: strategi failover berubah sendiri | Tidak: ini data plane, mati = semua mati | 3/4 |
 | Usage Log | Ya: tabel request log; satu-satunya penulis log | "Request log", "Token usage", "retensi" | Ya: skema log/retensi berubah sendiri | Ya: proxy tetap melayani (log async; gagal tulis log tidak gagalkan request, rank 2 > kelengkapan log) | 4/4 |
 | Admin Console | Ya: tabel `admins` (allowlist email + `google_sub` terikat) lewat Access; sesi = cookie `goga_session` ter-sign; UI stateless; flow OAuth Google di `internal/console` | "Admin", "Google sign-in", "Allowlist", "`google_sub`" | Ya: UI/auth berubah sendiri | Ya: proxy dan apikey tetap jalan | 4/4 |
@@ -61,6 +63,9 @@ Semua boundary lolos ≥3/4; tidak ada yang perlu dicatat sebagai folder. Gatewa
 | Setiap Client request yang selesai menghasilkan tepat satu log row (retry internal tidak menambah baris) | Usage Log (penulis tunggal; Proxy hanya mengirim event) | Integration test hitung baris per request | Fail test |
 | Failover hanya terjadi sebelum first byte diteruskan; stream yang sudah mulai tidak di-retry | Gateway Proxy | Integration test stub 429 → 200 dan stub 429 setelah first byte | Fail test |
 | Semua connection gagal → Client menerima error berformat OpenAI, bukan 5xx generik | Gateway Proxy | Integration test stub semua 429 | Fail test |
+| Traffic antar connection enabled dalam satu provider dibagi proporsional terhadap `weight` (1..100, default 10); connection disabled tidak pernah menerima traffic | Gateway Proxy (weighted selection di `internal/proxy` failover) + Provider Registry (validasi weight saat tulis) | Unit test distribusi `internal/proxy` (weight 10:5 → rasio ≈ 2:1 dalam toleransi statistik) + test registry menolak weight 0/101 | Fail test; perubahan weight tidak berpengaruh |
+| Context dan biaya model hanya diisi manual oleh admin; tidak ada jalur auto-detect atau panggilan `/models` provider untuk mengubah data model | Provider Registry + Admin Console (O15/O16 hanya menerima nilai dari request) | Test console: create/update model memakai nilai request apa adanya; tidak ada fungsi fetch model | Fail test; data model dianggap diekstrak tanpa izin |
+| Probe hanya berjalan saat operator meminta (`POST /admin/api/providers/{id}/probe`), tidak pernah otomatis/berkala, dan tidak menulis baris `request_log` | Admin Console (O18) | Test console: jumlah baris request_log sebelum/sesudah probe sama; tidak ada ticker/prober di proxy/console | Fail test; melanggar [ADR-3](decisions/ADR-3-error-only-connection-failover.md) dan [ADR-8](decisions/ADR-8-provider-models-weight-probe.md) |
 | Log lebih tua dari retensi dihapus otomatis tanpa langkah manual | Usage Log (pekerja pembersihan internal) | Test dengan clock palsu + fitness check retention | Fail test; log menumpuk melanggar rank 4 |
 | `admins` hanya berisi allowlist email + `google_sub` unik; tidak ada kolom atau nilai password/hash password | DB (skema v3) + Access (`BindGoogleSub`) | data-check (assert kolom password tidak ada; negatif duplikat email & `google_sub`) + test platform/access | Fail test; row dianggap cacat, migrasi ditolak |
 | Login admin hanya diterima bila email Google terverifikasi ada di allowlist `admins` DAN `google_sub` cocok (NULL diikat sekali) | Admin Console (`GoogleAuth.Callback`) + Access (`BindGoogleSub` menolak sub milik admin lain dengan `ErrConflict`) | Test console dengan fake Google (allowlist 403, sub mismatch 403, bad state 401, bad ID token 401) | Fail test; login ditolak 403 `forbidden_admin` / 401 |
@@ -74,6 +79,7 @@ Setiap invariant punya tepat satu enforcing boundary dan satu check; tidak ada s
 2. User = pendataan customer tanpa identitas IdP; admin ≠ user; apikey hanya diterbitkan eksplisit oleh admin dari halaman user, tanpa jalur bootstrap. — [ADR-6](decisions/ADR-6-admin-local-auth-no-bootstrap.md)
 3. Admin = allowlist email di `admins` (seed `GOGA_BOOTSTRAP_ADMIN`), terikat `google_sub` pada login Google pertama; tidak ada password admin di mana pun. — [ADR-7](decisions/ADR-7-google-signin-only.md)
 4. Log = satu baris per request selesai, bukan per percobaan retry; retry terlihat di field, bukan baris tambahan. — [ADR-5](decisions/ADR-5-async-request-log-1-day-retention.md)
-5. Model tidak dikatalogkan Goga — diteruskan apa adanya; katalog model (mapping/blokir) adalah scope baru jika pernah diminta.
+5. Model tidak dikatalogkan Goga secara otomatis — diteruskan apa adanya ke Provider; daftar model per provider hanya data referensi manual (context, biaya) yang diisi admin, bukan katalog otomatis ([ADR-8](decisions/ADR-8-provider-models-weight-probe.md)). Katalog model (mapping/blokir) tetap scope baru jika pernah diminta.
+6. Connection dalam satu provider dibagi traffic berdasarkan `weight` (default 10, rentang 1..100); `weight` dan daftar model manual dimiliki Provider Registry, bukan Gateway Proxy. Probe adalah aksi operator satuan, bukan health prober berkala. — [ADR-3](decisions/ADR-3-error-only-connection-failover.md), [ADR-8](decisions/ADR-8-provider-models-weight-probe.md)
 
 Nama boundary di file ini (Access, Provider Registry, Gateway Proxy, Usage Log, Admin Console) wajib dipakai identik di `building-blocks.md` nanti.

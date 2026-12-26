@@ -1,5 +1,35 @@
 # Architecture work plan — Goga
 
+## Routing v4 — Providers page menuju Straye + UI System parity (2026-12-26)
+
+Restated request: halaman Providers console Goga memiliki semua kemampuan yang ada di desain Straye (sub-sidebar provider + detail dengan configuration keys ber-Weight, model list manual dengan context/cost/cache, Probe, dialog create/edit/delete) dan UI System console sama dengan design system Straye — dirancang lengkap sebagai dokumen arsitektur sebelum implementasi.
+
+Primary skill: `arch-record-decision` — kemampuan baru (weight, provider models, probe) mengubah skema, kontrak admin API, domain, dan batas module: **ADR-8**. Propagasi yang sudah ditulis di change ini: `arch-design-interfaces` (contracts.md O3/O7 additive + O14–O18), `arch-design-data` (data.md + schema.sql v4 + `internal/platform/schema.sql` + `scripts/data-check.sh`), `arch-model-domain` (domain.md istilah/invariant), `arch-design-module-boundaries` (building-blocks.md), `arch-define-fitness-functions` (fitness.md D1/D4 + coverage), `arch-diagram-flow` (diagrams/flow-probe.svg). UI System parity ada di `ui-system.md` §"Providers page — routing requirements & Straye parity" + `scripts/ui-parity-check.sh`.
+
+Sumber desain: `/data/home/projects/design/goga/docs/design/` (specs/providers.md, components.md, tokens.json, language.md, typography.md, motion.md, accessibility.md, ia.md, flows.md) dan Straye file **Goga** `m974yrdhjpw4wh9maryfngv6cx8mr7na` (artboard Providers — Detail `gxqivc97uo8h`, Providers — Phone 390 `vz9ttausxspc`, Add provider `9lm4ouqlxsuu`, Add provider key `4n1wi1hapl2m`, Probe toasts `vcwdfyrv2p70`).
+
+Keputusan owner 2026-12-26: pastikan Providers page punya semua kemampuan di desain Straye dan UI System sama dengan Straye; hanya merancang dulu (tidak implementasi kode).
+
+Asumsi (masing-masing punya falsifier):
+- A1: Probe dijalankan sinkron dari endpoint terpisah (`POST /admin/api/providers/{id}/probe`) dengan timeout 30 s dan tidak menulis `request_log`; falsifier: owner ingin probe tercatat sebagai traffic di log → tambahkan field `source='probe'` ke `request_log` via ADR baru.
+- A2: Daftar model per Provider diisi manual (Add model) + nama unik per provider case-insensitive; Refresh models dari provider `/models` tetap di luar scope ADR-8 (tidak ada op discovery); falsifier: owner menuntut tombol Refresh models aktif → ADR tambahan untuk `POST /admin/api/providers/{id}/models/refresh`.
+- A3: Weight dibagi proporsional terhadap weight antar connection enabled milik provider yang sama (integer 1..100, default 10); falsifier: owner ingin weighted round-robin deterministik bukan proporsional → ganti fungsi pemilihan di `failover.order` tanpa ubah kontrak.
+- A4: Biaya disimpan sebagai integer micro-USD per 1M token (bukan float) dan diekspos sebagai number desimal maks 6 angka; falsifier: harga perlu presisi > 6 desimal → ubah skala integer.
+- A5: Selected provider di URL: SPA saat ini `/admin/providers` dengan state (`selectedId`), desain memakai `/providers/<id>`; unit UI menambah route `/providers/:id` tanpa mengubah endpoint.
+
+| Unit | Done when | Proof |
+|---|---|---|
+| X1 Tokens parity + komponen shell | `internal/console/ui/src/styles/globals.css` mendefinisikan `--opacity-muted` (70%), `--opacity-disabled` (55%), `--font-weight-regular/medium/semibold/bold` (400/500/600/700), `--ease-linear` (`linear`), `--text-body--letter-spacing` (`0`); `scripts/ui-parity-check.sh` exit 0 (membaca `docs/design/tokens.json` dan `globals.css`, gagal saat token hilang) | `./scripts/ui-parity-check.sh` |
+| X2 Registry — connection.weight + weighted proxy | `connections.weight` 1..100 default 10 tersimpan lewat O7 dan muncul di `ConnectionView`/`Connection` snapshot; `internal/proxy` memilih connection enabled proporsional weight (weight 10:5 ≈ 2:1 pada test distribusi); test menolak weight 0/101/bukan angka | `go test ./internal/registry/ ./internal/proxy/` |
+| X3 Registry + console — provider_models CRUD | tabel `provider_models` dilayani O14–O17 (list paginasi, add, update, delete), validasi model 1..200 unik case-insensitive per provider, context > 0, cost ≥ 0 maks 6 desimal, cascade delete provider; unit test O14–O17 hijau | `go test ./internal/registry/ ./internal/console/ -run 'Model'` |
+| X4 Registry + console — probe O18 | `POST /admin/api/providers/{id}/probe` mengirim chat completion minimal via stub provider, mengembalikan `ok/ttft_ms/latency_ms/http_status/error_code/message`, timeout 30 s, tidak menulis `request_log`, tidak ada prober background; test mencakup sukses, 401, 404, 429, 5xx, timeout, tanpa connection enabled | `go test ./internal/registry/ ./internal/console/ -run 'Probe'` |
+| X5 UI Providers — sub-nav + header + dialogs | `Providers.tsx` mengikuti ui-system.md parity table: sub-nav 56px item (28×28 frame + 8px dot + host, count, filter > 12), header badge Enabled + meta `N configuration keys` / `N models`, Create provider dialog (Name, Base URL, Enabled, judul `Add provider`), Edit provider, Add/Edit/Delete key (Weight 1..100 default 10, Enabled, reveal secret), catatan: provider Enabled switch tetap sebagai kontrol (badge ditambah) | `go test ./internal/console/ -run UI && (cd internal/console/ui && bun run build)` |
+| X6 UI Providers — models table + Probe | tabel Models membaca O14 dengan kolom Model/Context/Input/Output/Cache read/Cache write/Probe/Update, pagination 48px, Add/Update/Delete model dialogs, Probe button + 30 s client timeout + Sonner toast sukses/gagal/loading, phone stacked cards + provider chooser Select; `ui_test.go` dan `.verify/drives/f0-page.sh` mencakup label baru | `go test ./internal/console/ -run UI && ./scripts/verify.sh` |
+| X7 UI System parity | selisih lain vs Straye pada `ui-system.md` parity table diterapkan: sidebar `WORKSPACE` label + `AI GATEWAY` wordmark + account row, phone bottom nav label `Rules`/`Keys`, table header/row heights, Switch size variant, destructive token, pagination komponen dipakai di semua tabel; `scripts/ui-parity-check.sh` tetap exit 0 | `./scripts/ui-parity-check.sh && go test ./internal/console/ -run UI` |
+| X8 e2e + harness + docs final | `.verify/drives/f2-providers.sh` diperluas (weight, models CRUD, probe via stub provider) + feature map; e2e test; `ui-system.md` gap table diupdate status implementasi; `make verify` hijau | `make verify && ./scripts/verify.sh` |
+
+Catatan: X1 dan X3/X4 bisa paralel (file berbeda); X5 menunggu X2–X4; X6 menunggu X5; X7 paralel X6; X8 terakhir (baris terakhir work list).
+
 ## Routing v3 — migrasi admin ke Google sign-in langsung (direct Google OAuth) + UI System dari Straye (2026-12-26)
 
 Restated request: Goga's admin console stops authenticating with email + password and accepts only Google sign-in via **direct Google OAuth/OIDC** (owner decision 2026-12-26: "direct google auth", not Auth0-brokered), while the console UI is rebuilt to match the Goga design system already drawn in Straye (shadcn/ui, light/dark/system, desktop + mobile, paginated tables, reusable components), delivered as a documented design architecture before any code is written.

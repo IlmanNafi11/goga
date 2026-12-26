@@ -367,6 +367,89 @@ flowchart TD
 
 **Checkpoint CP-W3 (final)** — setelah W12: `make verify` + ketiga arch script + smoke; update `tasks/todo.md`.
 
+## Routing v4 (2026-12-26) — Providers page lengkap + UI System parity dengan Straye
+
+Restated request: halaman Providers console punya semua kemampuan desain Straye (provider sub-sidebar, configuration keys dengan Weight/Enabled/Action, manual model list dengan context/cost/cache + Probe, semua dialog) dan UI System console sama dengan design system Straye. Dirancang dulu lewat [ADR-8](../docs/architecture/decisions/ADR-8-provider-models-weight-probe.md) sebelum implementasi.
+
+Rincian lengkap + asumsi A1–A5: `docs/architecture/plan.md` §Routing v4.
+
+### X1: Tokens parity + komponen shell
+
+- Does: tambah `--opacity-muted` (70%), `--opacity-disabled` (55%), `--font-weight-regular/medium/semibold/bold` (400/500/600/700), `--ease-linear` (`linear`) di `internal/console/ui/src/styles/globals.css` `@theme`; perbaiki komponen shell agar sama dengan Straye (`ui-system.md` parity table): Switch size variant (36×20 desktop, 40×24 phone), Badge status, dsb.
+- Done when: `./scripts/ui-parity-check.sh` exit 0 (sebelumnya gagal karena 7 token hilang).
+- Proof: `./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/styles/globals.css`, `internal/console/ui/src/components/ui/*`
+- Depends on: none. Size: S.
+
+### X2: Registry `connections.weight` + weighted proxy selection
+
+- Does: `ConnectionInput`/`ConnectionView`/`Connection` mendapat `Weight int` (1..100, default 10); `SaveProvider` memvalidasi weight; O7 menerima `weight` opsional per connection; `internal/proxy` `failover.order` memilih connection enabled proporsional weight.
+- Done when: test registry menolak weight 0/101 dan menyimpan default 10; test proxy membuktikan distribusi ≈ weight (10:5 → 2:1); response provider memuat `weight`.
+- Proof: `go test ./internal/registry/ ./internal/proxy/`
+- Touches: `internal/registry/registry.go`, `internal/proxy/failover.go`, `internal/console/handlers.go`
+- Depends on: none (schema v4 sudah di platform). Size: M.
+
+### X3: Registry + console `provider_models` CRUD (O14–O17)
+
+- Does: tipe `ModelView`, `ListModels(ctx, providerID, page, pageSize)`, `AddModel`, `UpdateModel`, `DeleteModel`; handler O14–O17 di `internal/console/handlers.go`; validasi model 1..200 unik NOCASE per provider, context > 0, cost ≥ 0 maks 6 desimal (integer micro-USD di DB); `DeleteProvider` sudah CASCADE ke `provider_models`.
+- Done when: test registry/console membuktikan CRUD, pagination, validasi, 404 `not_found` untuk model yang bukan milik provider, 422 untuk cost negatif/desimal > 6, duplicate 409; response tidak pernah memuat secret.
+- Proof: `go test ./internal/registry/ ./internal/console/ -run 'Model'`
+- Touches: `internal/registry/registry.go`, `internal/console/handlers.go`, `internal/console/console_test.go`
+- Depends on: none (schema v4). Size: M.
+
+### X4: Registry + console Probe (O18)
+
+- Does: `ProbeModel(ctx, providerID, model)` di registry: satu attempt chat completion non-stream minimal ke `<base_url>/chat/completions` dengan connection enabled terpilih berbobot, timeout 30 s, ukur TTFT (byte pertama) + latency total, map status ke `openaiapi` code (`invalid_api_key` 401, `not_found` 404, `rate_limited` 429, `provider_unavailable` 5xx/timeout, `no_provider_configured` tanpa connection), tidak menulis `request_log`, tidak mengubah cooldown proxy; handler O18 `POST /admin/api/providers/{id}/probe`.
+- Done when: test dengan stub provider membuktikan sukses, 401, 404, 429, 5xx, timeout, tanpa connection enabled, model tidak ada di `provider_models`, secret tidak bocor di message, `request_log` tidak bertambah.
+- Proof: `go test ./internal/registry/ ./internal/console/ -run 'Probe'`
+- Touches: `internal/registry/registry.go`, `internal/registry/probe.go` (baru), `internal/console/handlers.go`, `internal/console/console_test.go`
+- Depends on: X2, X3. Size: M.
+
+### X5: UI Providers — sub-nav, header, dialogs key/provider
+
+- Does: `Providers.tsx` mengikuti parity table `ui-system.md`: sub-nav item 56px (frame 28×28 + dot 8px + host mono 11), count + filter > 12, footer `Add new provider`; header: badge Enabled (`success-muted`), meta `N configuration keys` / `N models`, Enabled switch tetap ada; Create provider dialog (judul `Add provider`, description baru), Edit provider; Add/Edit key dialog (`API key` reveal, `Weight` 1..100 default 10, `Enabled`), Delete key Alert Dialog; row action menu `Update` / `Delete`; all toasts/copy persis spec.
+- Done ketika: `bun run build` sukses, `go test ./internal/console/ -run UI` hijau.
+- Proof: `go test ./internal/console/ -run UI && (cd internal/console/ui && bun run build)`
+- Touches: `internal/console/ui/src/pages/Providers.tsx`, `internal/console/ui/src/lib/types.ts`, `internal/console/ui/src/lib/format.ts`
+- Depends on: X2, X3. Size: L.
+
+### X6: UI Providers — models table, model dialogs, Probe toast
+
+- Does: tabel Models dari O14 (kolom Model/Context/Input/Output/Cache read/Cache write/Probe/Update, pagination 48px); Add/Update/Delete model dialogs; tombol Probe → O18 dengan timeout client 30 s, loading state + toast loading setelah 600 ms, toast sukses/gagal sesuai copy spec; phone: provider chooser Select, stacked model cards; Refresh models tetap disabled coming-from-backend.
+- Done when: `ui_test.go` + `.verify/drives/f0-page.sh` mencakup label baru; `./scripts/verify.sh` hijau.
+- Proof: `go test ./internal/console/ -run UI && ./scripts/verify.sh`
+- Touches: `internal/console/ui/src/pages/Providers.tsx`, `internal/console/ui_test.go`, `.verify/drives/f0-page.sh`
+- Depends on: X4, X5. Size: L.
+
+### X7: UI System parity (sisa selisih vs Straye)
+
+- Does: terapkan parity table `ui-system.md` untuk hal di luar Providers: sidebar `WORKSPACE` label, `AI GATEWAY` wordmark, account row; phone bottom nav label `Rules`/`Keys`; ukuran Switch/table header/row; pagination dipakai di semua tabel; route `/providers/:id` (opsional A5).
+- Done when: `./scripts/ui-parity-check.sh` exit 0 dan `go test ./internal/console/ -run UI` hijau.
+- Proof: `./scripts/ui-parity-check.sh && go test ./internal/console/ -run UI`
+- Touches: `internal/console/ui/src/layouts/AppShell.tsx`, `internal/console/ui/src/components/ui/*`, `internal/console/ui/src/App.tsx`
+- Depends on: X1. Size: M.
+
+### X8: e2e + harness + docs final
+
+- Does: perluas `.verify/drives/f2-providers.sh` (weight, models CRUD, probe via `.verify/stub-provider.py`) + `.verify/features/f2-providers.md`; e2e test di `test/e2e/e2e_test.go`; update `ui-system.md` status implementasi; jalankan semua gate.
+- Done when: `make verify` dan `./scripts/verify.sh` hijau, hasil tercatat di commit message.
+- Proof: `make verify && ./scripts/verify.sh`
+- Touches: `.verify/drives/f2-providers.sh`, `.verify/features/f2-providers.md`, `test/e2e/e2e_test.go`, `docs/architecture/ui-system.md`
+- Depends on: X4, X6, X7. Size: M.
+
+**Checkpoint CP-X (final)** — setelah X8: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`; update `tasks/todo.md`.
+
+| Unit | Size | Depends on | Proof |
+|---|---|---|---|
+| X1 Tokens parity | S | none | `./scripts/ui-parity-check.sh` |
+| X2 Weight + weighted proxy | M | none | `go test ./internal/registry/ ./internal/proxy/` |
+| X3 provider_models CRUD | M | none | `go test ./internal/registry/ ./internal/console/ -run 'Model'` |
+| X4 Probe O18 | M | X2, X3 | `go test ./internal/registry/ ./internal/console/ -run 'Probe'` |
+| X5 UI Providers sub-nav/header/dialogs | L | X2, X3 | `go test ./internal/console/ -run UI` |
+| X6 UI Providers models + Probe | L | X4, X5 | `go test ./internal/console/ -run UI && ./scripts/verify.sh` |
+| X7 UI System parity | M | X1 | `./scripts/ui-parity-check.sh && go test ./internal/console/ -run UI` |
+| X8 e2e + harness + docs | M | X4, X6, X7 | `make verify && ./scripts/verify.sh` |
+
 | Unit | Size | Depends on | Proof |
 |---|---|---|---|
 | W1 ADR-7 | S | none | `grep -c '^## Rejected options' docs/architecture/decisions/ADR-7-google-signin-only.md && grep -c 'ADR-7' docs/architecture/architecture.md` |

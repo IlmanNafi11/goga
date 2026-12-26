@@ -34,15 +34,15 @@ tmp = tempfile.mkdtemp(prefix="goga-data-check-")
 db = os.path.join(tmp, "goga.db")
 schema = open(schema_path).read()
 
-# --- apply v3 ---
+# --- apply v4 ---
 conn = sqlite3.connect(db)
 conn.execute("PRAGMA foreign_keys=ON")
 conn.executescript(schema)
 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-need = {"schema_migrations", "users", "admins", "api_keys", "providers", "connections", "request_log"}
-check("apply v3: 7 tables present", need <= tables, str(need - tables))
+need = {"schema_migrations", "users", "admins", "api_keys", "providers", "connections", "provider_models", "request_log"}
+check("apply v4: 8 tables present", need <= tables, str(need - tables))
 idx = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-check("apply v3: purge indexes present", {"idx_rl_started", "idx_rl_user_started"} <= idx)
+check("apply v4: purge indexes present", {"idx_rl_started", "idx_rl_user_started"} <= idx)
 
 # --- admins shape (ADR-7): no password columns, google_sub nullable unique ---
 admin_cols = [r[1] for r in conn.execute("PRAGMA table_info(admins)")]
@@ -51,6 +51,14 @@ check("admins has no must_change_password column (ADR-7)", "must_change_password
 check("admins has google_sub column", "google_sub" in admin_cols, str(admin_cols))
 check("admins columns are id,email,google_sub,created_at,updated_at",
       admin_cols == ["id", "email", "google_sub", "created_at", "updated_at"], str(admin_cols))
+
+# --- connections.weight + provider_models shape (ADR-8) ---
+conn_cols = [r[1] for r in conn.execute("PRAGMA table_info(connections)")]
+check("connections has weight column (ADR-8)", "weight" in conn_cols, str(conn_cols))
+pm_cols = [r[1] for r in conn.execute("PRAGMA table_info(provider_models)")]
+check("provider_models columns present (ADR-8)",
+      {"id", "provider_id", "model", "context_tokens", "input_cost_usd", "output_cost_usd",
+       "cache_read_usd", "cache_write_usd", "created_at", "updated_at"} <= set(pm_cols), str(pm_cols))
 
 # --- seed (now = 2025-12-21T10:00Z) ---
 now = "2025-12-21T10:00:00Z"
@@ -65,6 +73,39 @@ conn.execute("INSERT INTO providers (name,base_url,enabled,created_at,updated_at
 secret = bytes(range(1, 33))  # ciphertext-like: not ASCII 'sk-' plaintext
 conn.execute("INSERT INTO connections (provider_id,secret_enc,secret_fingerprint,api_key_prefix,enabled,created_at,updated_at) VALUES (?,?,?,?,?,?,?)",
              (1, secret, "f" * 64, "sk-or-v1-RED", 1, now, now))
+conn.commit()
+check("connections.weight defaults to 10 on insert (ADR-8)",
+      conn.execute("SELECT weight FROM connections WHERE id=1").fetchone()[0] == 10)
+expect_integrity(conn,
+    "INSERT INTO connections (provider_id,secret_enc,secret_fingerprint,api_key_prefix,enabled,weight,created_at,updated_at) VALUES (1,?,?,'sk-or-v1-BAD',1,0,?,?)",
+    (secret, "e" * 64, now, now), "connections.weight=0 rejected by CHECK (ADR-8)")
+expect_integrity(conn,
+    "INSERT INTO connections (provider_id,secret_enc,secret_fingerprint,api_key_prefix,enabled,weight,created_at,updated_at) VALUES (1,?,?,'sk-or-v1-BAD',1,101,?,?)",
+    (secret, "e" * 64, now, now), "connections.weight=101 rejected by CHECK (ADR-8)")
+conn.execute(
+    "INSERT INTO provider_models (provider_id,model,context_tokens,input_cost_usd,output_cost_usd,cache_read_usd,cache_write_usd,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+    (1, "gpt-4o", 128000, 2500000, 10000000, 1250000, None, now, now))
+conn.commit()
+check("provider_models row with NULL cache_write accepted (ADR-8)",
+      conn.execute("SELECT cache_write_usd FROM provider_models WHERE id=1").fetchone()[0] is None)
+expect_integrity(conn,
+    "INSERT INTO provider_models (provider_id,model,context_tokens,created_at,updated_at) VALUES (1,'GPT-4o',128000,?,?)",
+    (now, now), "duplicate (provider_id, model) case-insensitive rejected by UNIQUE (ADR-8)")
+expect_integrity(conn,
+    "INSERT INTO provider_models (provider_id,model,input_cost_usd,created_at,updated_at) VALUES (1,'neg',-1,?,?)",
+    (now, now), "negative provider model cost rejected by CHECK (ADR-8)")
+conn.execute("INSERT INTO providers (name,base_url,enabled,created_at,updated_at) VALUES (?,?,?,?,?)",
+             ("other", "https://other.example.com/v1", 1, now, now))
+conn.execute(
+    "INSERT INTO provider_models (provider_id,model,created_at,updated_at) VALUES (2,'gpt-4o',?,?)",
+    (now, now))
+conn.commit()
+check("same model id allowed on another provider (ADR-8)",
+      conn.execute("SELECT COUNT(*) FROM provider_models WHERE model='gpt-4o'").fetchone()[0] == 2)
+conn.execute("DELETE FROM providers WHERE id=2")
+conn.commit()
+check("deleting a provider cascades to its provider_models (ADR-8)",
+      conn.execute("SELECT COUNT(*) FROM provider_models WHERE provider_id=2").fetchone()[0] == 0)
 LOG = ("INSERT INTO request_log (request_id,user_id,api_key_id,provider_id,connection_id,endpoint,model,status,"
        "error_code,attempts,prompt_tokens,completion_tokens,latency_ms,user_agent,started_at) "
        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
@@ -188,6 +229,51 @@ try:
 except sqlite3.Error as e:
     check("re-apply schema idempotent on existing DB", False, str(e))
 c3.close()
+
+# --- v3 -> v4 migration rehearsal (weight column + provider_models table) ---
+v4db = os.path.join(tmp, "migrate-v4.db")
+v4 = sqlite3.connect(v4db)
+v4.execute("PRAGMA foreign_keys=ON")
+v4.executescript(schema)
+# Simulate a v3 database: drop the v4 additions and the version record,
+# keeping pristine v3 rows.
+v4.execute("DROP TABLE provider_models")
+v4.execute("ALTER TABLE connections DROP COLUMN weight")
+v4.execute("DELETE FROM schema_migrations WHERE version = 4")
+v4.commit()
+v4.execute("INSERT INTO providers (name,base_url,enabled,created_at,updated_at) VALUES (?,?,?,?,?)",
+            ("v3-provider", "https://v3.example.com/v1", 1, now, now))
+v4.execute("INSERT INTO connections (provider_id,secret_enc,secret_fingerprint,api_key_prefix,enabled,created_at,updated_at) VALUES (1,?,?,'sk-v3-prefix',1,?,?)",
+            (secret, "d" * 64, now, now))
+v4.commit()
+v4.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+v4.close()
+shutil.copy2(v4db, v4db + ".bak-4")
+m4 = sqlite3.connect(v4db)
+m4.execute("PRAGMA foreign_keys=ON")
+m4.executescript(schema)  # v4 statements are additive/idempotent
+if "weight" not in [r[1] for r in m4.execute("PRAGMA table_info(connections)")]:
+    m4.execute("ALTER TABLE connections ADD COLUMN weight INTEGER NOT NULL DEFAULT 10 CHECK (weight BETWEEN 1 AND 100)")
+m4.commit()
+m4.close()
+m4 = sqlite3.connect(v4db)
+m4.execute("PRAGMA foreign_keys=ON")
+mcols4 = [r[1] for r in m4.execute("PRAGMA table_info(connections)")]
+check("v3->v4 migration adds connections.weight", "weight" in mcols4, str(mcols4))
+check("v3->v4 migration backfills weight=10 for existing connections",
+      m4.execute("SELECT weight FROM connections WHERE id=1").fetchone()[0] == 10)
+check("v3->v4 migration creates provider_models table",
+      m4.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='provider_models'").fetchone()[0] == 1)
+m4.close()
+# rollback: restore the v3 backup, v4 additions gone, v3 data intact
+shutil.copy2(v4db + ".bak-4", v4db)
+m4 = sqlite3.connect(v4db)
+m4.execute("PRAGMA foreign_keys=ON")
+check("v4 rollback restore keeps v3 connections data",
+      m4.execute("SELECT api_key_prefix FROM connections WHERE id=1").fetchone()[0] == "sk-v3-prefix")
+check("v4 rollback restore removes provider_models",
+      m4.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='provider_models'").fetchone()[0] == 0)
+m4.close()
 
 shutil.rmtree(tmp)
 print("data-check:", "OK" if not failures else "%d failure(s)" % len(failures))

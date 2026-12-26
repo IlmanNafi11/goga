@@ -29,7 +29,7 @@ flowchart TD
 | Module (boundary domain.md) | Go package | May depend on | Must not depend on | Owns | Exposes |
 |---|---|---|---|---|---|
 | Access | `internal/access` | platform | fiber, proxy, console, registry, usagelog, openaiapi | tabel user + apikey (hashed), kebijakan hash & expiry | `ValidateAPIKey(ctx, key) (Principal, error)`, CRUD service untuk console, tipe `Principal` |
-| Provider Registry | `internal/registry` | platform | fiber, access, proxy, console, usagelog, openaiapi | tabel provider + connection, cache in-mem + invalidate saat admin mengubah | `Snapshot() []Connection`, `Invalidate()`, CRUD service untuk console, tipe `Connection` |
+| Provider Registry | `internal/registry` | platform | fiber, access, proxy, console, usagelog, openaiapi | tabel provider + connection + provider_models, `connections.weight`, cache in-mem + invalidate saat admin mengubah, probe upstream OpenAI-compatible ([ADR-8](decisions/ADR-8-provider-models-weight-probe.md)) | `Snapshot() []Connection` (termasuk `Weight`), `Invalidate()`, CRUD provider/connection/model + `ProbeModel` untuk console, tipe `Connection`, `ProviderView`, `ModelView` |
 | Gateway Proxy | `internal/proxy` | access, registry, usagelog, openaiapi, fiber | platform (tidak boleh sentuh DB), console, admin API lain | state in-flight (connection terpilih, timer), failover error-only, cooldown map in-mem | `Handler() fiber.Handler` (dipasang cmd), tipe konfigurasi internal |
 | Usage Log | `internal/usagelog` | platform | fiber, access, registry, proxy, console, openaiapi | tabel request_log, redact material connection, purge retensi 1 hari (batch) | `Submit(ev LogEvent)`, query read untuk console, tipe `LogEvent` |
 | Admin Console | `internal/console` | access, registry, usagelog, openaiapi, fiber, Google OAuth/OIDC (HTTPS keluar ke `accounts.google.com`, `oauth2.googleapis.com`, `www.googleapis.com`) | platform (tidak ada jalur DB langsung), proxy | seeding admin allowlist (via platform/Access), direct Google OAuth start/callback (PKCE, state cookie ter-sign, verifikasi ID token RS256 via JWKS), bind `google_sub`, cookie sesi `goga_session` ter-sign HMAC, handler UI React multi-page ([ADR-7](decisions/ADR-7-google-signin-only.md)) | `Mount() fiber.Handler` (sub-router `/admin/api` + `/admin` UI) |
@@ -44,12 +44,13 @@ Trace ke domain.md: 5 module pertama = 5 boundary di domain.md (nama identik). `
 | Edge | Level | Bentuk |
 |---|---|---|
 | Gateway Proxy → Access | 2 | shared type `Principal` |
-| Gateway Proxy → Provider Registry | 2 | shared type `Connection` (snapshot read-only) |
+| Gateway Proxy → Provider Registry | 2 | shared type `Connection` (snapshot read-only, termasuk `Weight`) |
 | Gateway Proxy → Usage Log | 1 | message: `Submit(LogEvent)` async, tanpa menunggu |
 | Admin Console → Access | 1 | function call CRUD |
-| Admin Console → Provider Registry | 1 | function call CRUD + `Invalidate()` |
+| Admin Console → Provider Registry | 1 | function call CRUD (provider, connection, provider model) + `Invalidate()` + `ProbeModel` |
 | Admin Console → Usage Log | 1 | query read API |
 | Admin Console → Google OAuth/OIDC | 2 | shared type (OAuth client id/secret + ID token claims, hanya di `internal/console/auth.go`) |
+| Admin Console → Provider upstream (probe) | 1 | HTTP call OpenAI-compatible non-stream minimal dari `internal/registry` (timeout 30 s, tanpa menyentuh `request_log` atau cooldown proxy) |
 | Access / Provider Registry / Usage Log → platform | 3 | shared state: satu file SQLite (lihat catatan) |
 | cmd/goga → semua | — | wiring, bukan edge antar-boundary |
 
