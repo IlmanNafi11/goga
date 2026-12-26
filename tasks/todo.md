@@ -29,3 +29,23 @@ Checklist dari [plan.md](plan.md). Satu unit = satu commit. Unit maju hanya bila
 ^- [x] V4 — console UI multi-page + sidebar + dialog + detail user (L, V3)
 ^- [x] V5 — e2e alur admin baru + runbook README (M, V4)
 ^- [x] **CP-V** — `make verify` + 3 arch scripts + smoke docker
+
+## v3 — Direct Google sign-in + UI System dari Straye ([plan.md §Routing v3](plan.md))
+
+Checklist dari [plan.md §Routing v3](plan.md). Unit maju hanya bila proof command exit 0; satu unit = satu commit.
+
+^- [x] W1 — ADR-7: direct Google OAuth/OIDC only, allowlist admins, cookie sesi Goga (S, none)
+^- [x] W2 — technology.md: direct Google OIDC vs Auth0 broker vs Firebase (S, W1)
+^- [ ] W3 — schema v3: `admins` tanpa password, `google_sub`; data.md + data-check (M, W1)
+^- [ ] W4 — access: allowlist Google (`BindGoogleSub`), hapus password/bcrypt (M, W3)
+^- [ ] W5 — direct Google OAuth PKCE: `/admin/api/auth/google` + `/admin/api/auth/callback` (L, W4)
+^- [ ] W6 — console API + env dipangkas ke Google-only; hapus login/password routes (L, W5)
+^- [ ] **CP-W1** — `make verify` + 3 arch scripts
+^- [ ] W7 — UI build pipeline (React/Vite/Tailwind/shadcn) + tokens + shell 5 destinasi (L, W6)
+^- [ ] W8 — halaman Sign in (Google) + Dashboard (L, W7)
+^- [ ] W9 — halaman Providers + Logs (L, W8)
+^- [ ] W10 — halaman Routing rules + Virtual keys + gap kontrak di ui-system.md (L, W9)
+^- [ ] **CP-W2** — `make verify` + smoke UI 320/390px
+^- [ ] W11 — propagasi contracts/domain/building-blocks/fitness + diagram SVG (L, W2, W6)
+^- [ ] W12 — e2e stub Google + harness + runbook + gate final (M, W11)
+^- [ ] **CP-W3** — final gate: `make verify` + ketiga arch script + smoke

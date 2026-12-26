@@ -238,3 +238,146 @@ Turunan: [contracts.md](../docs/architecture/contracts.md) O9–O11 + sesi cooki
 | V3 console auth API | L | V2 | `go test ./internal/console/` |
 | V4 UI multi-page | L | V3 | `go test ./internal/console/ -run UI` |
 | V5 e2e + runbook | M | V4 | `go test ./test/e2e/` |
+
+## Routing v3 (2026-12-26) — Direct Google sign-in + UI System dari Straye
+
+Restated request: admin console Goga berhenti memakai email + password dan hanya menerima **Google sign-in langsung (direct Google OAuth/OIDC)** sesuai keputusan pemilik 2026-12-26 ("direct google auth"); UI console dibangun ulang mengikuti design system Goga yang sudah digambar di Straye (shadcn/ui, light/dark/system, desktop + mobile, tabel ber-pagination, komponen reusable), dan didahului dokumen arsitektur desain sebelum kode apa pun ditulis.
+
+Routed skill: `arch-record-decision` (ADR-7 mengubah model identitas admin dari ADR-6) + propagasi `arch-choose-technology` (technology.md: direct Google OIDC vs Auth0 broker vs Firebase), `arch-design-interfaces` (contracts.md O9/O10 baru), `arch-design-data` (data.md + schema v3), `arch-design-module-boundaries` (building-blocks.md), `arch-model-domain` (domain.md), `arch-define-fitness-functions` (fitness.md), `arch-diagram-system` + `arch-diagram-flow` (docs/architecture/diagrams/). Sumber UI: `/data/home/projects/design/goga/docs/design/` (brief, tokens, components, specs, Straye file `m974yrdhjpw4wh9maryfngv6cx8mr7na`). Rincian routing + asumsi A1–A5: `docs/architecture/plan.md` §Routing v3.
+
+Urutan dependensi:
+
+```mermaid
+flowchart TD
+  W1[W1 ADR-7] --> W2[W2 technology.md]
+  W1 --> W3[W3 schema v3]
+  W1 --> W4[W4 access google_sub]
+  W3 --> W4
+  W4 --> W5[W5 Google OAuth start/callback]
+  W5 --> W6[W6 console API + env]
+  W6 --> W7[W7 UI build pipeline + shadcn shell]
+  W7 --> W8[W8 Sign in + Dashboard UI]
+  W8 --> W9[W9 Providers + Logs UI]
+  W9 --> W10[W10 UI contracts gaps + tests + harness]
+  W2 --> W11[W11 contracts/domain/building-blocks/fitness/diagrams]
+  W6 --> W11
+  W10 --> W12[W12 e2e + runbook + gate]
+  W11 --> W12
+```
+
+### W1: ADR-7 — Google sign-in langsung (direct Google OAuth/OIDC)
+
+- Does: tulis `docs/architecture/decisions/ADR-7-google-signin-only.md`: Context (ADR-6 password primary; ADR-2's Auth0-for-console; owner request Google-only 2026-12-26), Options (A direct Google OAuth/OIDC dengan client Goga sendiri (`GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`/`GOOGLE_REDIRECT_URI`), B Auth0 generic OIDC broker Google, C Firebase Authentication, D tetap password + Google sekunder — ditolak), Decision (A + allowlist `admins` + cookie `goga_session` tetap milik Goga, Auth0 adapter dihapus total termasuk env `AUTH0_DOMAIN`/`AUTH0_AUDIENCE`), Consequences (harder: Goga memegang Google OAuth client secret, setup Google Cloud Console OAuth consent + redirect URI, verifikasi ID token ke JWKS Google; `GOGA_BOOTSTRAP_ADMIN` tetap jadi allowlist email; checks: contracts O9/O10, data-check, arch-check). ADR-6 diberi status `superseded by ADR-7` (jangan diedit isinya selain baris status), ADR-2 diberi catatan bahwa Auth0 tidak lagi di jalur admin dan adapter-nya dihapus.
+- Done when: ADR-7 ada dengan semua seksi, ≥3 opsi, tiap rejected punya alasan; `architecture.md` menautkan ADR-7 dengan nomor/title/status/date dan ADR-6 ber-status superseded.
+- Proof: `grep -c '^## Rejected options' docs/architecture/decisions/ADR-7-google-signin-only.md && grep -c 'ADR-7' docs/architecture/architecture.md`
+- Touches: `docs/architecture/decisions/ADR-7-google-signin-only.md`, `docs/architecture/decisions/ADR-6-admin-local-auth-no-bootstrap.md` (status line only), `docs/architecture/architecture.md`
+- Depends on: none. Size: S.
+
+### W2: technology.md — pilihan mekanisme Google sign-in
+
+- Does: tulis `docs/architecture/technology.md`: job statement (admin Goga login dengan akun Google, tanpa password, tetap single binary), kriteria berbobot dari `constraints.md`/`quality-attributes.md` (free tier, tanpa infra baru, maintainability solo, latency console, exit cost), kandidat **direct Google OIDC (boring option: pakai Google OAuth langsung, tanpa IdP tambahan)** / Auth0 broker / Firebase, skor dengan bukti, biaya 5 tahun, exit path. Decision = direct Google OIDC (owner 2026-12-26), taut ADR-7.
+- Done when: `technology.md` punya tabel skor ≥3 kandidat + boring option, total 5 tahun, exit path bulan + data; decision menaut ADR-7.
+- Proof: `test -f docs/architecture/technology.md && grep -c '^| ' docs/architecture/technology.md && grep -c 'ADR-7' docs/architecture/technology.md`
+- Touches: `docs/architecture/technology.md`
+- Depends on: W1. Size: S.
+
+### W3: Schema v3 dan rehearsal data
+
+- Does: ubah `docs/architecture/schema.sql` dan salin byte-identik ke `internal/platform/schema.sql`: tabel `admins` baru (`id`, `email` UNIQUE lower, `google_sub` TEXT UNIQUE NULL, `created_at`, `updated_at`) tanpa `password_hash` dan `must_change_password`; `data.md`: owner, shape, arti NULL (`google_sub` NULL = admin allowlisted tapi belum pernah login Google), invariants (`admins` = allowlist email + sub Google terikat; tidak ada password), migrasi v2→v3 (backup `.bak-3`, buat `admins_v3`, salin email + `auth0_sub` → `google_sub`, ganti nama; rollback restore `.bak-3`); update `scripts/data-check.sh` untuk skema v3 (negatif: duplikat email dan duplikat `google_sub` ditolak; assert kolom password tidak ada).
+- Done when: `docs/architecture/schema.sql` dan `internal/platform/schema.sql` byte-identik; data-check exit 0 pada skema v3; data.md memuat tabel migrasi dengan verifikasi + rollback per baris.
+- Proof: `cmp -s docs/architecture/schema.sql internal/platform/schema.sql && echo identical && ./scripts/data-check.sh`
+- Touches: `docs/architecture/schema.sql`, `internal/platform/schema.sql`, `docs/architecture/data.md`, `scripts/data-check.sh`
+- Depends on: W1. Size: M.
+
+### W4: Access — allowlist admin Google
+
+- Does: di `internal/access/access.go`: ganti admin API menjadi `GetAdminByEmail`, `GetAdminByGoogleSub`, `BindGoogleSub(ctx, adminID, sub)` (idempoten, menolak bila sub sudah terikat ke admin lain); hapus `AuthenticateAdmin`, `SetPassword`, `LinkAuth0`, `MinPasswordLen`, `ErrInvalidCredentials`, `ErrWeakPassword` yang tidak dibutuhkan; `Admin` tanpa `PasswordHash`/`MustChangePassword`. `platform.SeedAdmin` tetap men-seed email (idempoten). Update test `internal/access/access_test.go` (tanpa test password; test `BindGoogleSub` idempoten dan konflik sub).
+- Done ketika: `go test ./internal/access/` hijau; grep tidak menemukan `bcrypt`/`password_hash`/`must_change_password` di `internal/access` dan `internal/platform` (selain komentar migrasi historis).
+- Proof: `go test ./internal/access/ && ! grep -rnE 'bcrypt|password_hash|AuthenticateAdmin' internal/access/*.go`
+- Touches: `internal/access/access.go`, `internal/access/access_test.go`, `internal/platform/platform.go`, `internal/platform/platform_test.go`
+- Depends on: W3. Size: M.
+
+### W5: Google OAuth — start dan callback
+
+- Does: di `internal/console/auth.go`: ganti `CookieSession` + `Auth0Session` bearer menjadi alur **direct Google OAuth 2.0 / OIDC** (Authorization Code + PKCE): `GET /admin/api/auth/google` membuat state+nonce+code_verifier, simpan state bertanda tangan/expiry 10 menit (cookie atau HMAC-signed state), redirect 302 ke `https://accounts.google.com/o/oauth2/v2/auth?client_id=<GOOGLE_CLIENT_ID>&redirect_uri=<GOOGLE_REDIRECT_URI>&response_type=code&scope=openid+email+profile&state=…&nonce=…&code_challenge=…&code_challenge_method=S256&prompt=select_account`; `GET /admin/api/auth/callback` menukar `code` di `https://oauth2.googleapis.com/token` (client_id + client_secret + code_verifier), verifikasi ID token RS256 terhadap JWKS `https://www.googleapis.com/oauth2/v3/certs` + `iss` (`https://accounts.google.com`/`accounts.google.com`), `aud` = `GOOGLE_CLIENT_ID`, `exp`, `nonce`, ambil `email` (harus `email_verified=true`) + `sub`, cek allowlist (`admins` by email), ikat `google_sub`, terbitkan cookie `goga_session` HMAC (format sama, TTL 12 jam) lalu redirect ke `/admin/`. State invalid/expired → 401 `oauth_state_invalid`; `error=access_denied` → 401 `oauth_denied`; email tidak di allowlist → 403 `forbidden_admin`.
+- Done when: test dengan server Google palsu lokal (`httptest` untuk authorize redirect, token exchange, JWKS) membuktikan alur penuh: start → callback valid → cookie sesi → `/admin/api/users` 200; sub/google_sub tersimpan; email tidak di allowlist 403; state salah 401; tanpa sesi 401 `unauthorized_admin`.
+- Proof: `go test ./internal/console/ -run 'Google|OAuth'`
+- Touches: `internal/console/auth.go`, `internal/console/auth_test.go`, `internal/console/console.go`, `internal/console/session.go`
+- Depends on: W4. Size: L.
+
+### W6: Console API dan env config dipangkas ke Google-only
+
+- Does: `cmd/goga/main.go` env: hapus `AUTH0_DOMAIN`/`AUTH0_AUDIENCE` (Auth0 dihapus total), tambah `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` (opsional default `<GOGA_PUBLIC_URL>/admin/api/auth/callback`), hapus wiring password; `internal/console/auth.go`: hapus `Auth0Config`, `Auth0Session`, `NewAuth0Session`, `jwksCache` yang hanya milik Auth0 (JWKS Google dibuat baru), dan chain sesi dipangkas ke `CookieSession` saja; `internal/console/console.go`: hapus route `POST /admin/api/auth/login` dan `POST /admin/api/auth/password`, tambah `GET /admin/api/auth/google` dan `GET /admin/api/auth/callback`, pertahankan `POST /admin/api/auth/logout`, hapus gate `password_required`; `handlers.go`: hapus `handleLogin`/`handleSetPassword`; `pkg/openaiapi/errors.go`: tambah kode `oauth_state_invalid` dan `oauth_denied` (daftar tertutup + `Status`), hapus `invalid_credentials`/`password_required`/`weak_password` bila tidak dipakai; update `internal/console/console_test.go` (test login/password lama diganti test route yang dihapus 404/401 dan alur Google).
+- Done when: `go test ./internal/console/` dan `go vet ./...` hijau; tidak ada string `auth/password` atau `password_required` di kode produksi; `arch-check.sh` hijau.
+- Proof: `go test ./internal/console/ && ./scripts/arch-check.sh`
+- Touches: `cmd/goga/main.go`, `internal/console/console.go`, `internal/console/handlers.go`, `internal/console/console_test.go`, `pkg/openaiapi/errors.go`
+- Depends on: W5. Size: L.
+
+**Checkpoint CP-W1** — setelah W6: `make verify` (semua unit `go test ./...` hijau, 3 arch script hijau).
+
+### W7: Pipeline build UI + design tokens + shadcn shell
+
+- Does: buat UI React + Vite + Tailwind v4 + shadcn/ui di `internal/console/ui/` (source) dengan `go:embed` output ke `internal/console/static/` (atau folder embed baru); salin `tokens.json` dari `/data/home/projects/design/goga/docs/design/tokens.json` ke token CSS variabel light/dark; tambahkan `components.json` shadcn; pasang komponen dasar via shadcn (button, input, select, switch, badge, card, table, dialog, alert-dialog, dropdown-menu, sonner, skeleton, sidebar, pagination, tooltip, popover, command); implement shell (sidebar desktop 240px, icon rail 768–1023px, bottom nav <768px) dengan 5 destinasi tetap: Dashboard, Providers, Routing rules, Virtual keys, Logs; theme menu Light/Dark/System; account menu (email + Sign out). Update `internal/console/pages.go` untuk serve output. `ui_test.go` baru: page 200, tidak ada `auth0_sub`, tidak ada `sk-goga-`, static asset served, 404 traversal.
+- Done when: `go test ./internal/console/ -run UI` hijau; bundle build reproducible (`bun run build` atau `npm run build`); page memuat token `--color-primary`/`--color-background` dan nama 5 destinasi; `docs/architecture/ui-system.md` mendata mapping komponen shadcn yang dipakai.
+- Proof: `go test ./internal/console/ -run UI && (cd internal/console/ui && bun run build)`
+- Touches: `internal/console/ui/` (source + `components.json` + `package.json`), `internal/console/pages.go`, `internal/console/ui_test.go`, `docs/architecture/ui-system.md`
+- Depends on: W6. Size: L.
+
+### W8: Halaman Sign in (Google) + Dashboard (UI)
+
+- Does: halaman Sign in sesuai `specs/sign-in.md` (card 400px, mark OpenAI-style knot, `h1` "Sign in to Goga", tombol "Continue with Google" → `GET /admin/api/auth/google`, loading "Redirecting to Google…", error banner dari `?error=` mapping, `?reason=expired` info); halaman Dashboard sesuai `specs/dashboard.md` (4 stat card Total requests/Success rate/Avg latency/Total tokens + Recent Requests table dengan pagination). Karena backend dashboard metrics belum ada, UI memakai endpoint baru `GET /admin/api/dashboard` (tambahkan di `internal/console/handlers.go` + `usagelog` aggregate) atau state kosong `0`/`—` dengan banner "metrics endpoint pending" — catat pilihan di `ui-system.md`.
+- Done when: test UI memuat teks `Continue with Google`, tidak ada input email/password; route `/admin/api/auth/google` mengembalikan 302 ke `https://accounts.google.com/o/oauth2/v2/auth`; dashboard merender 4 kartu + tabel.
+- Proof: `go test ./internal/console/ -run 'UI|Google' && ./scripts/arch-check.sh`
+- Touches: `internal/console/ui/src/` (SignIn, Dashboard), `internal/console/handlers.go`
+- Depends on: W7. Size: L.
+
+### W9: Halaman Providers + Logs (UI)
+
+- Does: Providers sesuai `specs/providers.md` (sub-sidebar daftar provider + footer sticky "Add new provider", detail provider header dengan Enabled switch, configuration keys table, models table, dialog Create provider / Add key / Add model, Probe toast). Logs sesuai `specs/logs.md` (filter Status + Time range + Reset filters, tabel Time/Type/Model/Latency/Tokens/IP/Status, detail sheet, pagination). Endpoint Go yang belum ada (model list/cost/context, probe, metrics per model) ditambahkan atau ditandai gap di `ui-system.md` dan di-route sebagai ADR berikutnya.
+- Done ketika: `go test ./internal/console/ -run UI` hijau; UI memuat label `Providers`, `Add new provider`, `Refresh models`, `Add model`, `Probe`; Logs memuat `Status`, `Time range`, `Reset filters`; tidak ada hardcoded secret.
+- Proof: `go test ./internal/console/ -run UI && ./scripts/arch-check.sh`
+- Touches: `internal/console/ui/src/` (Providers, Logs), `internal/console/handlers.go`, `internal/registry/registry.go` (bila endpoint model/probe ditambah)
+- Depends on: W8. Size: L.
+
+### W10: Halaman Routing rules + Virtual keys (UI) dan gap kontrak
+
+- Does: buat state UI untuk Routing rules (`specs/routing-rules.md`) dan Virtual keys (`specs/virtual-keys.md`) — tabel + dialog create/edit sesuai spec. Backend domain untuk routing rules dan virtual keys scope/rate limit belum ada di Go; unit ini mendaftarkan gap di `ui-system.md` (tabel `routing_rules`, `virtual_keys`, scope, rate limit, allowed IPs — butuh ADR-8 + data schema) dan menampilkan empty state/halaman "coming from backend" bila endpoint belum ada, bukan data palsu.
+- Done when: `go test ./internal/console/ -run UI` hijau; `ui-system.md` memuat daftar gap backend dengan nama endpoint dan usulan ADR-8; tidak ada mock data hardcoded yang menyesatkan.
+- Proof: `go test ./internal/console/ -run UI && grep -c 'ADR-8' docs/architecture/ui-system.md`
+- Touches: `internal/console/ui/src/` (RoutingRules, VirtualKeys), `docs/architecture/ui-system.md`
+- Depends on: W9. Size: L.
+
+**Checkpoint CP-W2** — setelah W10: `make verify` + smoke UI nol horizontal scroll di 320/390px (build check).
+
+### W11: Propagasi dokumen arsitektur (contracts, domain, building-blocks, fitness, diagrams)
+
+- Does: perbarui `contracts.md` (seksi sesi admin Google-only; O9 `GET /admin/api/auth/google`; O10 `GET /admin/api/auth/callback`; hapus gate password; error codes baru; klasifikasi breaking di §Aturan perubahan), `domain.md` (term Admin/Google sign-in/Allowlist; hapus First login; boundary Admin Console; invariants `admins` tanpa password + allowlist + `google_sub`; context map Google OIDC), `building-blocks.md` (Admin Console allowed deps: Google OAuth + cookie; hapus Auth0), `fitness.md` (coverage + mekanisme check), `architecture.md` (index: ADR-7, technology.md, ui-system.md, diagrams, plan), dan dua diagram SVG baru di `docs/architecture/diagrams/` (flow-auth-google.svg, system-context.svg).
+- Done when: ketiga script fitness exit 0; `contract-check.sh` memvalidasi O9/O10 baru; architecture.md menaut semua file baru; diagram checkers pass.
+- Proof: `./scripts/arch-check.sh && ./scripts/contract-check.sh && ./scripts/data-check.sh && python3 /data/home/.agents/skills/arch-diagram-flow/references/check-flow.py docs/architecture/diagrams/flow-auth-google.svg && python3 /data/home/.agents/skills/arch-diagram-system/references/check-diagram.py docs/architecture/diagrams/system-context.svg`
+- Touches: `docs/architecture/contracts.md`, `docs/architecture/domain.md`, `docs/architecture/building-blocks.md`, `docs/architecture/fitness.md`, `docs/architecture/architecture.md`, `docs/architecture/diagrams/flow-auth-google.svg`, `docs/architecture/diagrams/system-context.svg`
+- Depends on: W2, W6. Size: L.
+
+### W12: e2e Google auth, harness, runbook, dan gate final
+
+- Does: update `test/e2e/e2e_test.go` (stub Google OAuth HTTP server lokal: authorize redirect, token exchange, JWKS `googleapis.com/oauth2/v3/certs`; test login → callback → console API → restart mempertahankan admin/google_sub), `.verify/lib.sh`/`drives/f1-admin-auth.sh`/`.verify/features/f1-admin-auth.md` (login via stub Google), `README.md` (env `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`/`GOOGLE_REDIRECT_URI`, alur login Google, seeding allowlist, hapus langkah password/first-login/Auth0), `Dockerfile` bila perlu; run semua check.
+- Done when: `go test ./test/e2e/` hijau; `.verify/smoke.sh` hijau (dengan stub Google); README tidak menyebut password/first-login; ketiga arch script + `go vet ./...` hijau.
+- Proof: `go test ./test/e2e/ && make verify`
+- Touches: `test/e2e/e2e_test.go`, `.verify/lib.sh`, `.verify/drives/f1-admin-auth.sh`, `.verify/features/f1-admin-auth.md`, `README.md`
+- Depends on: W11. Size: M.
+
+**Checkpoint CP-W3 (final)** — setelah W12: `make verify` + ketiga arch script + smoke; update `tasks/todo.md`.
+
+| Unit | Size | Depends on | Proof |
+|---|---|---|---|
+| W1 ADR-7 | S | none | `grep -c '^## Rejected options' docs/architecture/decisions/ADR-7-google-signin-only.md && grep -c 'ADR-7' docs/architecture/architecture.md` |
+| W2 technology.md | S | W1 | `test -f docs/architecture/technology.md && grep -c 'ADR-7' docs/architecture/technology.md` |
+| W3 schema v3 | M | W1 | `cmp -s docs/architecture/schema.sql internal/platform/schema.sql && ./scripts/data-check.sh` |
+| W4 access google_sub | M | W3 | `go test ./internal/access/` |
+| W5 Google OAuth | L | W4 | `go test ./internal/console/ -run Google` |
+| W6 console API + env | L | W5 | `go test ./internal/console/ && ./scripts/arch-check.sh` |
+| W7 UI pipeline + shell | L | W6 | `go test ./internal/console/ -run UI` |
+| W8 Sign in + Dashboard | L | W7 | `go test ./internal/console/ -run UI` |
+| W9 Providers + Logs | L | W8 | `go test ./internal/console/ -run UI` |
+| W10 Routing rules + Virtual keys | L | W9 | `go test ./internal/console/ -run UI` |
+| W11 docs + diagrams | L | W2, W6 | `./scripts/arch-check.sh && ./scripts/contract-check.sh && ./scripts/data-check.sh` |
+| W12 e2e + harness + runbook | M | W11 | `go test ./test/e2e/ && make verify` |
