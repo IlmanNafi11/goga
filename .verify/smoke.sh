@@ -6,7 +6,7 @@
 #   -> F6 dashboard -> F4 keys
 # F1 leaves the admin cookie jar that F2-F6 use; F3 leaves chat request log
 # rows for F5/F6; F4 runs last because it revokes the user key it issued.
-# Evidence: .verify/evidence/smoke/<feature>/ survives teardown.
+# Evidence: .verify/evidence/smoke/<feature>/ survives teardown (untracked, gitignored).
 set -u
 RUN_ID="${RUN_ID:-smoke}"
 . "$(dirname "$0")/lib.sh"

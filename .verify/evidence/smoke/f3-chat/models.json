@@ -1,1 +1,0 @@
-{"error":{"message":"endpoint tidak dikenal; gunakan POST /v1/chat/completions","type":"invalid_request_error","code":"unsupported_endpoint","param":null,"request_id":"req_06HB583GZKAY1W4Y4AYE8WAHMG"}}

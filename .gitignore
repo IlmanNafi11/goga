@@ -15,8 +15,9 @@ internal/console/ui/dist/
 .env
 .env.local
 
-# verification harness scratch (evidence is reproducible)
+# verification harness scratch and evidence (evidence is reproducible)
 .verify/run/
+.verify/evidence/
 
 # se-prove decision trail (out of version control by default)
 decisions.tsv

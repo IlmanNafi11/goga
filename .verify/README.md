@@ -117,6 +117,13 @@ the cookie jar copy. Evidence is written **outside** the instance dir, so
 teardown cannot delete it; `smoke.sh` checks the evidence still exists before
 it cleans up.
 
+`.verify/evidence/` is **not committed** (`.gitignore`): every run rewrites
+`request_id`, timestamps, the ephemeral `sk-goga-` key and the session cookie,
+and the output is reproducible from `scripts/verify.sh`. Evidence from a
+reviewed run can be kept elsewhere (e.g. a `.audit/` log or a CI artifact) and
+summarized in `docs/architecture/reviews/`; git history stays free of generated
+captures.
+
 What counts as proof: the real user path (curl to the real binary), both the
 action and the resulting state (request, then the response and the line in
 `request_log`/dashboard), and side effects checked where they are observable
