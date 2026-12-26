@@ -43,7 +43,7 @@ Checklist dari [plan.md §Routing v3](plan.md). Unit maju hanya bila proof comma
 ^- [x] **CP-W1** — `make verify` + 3 arch scripts
 ^- [x] W7 — UI build pipeline (React/Vite/Tailwind/shadcn) + tokens + shell 5 destinasi (L, W6)
 ^- [x] W8 — halaman Sign in (Google) + Dashboard (L, W7)
-^- [ ] W9 — halaman Providers + Logs (L, W8)
+^- [x] W9 — halaman Providers + Logs (L, W8)
 ^- [ ] W10 — halaman Routing rules + Virtual keys + gap kontrak di ui-system.md (L, W9)
 ^- [ ] **CP-W2** — `make verify` + smoke UI 320/390px
 ^- [ ] W11 — propagasi contracts/domain/building-blocks/fitness + diagram SVG (L, W2, W6)

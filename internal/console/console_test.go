@@ -400,3 +400,56 @@ func toJS(v any) string {
 	b, _ := json.Marshal(v)
 	return strings.Trim(string(b), `"`)
 }
+
+// Provider create without keys, enabled toggle, and delete (console flow of
+// specs/providers.md: create provider dialog has no key fields; keys are
+// added from the detail afterwards).
+func TestProviderLifecycle(t *testing.T) {
+	e := newEnv(t)
+	// Create without connections: allowed now, snapshot empty.
+	resp, v := e.do(http.MethodPut, "/admin/api/providers/0",
+		`{"name":"openai","base_url":"https://api.openai.com/v1","connections":[]}`, "ok")
+	if resp.StatusCode != 200 || v["enabled"] != true {
+		t.Fatalf("create = %d %v", resp.StatusCode, v)
+	}
+	// Marshal to read the numeric id through the JSON map.
+	rawID, _ := json.Marshal(v["id"])
+	if snap, _ := e.reg.Snapshot(); len(snap) != 0 {
+		t.Fatalf("snapshot = %d, want 0 without keys", len(snap))
+	}
+	// Add key + disable in one PUT.
+	resp, v = e.do(http.MethodPut, "/admin/api/providers/"+string(rawID),
+		`{"name":"openai","base_url":"https://api.openai.com/v1","enabled":false,"connections":[{"api_key":"sk-openai-123456789","enabled":true}]}`, "ok")
+	if resp.StatusCode != 200 || v["enabled"] != false {
+		t.Fatalf("add key + disable = %d %v", resp.StatusCode, v)
+	}
+	conns, _ := v["connections"].([]any)
+	if len(conns) != 1 {
+		t.Fatalf("connections = %v", conns)
+	}
+	conn, _ := conns[0].(map[string]any)
+	connID := toJS(conn["id"])
+
+	// Enabled omitted means true (O7 default); the key stays.
+	resp, v = e.do(http.MethodPut, "/admin/api/providers/"+string(rawID),
+		`{"name":"openai","base_url":"https://api.openai.com/v1","connections":[{"id":`+connID+`,"enabled":true}]}`, "ok")
+	if resp.StatusCode != 200 || v["enabled"] != true {
+		t.Fatalf("re-enable = %d %v", resp.StatusCode, v)
+	}
+	if snap, _ := e.reg.Snapshot(); len(snap) != 1 {
+		t.Fatalf("snapshot = %d, want 1", len(snap))
+	}
+
+	// Delete: 204, then 404 on repeat, snapshot empty.
+	resp, _ = e.do(http.MethodDelete, "/admin/api/providers/"+string(rawID), "", "ok")
+	if resp.StatusCode != 204 {
+		t.Fatalf("delete = %d, want 204", resp.StatusCode)
+	}
+	resp, v = e.do(http.MethodDelete, "/admin/api/providers/"+string(rawID), "", "ok")
+	if resp.StatusCode != 404 || errorCode(t, v) != "provider_not_found" {
+		t.Fatalf("delete again = %d %v, want 404 provider_not_found", resp.StatusCode, v)
+	}
+	if snap, _ := e.reg.Snapshot(); len(snap) != 0 {
+		t.Fatalf("snapshot after delete = %d, want 0", len(snap))
+	}
+}

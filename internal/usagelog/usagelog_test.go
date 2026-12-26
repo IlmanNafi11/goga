@@ -289,3 +289,42 @@ func TestSummaryLast24h(t *testing.T) {
 		t.Errorf("empty summary = %+v, want zeros", empty)
 	}
 }
+
+// StatusGroup filters a class: "success" = status 200 with empty error_code,
+// "error" = anything else (non-200 or a 200 mid-stream error). Exact Status
+// still wins when both are given.
+func TestQueryStatusGroup(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	base := time.Now().Add(-time.Hour).UTC()
+	rows := []struct {
+		id     string
+		status int
+		code   string
+	}{
+		{"req_G1", 200, ""},
+		{"req_G2", 502, "provider_unavailable"},
+		{"req_G3", 200, "provider_unavailable"}, // mid-stream error = error
+		{"req_G4", 401, "invalid_api_key"},
+	}
+	for i, r := range rows {
+		e := s.event(r.id, r.status, r.code)
+		e.StartedAt = base.Add(time.Duration(i) * time.Minute)
+		if err := s.Submit(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Flush()
+	ctx := context.Background()
+	success, err := s.Query(ctx, QueryFilter{StatusGroup: "success", Limit: 50})
+	if err != nil || len(success.Rows) != 1 || success.Rows[0].RequestID != "req_G1" {
+		t.Fatalf("success = %+v, %v; want only req_G1", success.Rows, err)
+	}
+	errs, err := s.Query(ctx, QueryFilter{StatusGroup: "error", Limit: 50})
+	if err != nil || len(errs.Rows) != 3 {
+		t.Fatalf("error = %+v, %v; want 3 rows", errs.Rows, err)
+	}
+	if _, err := s.Query(ctx, QueryFilter{StatusGroup: "bogus", Limit: 50}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("bogus group: %v, want ErrValidation", err)
+	}
+}

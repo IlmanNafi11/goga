@@ -27,9 +27,12 @@ code="$(curl -s -o "$EV/style.css" -w '%{http_code}' "${V_URL}${css_asset}")"
 v_check "CSS bundle served -> 200" 200 "$code"
 grep -q '/admin/api' "$EV/app.js" && printf 'PASS: client script targets console API\n' || v_fail "bundle does not target /admin/api"
 
-# The shell: five fixed destinations, Google-only sign-in, design tokens.
+# The shell: five fixed destinations, Google-only sign-in, design tokens,
+# plus the Providers and Logs screen labels.
 for h in 'Dashboard' 'Providers' 'Routing rules' 'Virtual keys' 'Logs' \
-         'Sign in to Goga' 'Continue with Google' '/admin/api/auth/google'; do
+         'Sign in to Goga' 'Continue with Google' '/admin/api/auth/google' \
+         'Add new provider' 'Refresh models' 'Add model' 'Probe' \
+         'Status' 'Time range' 'Reset filters' 'Request details'; do
   grep -q "$h" "$EV/app.js" && printf 'PASS: bundle has %s\n' "$h" || v_fail "bundle missing $h"
 done
 for tok in '--color-primary' '--color-background' '--color-foreground' '--color-muted-foreground' '--color-sidebar' '.dark'; do

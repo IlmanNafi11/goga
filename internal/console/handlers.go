@@ -186,6 +186,16 @@ func (k *Console) handleProviders(c fiber.Ctx, rest string) error {
 		}
 		return c.JSON(p)
 	}
+	if trimmed != "" && c.Method() == fiber.MethodDelete {
+		id, err := strconv.ParseInt(trimmed, 10, 64)
+		if err != nil {
+			return k.fail(c, 422, openaiapi.CodeValidationFailed, "id provider tidak valid")
+		}
+		if err := k.deps.Registry.DeleteProvider(c.Context(), id); err != nil {
+			return k.failRegistry(c, err)
+		}
+		return c.SendStatus(204)
+	}
 	return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
 }
 
@@ -193,6 +203,7 @@ func (k *Console) putProvider(c fiber.Ctx, id int64) error {
 	var body struct {
 		Name        string `json:"name"`
 		BaseURL     string `json:"base_url"`
+		Enabled     *bool  `json:"enabled"` // omitted = enabled (O7 default)
 		Connections []struct {
 			ID      int64  `json:"id"`
 			APIKey  string `json:"api_key"`
@@ -206,7 +217,7 @@ func (k *Console) putProvider(c fiber.Ctx, id int64) error {
 	for _, in := range body.Connections {
 		conns = append(conns, registry.ConnectionInput{ID: in.ID, APIKey: in.APIKey, Enabled: in.Enabled})
 	}
-	view, err := k.deps.Registry.SaveProvider(c.Context(), id, body.Name, body.BaseURL, conns)
+	view, err := k.deps.Registry.SaveProvider(c.Context(), id, body.Name, body.BaseURL, conns, body.Enabled == nil || *body.Enabled)
 	if err != nil {
 		return k.failRegistry(c, err)
 	}
@@ -240,9 +251,13 @@ func (k *Console) handleLogs(c fiber.Ctx) error {
 		return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
 	}
 	f := usagelog.QueryFilter{
-		Model:     c.Query("model"),
-		ErrorCode: c.Query("error_code"),
-		Cursor:    c.Query("cursor"),
+		Model:       c.Query("model"),
+		ErrorCode:   c.Query("error_code"),
+		StatusGroup: c.Query("status_group"),
+		Cursor:      c.Query("cursor"),
+	}
+	if f.StatusGroup != "" && f.StatusGroup != "success" && f.StatusGroup != "error" {
+		return k.fail(c, 422, openaiapi.CodeValidationFailed, "status_group harus success atau error")
 	}
 	parse := func(name string) (string, bool) { return c.Query(name), c.Query(name) != "" }
 	if v, ok := parse("user_id"); ok {

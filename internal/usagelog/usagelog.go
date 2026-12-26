@@ -65,13 +65,17 @@ type LogRow struct {
 
 // QueryFilter is O8's input.
 type QueryFilter struct {
-	UserID    int64
-	Model     string
-	Status    int
-	ErrorCode string
-	From, To  time.Time
-	Cursor    string
-	Limit     int
+	UserID int64
+	Model  string
+	Status int
+	// StatusGroup filters by class when Status is 0: "success" = status 200
+	// with empty error_code; "error" = everything else (non-200 or a 200
+	// mid-stream error). Empty = no class filter.
+	StatusGroup string
+	ErrorCode   string
+	From, To    time.Time
+	Cursor      string
+	Limit       int
 }
 
 // Page is O8's output.
@@ -357,6 +361,16 @@ func (s *Store) Query(ctx context.Context, f QueryFilter) (Page, error) {
 	if f.Status != 0 {
 		where = append(where, "status = ?")
 		args = append(args, f.Status)
+	} else {
+		switch f.StatusGroup {
+		case "":
+		case "success":
+			where = append(where, "status = 200 AND error_code = ''")
+		case "error":
+			where = append(where, "(status <> 200 OR error_code <> '')")
+		default:
+			return Page{}, fmt.Errorf("%w: status_group must be success or error", ErrValidation)
+		}
 	}
 	if f.ErrorCode != "" {
 		where = append(where, "error_code = ?")

@@ -198,7 +198,6 @@ func TestValidation(t *testing.T) {
 		want                 error
 	}{
 		{"bad scheme", "p", "ftp://x", []ConnectionInput{conn("sk-a-123456789")}, ErrValidation},
-		{"no connections", "p", "https://x/v1", nil, ErrValidation},
 		{"new connection without key", "p", "https://x/v1", []ConnectionInput{{Enabled: true}}, ErrValidation},
 		{"empty name", "", "https://x/v1", []ConnectionInput{conn("sk-a-123456789")}, ErrValidation},
 	}
@@ -243,5 +242,79 @@ func TestReloadTimeout(t *testing.T) {
 	mustProvider(t, s, "p1", conn("sk-a-123456789"))
 	if _, _ = s.Snapshot(); s.LastReloadError() == nil {
 		t.Fatalf("expected timeout error recorded")
+	}
+}
+
+// The console dialog can create a provider without keys; keys are added
+// from the provider detail afterwards (specs/providers.md).
+func TestCreateProviderWithoutConnections(t *testing.T) {
+	s := newStore(t)
+	p, err := s.SaveProvider(context.Background(), 0, "openai", "https://api.openai.com/v1", nil)
+	if err != nil {
+		t.Fatalf("create without connections: %v", err)
+	}
+	if p.ID == 0 || p.Connections == nil || len(p.Connections) != 0 {
+		t.Fatalf("provider = %+v, want id and empty non-nil connections", p)
+	}
+	// Snapshot has nothing to route to yet.
+	if snap, _ := s.Snapshot(); len(snap) != 0 {
+		t.Fatalf("snapshot = %d, want 0 without connections", len(snap))
+	}
+	// Adding a key later works with the same provider id.
+	later, err := s.SaveProvider(context.Background(), p.ID, "openai", "https://api.openai.com/v1",
+		[]ConnectionInput{conn("sk-openai-123456789")})
+	if err != nil || len(later.Connections) != 1 {
+		t.Fatalf("add key later = %+v, %v", later, err)
+	}
+}
+
+// Provider enabled is persisted on both create and update (the UI toggle
+// sends the full PUT).
+func TestProviderEnabledPersisted(t *testing.T) {
+	s := newStore(t)
+	p, err := s.SaveProvider(context.Background(), 0, "p1", "https://x.example.com/v1", []ConnectionInput{conn("sk-a-123456789")})
+	if err != nil || !p.Enabled {
+		t.Fatalf("default create = %+v, %v (want enabled true)", p, err)
+	}
+	off, err := s.SaveProvider(context.Background(), p.ID, "p1", "https://x.example.com/v1",
+		[]ConnectionInput{conn("sk-b-123456789")}, false)
+	if err != nil || off.Enabled {
+		t.Fatalf("disable = %+v, %v (want enabled false)", off, err)
+	}
+	got, err := s.GetProvider(context.Background(), p.ID)
+	if err != nil || got.Enabled {
+		t.Fatalf("GetProvider after disable = %+v, %v", got, err)
+	}
+	on, err := s.SaveProvider(context.Background(), p.ID, "p1", "https://x.example.com/v1",
+		[]ConnectionInput{conn("sk-c-123456789")}, true)
+	if err != nil || !on.Enabled {
+		t.Fatalf("re-enable = %+v, %v", on, err)
+	}
+}
+
+// DeleteProvider removes a provider and its connections (CASCADE) and
+// invalidates the snapshot; unknown id is ErrNotFound.
+func TestDeleteProvider(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	p, err := s.SaveProvider(ctx, 0, "p1", "https://x.example.com/v1", []ConnectionInput{conn("sk-a-123456789")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap, _ := s.Snapshot(); len(snap) != 1 {
+		t.Fatalf("snapshot before delete = %d, want 1", len(snap))
+	}
+	if err := s.DeleteProvider(ctx, p.ID); err != nil {
+		t.Fatalf("DeleteProvider: %v", err)
+	}
+	if snap, _ := s.Snapshot(); len(snap) != 0 {
+		t.Fatalf("snapshot after delete = %d, want 0", len(snap))
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM connections WHERE provider_id = ?`, p.ID).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("connections after delete = %d (err %v), want 0", n, err)
+	}
+	if err := s.DeleteProvider(ctx, 9999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown delete = %v, want ErrNotFound", err)
 	}
 }

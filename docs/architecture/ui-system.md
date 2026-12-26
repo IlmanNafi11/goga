@@ -63,10 +63,10 @@ Shell-specific components: `src/layouts/AppShell.tsx` (sidebar 240px ≥1024px, 
 |---|---|---|---|
 | Sign in (`specs/sign-in.md`) | `/admin/login` | `GET /admin/api/auth/google` (302 to Google), `GET /admin/api/auth/callback`, `POST /admin/api/auth/logout` | Implemented (W5/W6) |
 | Dashboard (`specs/dashboard.md`) | `/admin/` | `GET /admin/api/dashboard` (24h aggregate from `usagelog.Summary` + 10 newest rows), `GET /admin/api/logs` (cursor pages) | Implemented (W8); missing log fields render `-` |
-| Providers (`specs/providers.md`) | `/admin/providers` | `GET /admin/api/providers`, `GET /admin/api/providers/{id}`, `PUT /admin/api/providers/{id}` (id 0 = create) | Partial — see gap table |
+| Providers (`specs/providers.md`) | `/admin/providers` | `GET /admin/api/providers`, `GET /admin/api/providers/{id}`, `PUT /admin/api/providers/{id}` (id 0 = create; `enabled` persisted; empty `connections` allowed), `DELETE /admin/api/providers/{id}` (204) | Implemented for provider + keys (W9); models table/probe are gaps — see gap table |
 | Routing rules (`specs/routing-rules.md`) | `/admin/routing-rules` | none | **Gap**: no backend domain — ADR-8 |
 | Virtual keys (`specs/virtual-keys.md`) | `/admin/virtual-keys` | `GET/POST /admin/api/users`, `POST/GET /admin/api/users/{id}/apikeys`, `DELETE /admin/api/apikeys/{id}` (the existing user API key model is what Goga calls an API key; the Straye "Virtual keys" scope/limits model has no backend) | **Gap**: scope/rate-limit/allowed-IPs domain — ADR-8 |
-| Logs (`specs/logs.md`) | `/admin/logs` | `GET /admin/api/logs` (`user_id`, `model`, `status`, `error_code`, `from`, `to`, `cursor`, `limit`) | Partial — see gap table |
+| Logs (`specs/logs.md`) | `/admin/logs` | `GET /admin/api/logs` (`user_id`, `model`, `status`, `status_group=success\|error`, `error_code`, `from`, `to`, `cursor`, `limit`) | Implemented for existing fields (W9); missing columns render `-` — see gap table |
 
 ## Backend gaps (real Go API exists vs design asks more)
 
@@ -75,9 +75,9 @@ The design documents describe a vendor console that has more surface than Goga's
 | Design feature | Needed endpoint / data | Go API today | Resolution |
 |---|---|---|---|
 | Dashboard metrics (4 stat cards: Total requests, Success rate, Avg latency, Total tokens) | `GET /admin/api/dashboard` (24h aggregate over `request_log`) | **Implemented in W8**: `usagelog.Summary(ctx, from)` returns `total_requests`, `success_requests`, `avg_latency_ms`, `total_tokens`; `console.handleDashboard` adds `recent` (10 newest rows). Success = `status=200 AND error_code=''` | Done — additive endpoint (ADR-4); response documented below |
-| Provider list with per-provider keys table (Name masked, Weight, Enabled switch, actions), model list (context/cost/cache columns), Probe, Refresh models, Add/Edit model | `GET/PUT /admin/api/providers/{id}` covers name/base_url/connections; weight, models table, probe have no columns/endpoints | `connections` has `enabled` and prefix only; `providers` has `enabled`; no model table, no weight, no probe | W9 renders real provider list + existing key toggle; models table and probe shown with coming-from-backend state; gap recorded for ADR-8 |
+| Provider list with per-provider keys table (Name masked, Weight, Enabled switch, actions), model list (context/cost/cache columns), Probe, Refresh models, Add/Edit model | `GET/PUT /admin/api/providers/{id}` covers name/base_url/connections; weight, models table, probe have no columns/endpoints | **Implemented in W9**: provider list/get/put/delete, `enabled` persisted (create and update), empty `connections` allowed so the Create provider dialog has no key fields; per-key enabled toggle (when provider is off, key switches render disabled). Model table, weight, probe, Refresh models and Add model have no backend | Gaps recorded for ADR-8; buttons render disabled with an explicit "coming from backend" state, never fake data |
 | Virtual keys (scope providers+models, routing rules, token/request/IP rate limits with reset periods, allowed IPs, expiry choices, one-time secret) | new tables/endpoints | Only user API keys (`users` + `api_keys`: id, prefix, expires_at, status, revoke) | W10 renders the existing user API key surface and the design shell; scope/limits fields shown as coming-from-backend; gap recorded for ADR-8 |
-| Logs: Type, IP, Virtual key name, Routing rule, TTFT, tokens split | fields on log rows | `request_log` has model, status, error_code, attempts, prompt/completion tokens, latency_ms, user_agent, started_at, user_id, api_key_id, provider_id, connection_id | W9 maps available fields; missing columns render `-`; gap recorded |
+| Logs: Type, IP, Virtual key name, Routing rule, TTFT, tokens split | fields on log rows | **Implemented in W9**: `request_log` has model, status, error_code, attempts, prompt/completion tokens, latency_ms, user_agent, started_at, user_id, api_key_id, provider_id, connection_id; `GET /admin/api/logs` adds `status_group=success\|error` (resolved in `usagelog.QueryFilter.StatusGroup`). The Logs screen maps Time, Type (from endpoint), Model, Latency, Tokens, Status and the detail sheet; IP, virtual key name, routing rule, TTFT and token split have no columns and render `-` | Missing fields listed for ADR-8 |
 | Routing rules | `GET/POST/PUT/DELETE /admin/api/routing-rules` + schema | none | W10 renders empty state + create dialog shell; ADR-8 |
 
 ## Additive endpoint added for the Dashboard (W8)
@@ -98,6 +98,12 @@ The design documents describe a vendor console that has more surface than Goga's
 - `success_requests` counts `status = 200 AND error_code = ''` (a 200 mid-stream SSE error carries an `error_code` and is a failure).
 - `recent` is the 10 newest `request_log` rows (same shape as O8 `rows`); paging uses `GET /admin/api/logs?limit=N&cursor=...`.
 - Errors use the one envelope: `unauthorized_admin` 401, `forbidden_admin` 403, `validation_failed` 422, `internal_error` 500.
+
+## Additive changes from W9
+
+- `PUT /admin/api/providers/{id}` now accepts optional `"enabled": bool` (default `true` when omitted, preserving O7's old behavior) and accepts an empty `connections` array (create provider without keys; add keys from the provider detail afterwards). `GET /admin/api/providers/{id}` returns `connections: []` (never `null`) when empty.
+- `DELETE /admin/api/providers/{id}` deletes a provider and its connections (204; unknown id → 404 `provider_not_found`) and invalidates the proxy snapshot.
+- `GET /admin/api/logs` accepts `status_group=success` (status 200 and empty `error_code`) or `status_group=error` (anything else, including a 200 mid-stream SSE error); invalid values are 422 `validation_failed`. Exact `status` still takes precedence when both are given.
 
 ## Commands
 

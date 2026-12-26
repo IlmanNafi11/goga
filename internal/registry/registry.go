@@ -194,8 +194,11 @@ const tsLayout = "2006-01-02T15:04:05.000Z"
 func nowTS() string { return time.Now().UTC().Format(tsLayout) }
 
 // SaveProvider is O7: create (id=0) or fully update a provider and its
-// connections, then Invalidate. It never returns a secret.
-func (s *Store) SaveProvider(ctx context.Context, id int64, name, baseURL string, conns []ConnectionInput) (ProviderView, error) {
+// connections, then Invalidate. It never returns a secret. enabled is
+// optional (default true) and persisted on the provider row. conns may be
+// empty: the console creates a provider first and adds keys afterwards
+// (specs/providers.md); a provider without connections is skipped by routing.
+func (s *Store) SaveProvider(ctx context.Context, id int64, name, baseURL string, conns []ConnectionInput, enabledArg ...bool) (ProviderView, error) {
 	name = strings.TrimSpace(name)
 	baseURL = strings.TrimSpace(baseURL)
 	if name == "" {
@@ -204,8 +207,9 @@ func (s *Store) SaveProvider(ctx context.Context, id int64, name, baseURL string
 	if !(strings.HasPrefix(baseURL, "https://") || strings.HasPrefix(baseURL, "http://localhost:")) {
 		return ProviderView{}, fmt.Errorf("%w: base_url must be https:// or http://localhost", ErrValidation)
 	}
-	if len(conns) == 0 {
-		return ProviderView{}, fmt.Errorf("%w: connections must not be empty", ErrValidation)
+	enabled := 1
+	if len(enabledArg) > 0 && !enabledArg[0] {
+		enabled = 0
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -217,8 +221,8 @@ func (s *Store) SaveProvider(ctx context.Context, id int64, name, baseURL string
 	ts := nowTS()
 	if id == 0 {
 		res, err := tx.ExecContext(ctx,
-			`INSERT INTO providers(name, base_url, created_at, updated_at) VALUES(?,?,?,?)`,
-			name, baseURL, ts, ts)
+			`INSERT INTO providers(name, base_url, enabled, created_at, updated_at) VALUES(?,?,?,?,?)`,
+			name, baseURL, enabled, ts, ts)
 		if err != nil {
 			if isUnique(err) {
 				return ProviderView{}, fmt.Errorf("%w: provider name already exists", ErrConflict)
@@ -230,7 +234,7 @@ func (s *Store) SaveProvider(ctx context.Context, id int64, name, baseURL string
 		}
 	} else {
 		res, err := tx.ExecContext(ctx,
-			`UPDATE providers SET name = ?, base_url = ?, updated_at = ? WHERE id = ?`, name, baseURL, ts, id)
+			`UPDATE providers SET name = ?, base_url = ?, enabled = ?, updated_at = ? WHERE id = ?`, name, baseURL, enabled, ts, id)
 		if err != nil {
 			if isUnique(err) {
 				return ProviderView{}, fmt.Errorf("%w: provider name already exists", ErrConflict)
@@ -342,6 +346,20 @@ func (s *Store) SaveProvider(ctx context.Context, id int64, name, baseURL string
 	return s.GetProvider(ctx, id)
 }
 
+// DeleteProvider removes a provider and its connections (ON DELETE CASCADE)
+// and invalidates the proxy snapshot. Unknown id is ErrNotFound.
+func (s *Store) DeleteProvider(ctx context.Context, id int64) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM providers WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	s.Invalidate()
+	return nil
+}
+
 // GetProvider reads one provider with prefix-only connections.
 func (s *Store) GetProvider(ctx context.Context, id int64) (ProviderView, error) {
 	var p ProviderView
@@ -356,6 +374,7 @@ func (s *Store) GetProvider(ctx context.Context, id int64) (ProviderView, error)
 		return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	p.Enabled = enabled == 1
+	p.Connections = []ConnectionView{}
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, api_key_prefix, enabled FROM connections WHERE provider_id = ? ORDER BY id`, id)
 	if err != nil {
