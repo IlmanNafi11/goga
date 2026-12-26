@@ -11,6 +11,13 @@ export class ApiError extends Error {
   }
 }
 
+let onUnauthorized: (() => void) | null = null
+
+/** Registers the handler invoked when a console call answers 401. */
+export function setUnauthorizedHandler(handler: (() => void) | null) {
+  onUnauthorized = handler
+}
+
 type opts = { method?: string; body?: unknown; signal?: AbortSignal }
 
 export async function api<T = unknown>(path: string, opts: opts = {}): Promise<T> {
@@ -26,6 +33,7 @@ export async function api<T = unknown>(path: string, opts: opts = {}): Promise<T
   const data = await res.json().catch(() => null)
   if (!res.ok) {
     const err = data?.error ?? { code: `http_${res.status}`, message: res.statusText }
+    if (res.status === 401 && onUnauthorized) onUnauthorized()
     throw new ApiError(
       res.status,
       typeof err.code === "string" ? err.code : String(err.code),
