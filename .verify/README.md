@@ -25,13 +25,21 @@ GOGA_ADDR=127.0.0.1:<free port> \
 GOGA_DB=.verify/run/smoke/goga.db \
 GOGA_SECRET_KEY=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f \
 GOGA_BOOTSTRAP_ADMIN=admin@example.com \
+GOOGLE_CLIENT_ID=stub-google-client-id \
+GOOGLE_CLIENT_SECRET=stub-google-client-secret \
+GOOGLE_REDIRECT_URI=http://127.0.0.1:<port>/admin/api/auth/callback \
+GOOGLE_AUTHORIZE_URL=https://accounts.google.com/o/oauth2/v2/auth \
+GOOGLE_TOKEN_URL=http://127.0.0.1:<stub port>/token \
+GOOGLE_JWKS_URL=http://127.0.0.1:<stub port>/jwks \
   .verify/run/goga &
 ```
 
 - Data dir: start **empty** (`.verify/run/smoke/` is deleted first). The binary
   creates the SQLite file and applies the schema itself; there is no seed data.
-  `GOGA_BOOTSTRAP_ADMIN` only seeds one `admins` row (email, no password); it
-  issues no key and there is no bootstrap route (ADR-6).
+  `GOGA_BOOTSTRAP_ADMIN` only seeds one `admins` allowlist row (email,
+  `google_sub` NULL); it issues no key and there is no bootstrap route (ADR-6).
+  Admin sign-in is direct Google OAuth (ADR-7) served by `.verify/stub-google.py`
+  during harness runs.
 - `GOGA_SECRET_KEY` must stay the same across restarts of the same DB: it
   encrypts provider connection secrets and signs the session cookie. The
   harness uses a fixed test key; never use it anywhere real.
@@ -57,13 +65,14 @@ It never writes and never mutates state.
 
 ## Drive
 
-`.verify/smoke.sh` launches one instance, starts a stub provider, and runs the
-drives in `.verify/drives/` in this order (later ones need earlier state):
+`.verify/smoke.sh` starts a stub Google server and a stub provider, launches
+one instance, and runs the drives in `.verify/drives/` in this order (later
+ones need earlier state):
 
 | drive | feature | what it does |
 |---|---|---|
 | `f0-page.sh` | F0 | page, assets, shell handles, traversal 404 |
-| `f1-admin-auth.sh` | F1 | first login, gate, weak password, set password, re-login, logout; leaves the cookie jar |
+| `f1-admin-auth.sh` | F1 | Google start redirect (PKCE/state/nonce), bad state, denied, non-allowlisted 403, allowlisted login, re-login, logout; leaves the cookie jar |
 | `f2-providers.sh` | F2 | `PUT /admin/api/providers/0`, list, get, update, 422, 404 |
 | `f3-chat.sh` | F3 | creates a user + key, then `POST /v1/chat/completions` (non-stream and `stream:true`) |
 | `f5-logs.sh` | F5 | `GET /admin/api/logs` with filters and cursor |
@@ -71,22 +80,23 @@ drives in `.verify/drives/` in this order (later ones need earlier state):
 
 Stable handles used: HTTP paths and methods, JSON fields (`.error.code`,
 `.rows[].status`), the `sk-goga-` key prefix, and page element ids
-(`#login-form`, `#user-table`, ...). No coordinates, no tab order, no
+(`#login-view`, `#user-table`, ...). No coordinates, no tab order, no
 test-only endpoints: everything is what a real client or browser calls.
 
 Sessions and keys between drives travel through files: the admin cookie jar
 `.verify/run/cookies.txt` (`$V_JAR`) and `.verify/run/user-key`. `v_login` in
-`lib.sh` re-establishes a full admin session (login, set password on a fresh DB).
+`lib.sh` signs in as the seeded admin through the stub Google flow (start ->
+callback -> `goga_session`).
 
 The stub provider (`.verify/stub-provider.py`) stands in for the external
 provider: that is the production boundary already isolated behind `base_url`,
 so mocking it there is legitimate. It answers `/v1/chat/completions` with a
 fixed completion, or an SSE stream when `stream:true`.
 
-Not driven (verified-unreachable): the Auth0 bearer session needs an external
-tenant (`AUTH0_DOMAIN` + JWKS); prerequisite is a real Auth0 app, route
-attempted `Authorization: Bearer <RS256 JWT>` on `/admin/api/users`. It is
-covered by unit tests (`internal/console/auth_test.go`).
+Not driven (verified-unreachable): the real Google OAuth consent screen needs
+external Google credentials; the harness drives the same Go code against
+`.verify/stub-google.py` and unit tests drive it against an `httptest` fake
+(`internal/console/auth_test.go`).
 
 ## Evidence
 
@@ -104,7 +114,7 @@ A response alone is not enough when the effect is stored.
 
 ## Cleanup
 
-`smoke.sh` traps EXIT/INT/TERM and: stops the stub provider, sends SIGTERM to
+`smoke.sh` traps EXIT/INT/TERM and: stops the stub provider and stub Google, sends SIGTERM to
 the goga PID it started (SIGKILL only if it ignores that for 10 s), and removes
 `.verify/run/` (binary, DB, logs, cookie jar). It never touches
 `.verify/evidence/`.
@@ -113,8 +123,11 @@ the goga PID it started (SIGKILL only if it ignores that for 10 s), and removes
 
 - `.verify/lib.sh`: shared functions (`v_build`, `v_free_port`, `v_launch`,
   `v_doctor`, `v_stop`, `v_ev`, `v_check`, `v_check_contains`, `v_login`,
-  `v_api`, `v_code`, `v_stub_provider`, `v_stop_stub`). Sourced, not run.
+  `v_api`, `v_code`, `v_stub_provider`, `v_stop_stub`, `v_stub_google`,
+  `v_stop_google`, `v_google_start`, `v_google_callback`). Sourced, not run.
 - `.verify/stub-provider.py <port>`: OpenAI-compatible stub provider.
+- `.verify/stub-google.py <port> <client_id> <client_secret>`: stub Google OAuth
+  token endpoint + JWKS (RS256 ID token signed with an openssl key).
 - `.verify/smoke.sh`: the orchestrator (`bash .verify/smoke.sh`; called by
   `scripts/verify.sh` as the `smoke` stage).
 - `.verify/drives/<feature>.sh <run-id>`: one drive each; they source `lib.sh`

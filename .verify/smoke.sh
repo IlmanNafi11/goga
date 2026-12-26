@@ -12,6 +12,7 @@ RUN_ID="${RUN_ID:-smoke}"
 
 cleanup() {
   v_stop_stub
+  v_stop_google
   v_stop
   rm -rf "$V_RUN"
 }
@@ -20,6 +21,7 @@ trap cleanup EXIT INT TERM
 v_log "== smoke run $RUN_ID"
 v_build || { v_log "build failed"; exit 1; }
 
+v_stub_google "$(v_free_port)" || { v_log "stub google failed"; exit 1; }
 v_launch smoke || { v_log "launch failed"; exit 1; }
 v_doctor || { v_log "doctor failed after launch"; exit 1; }
 

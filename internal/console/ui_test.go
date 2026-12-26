@@ -46,8 +46,8 @@ func TestUIPageServed(t *testing.T) {
 	if code != 200 || !strings.Contains(ct.Get("Content-Type"), "text/html") {
 		t.Fatalf("= %d %s", code, ct.Get("Content-Type"))
 	}
-	// The page must be the v2 shell: sidebar menus, data tables, dialogs,
-	// the publish-once warning, and no secret pre-filled anywhere.
+	// The page must be the shell: Google sign-in, sidebar menus, data tables,
+	// dialogs, the publish-once warning, and no secret pre-filled anywhere.
 	for _, want := range []string{
 		"sidebar",    // responsive sidebar
 		"user-table", // data table per menu
@@ -55,11 +55,11 @@ func TestUIPageServed(t *testing.T) {
 		"log-table",
 		"dlg-user", // create dialogs
 		"dlg-provider",
-		"dlg-password", // first-login password form
-		"user-detail",  // per-user key issuing page
-		"sekali",       // publish-once warning
-		"expires_at",   // issue form field
-		"app.js",       // client script
+		"user-detail",          // per-user key issuing page
+		"sekali",               // publish-once warning
+		"expires_at",           // issue form field
+		"Continue with Google", // Google sign-in entry
+		"app.js",               // client script
 	} {
 		if !strings.Contains(strings.ToLower(body), strings.ToLower(want)) {
 			t.Errorf("page missing %q", want)
@@ -72,6 +72,12 @@ func TestUIPageServed(t *testing.T) {
 	if strings.Contains(body, "sk-or-") || strings.Contains(body, "sk-goga-") {
 		t.Error("page contains what looks like a full key")
 	}
+	// ADR-7: Google is the only sign-in; no password form or login route.
+	for _, bad := range []string{"dlg-password", "password-form", "name=\"password\"", "auth/login", "auth/password"} {
+		if strings.Contains(body, bad) {
+			t.Errorf("page still contains %q (ADR-7: Google sign-in only)", bad)
+		}
+	}
 }
 
 // The UI references no apikey/token prompt: console access is login-based.
@@ -83,6 +89,19 @@ func TestUINoTokenPrompt(t *testing.T) {
 	for _, bad := range []string{"Bearer token", "apikey Goga", "goga_admin_token"} {
 		if strings.Contains(body, bad) {
 			t.Errorf("page still references %q (ADR-6: no key/token console login)", bad)
+		}
+	}
+}
+
+// ADR-7: the client script has no password login or password gate left.
+func TestUIScriptGoogleOnly(t *testing.T) {
+	k := mounted(t)
+	app := fiber.New()
+	app.Get("/admin/static/*", k.ui().Static())
+	_, js, _ := get(t, app, "/admin/static/app.js")
+	for _, bad := range []string{"auth/login", "auth/password", "password_required", "must_change_password"} {
+		if strings.Contains(js, bad) {
+			t.Errorf("app.js still contains %q (ADR-7: Google sign-in only)", bad)
 		}
 	}
 }

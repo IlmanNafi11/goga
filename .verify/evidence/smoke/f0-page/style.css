@@ -11,6 +11,9 @@
 
 * { box-sizing: border-box; }
 body { margin: 0; color: var(--fg); background: var(--surface); }
+/* Author display rules below (#login-view, #app-view, form, label) outrank
+   the UA [hidden] rule, so a hidden attribute alone would stay rendered. */
+[hidden] { display: none !important; }
 
 /* login card */
 #login-view { display: grid; place-items: center; min-height: 100vh; }
@@ -66,6 +69,12 @@ input, button, select {
 button { cursor: pointer; }
 button:hover { border-color: var(--accent); }
 .primary { border-color: var(--accent); }
+a.button {
+  display: inline-block; text-align: center; text-decoration: none;
+  padding: .5rem .75rem; border: 1px solid var(--border); border-radius: .25rem;
+  background: var(--surface); color: var(--fg);
+}
+a.button:hover { border-color: var(--accent); }
 
 .warn { color: var(--error); }
 .hint { color: var(--muted); font-size: .88em; }

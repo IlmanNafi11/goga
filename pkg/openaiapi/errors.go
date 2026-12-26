@@ -25,9 +25,8 @@ const (
 	CodeAPIKeyStoreUnavailable Code = "apikey_store_unavailable"
 	CodeUnauthorizedAdmin      Code = "unauthorized_admin"
 	CodeForbiddenAdmin         Code = "forbidden_admin"
-	CodeInvalidCredentials     Code = "invalid_credentials"
-	CodePasswordRequired       Code = "password_required"
-	CodeWeakPassword           Code = "weak_password"
+	CodeOAuthStateInvalid      Code = "oauth_state_invalid"
+	CodeOAuthDenied            Code = "oauth_denied"
 	CodeUserNotFound           Code = "user_not_found"
 	CodeProviderNotFound       Code = "provider_not_found"
 	CodeNotFound               Code = "not_found"
@@ -39,9 +38,9 @@ const (
 // Status returns the HTTP status documented for code in contracts.md.
 func Status(code Code) int {
 	switch code {
-	case CodeInvalidAPIKey, CodeAPIKeyExpired, CodeUnauthorizedAdmin, CodeInvalidCredentials:
+	case CodeInvalidAPIKey, CodeAPIKeyExpired, CodeUnauthorizedAdmin, CodeOAuthStateInvalid, CodeOAuthDenied:
 		return 401
-	case CodeForbiddenAdmin, CodePasswordRequired:
+	case CodeForbiddenAdmin:
 		return 403
 	case CodeInvalidRequest:
 		return 400
@@ -55,7 +54,7 @@ func Status(code Code) int {
 		return 503
 	case CodeConflict:
 		return 409
-	case CodeValidationFailed, CodeWeakPassword:
+	case CodeValidationFailed:
 		return 422
 	case CodeInternalError:
 		return 500

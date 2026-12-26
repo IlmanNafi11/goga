@@ -11,9 +11,15 @@ V_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 V_RUN="${V_ROOT}/.verify/run"
 V_EVIDENCE="${V_ROOT}/.verify/evidence"
 V_BIN="${V_RUN}/goga"
-# Admin session (ADR-6): email+password login, cookie jar shared by drives.
+# Admin session (ADR-7): Google sign-in via a local stub Google server; cookie
+# jar shared by drives.
 V_ADMIN_EMAIL="${V_ADMIN_EMAIL:-admin@example.com}"
-V_ADMIN_PASS="${V_ADMIN_PASS:-correct horse battery}"
+V_GOOGLE_CLIENT_ID="${V_GOOGLE_CLIENT_ID:-stub-google-client-id}"
+V_GOOGLE_CLIENT_SECRET="${V_GOOGLE_CLIENT_SECRET:-stub-google-client-secret}"
+V_GOOGLE_AUTHORIZE_URL="${V_GOOGLE_AUTHORIZE_URL:-https://accounts.google.com/o/oauth2/v2/auth}"
+V_GOOGLE_PORT="${V_GOOGLE_PORT:-}"
+V_GOOGLE_TOKEN_URL="${V_GOOGLE_TOKEN_URL:-}"
+V_GOOGLE_JWKS_URL="${V_GOOGLE_JWKS_URL:-}"
 V_JAR="${V_RUN}/cookies.txt"
 # A user API key (for /v1) travels between drives via a file, like the jar.
 V_USER_KEY="${V_USER_KEY:-}"
@@ -70,12 +76,21 @@ v_launch() {
   V_DB="${V_INSTANCE}/goga.db"
   V_ADDR="127.0.0.1:$(v_free_port)"
   V_URL="http://${V_ADDR}"
+  V_GOOGLE_TOKEN_URL="${V_GOOGLE_TOKEN_URL:-http://127.0.0.1:${V_GOOGLE_PORT}/token}"
+  V_GOOGLE_JWKS_URL="${V_GOOGLE_JWKS_URL:-http://127.0.0.1:${V_GOOGLE_PORT}/jwks}"
   GOGA_ADDR="$V_ADDR" GOGA_DB="$V_DB" GOGA_SECRET_KEY="$V_SECRET" \
     GOGA_BOOTSTRAP_ADMIN=admin@example.com \
+    GOOGLE_CLIENT_ID="$V_GOOGLE_CLIENT_ID" GOOGLE_CLIENT_SECRET="$V_GOOGLE_CLIENT_SECRET" \
+    GOOGLE_REDIRECT_URI="${V_URL}/admin/api/auth/callback" \
+    GOOGLE_AUTHORIZE_URL="$V_GOOGLE_AUTHORIZE_URL" \
+    GOOGLE_TOKEN_URL="$V_GOOGLE_TOKEN_URL" \
+    GOOGLE_JWKS_URL="$V_GOOGLE_JWKS_URL" \
     "$V_BIN" >"${V_INSTANCE}/goga.log" 2>&1 &
   V_PID=$!
   # Drives are separate processes: hand them the instance state.
-  export V_ADDR V_URL V_INSTANCE V_DB V_PID V_SECRET V_ADMIN_EMAIL V_ADMIN_PASS V_JAR
+  export V_ADDR V_URL V_INSTANCE V_DB V_PID V_SECRET V_ADMIN_EMAIL V_JAR \
+    V_GOOGLE_CLIENT_ID V_GOOGLE_CLIENT_SECRET V_GOOGLE_AUTHORIZE_URL V_GOOGLE_PORT \
+    V_GOOGLE_TOKEN_URL V_GOOGLE_JWKS_URL
   # Ready = /healthz answers. Not a log line: a process can log "listening"
   # before it accepts, and healthz is what clients actually depend on.
   local deadline=$((SECONDS + 15))
@@ -132,29 +147,89 @@ v_ev() {
   printf '%s' "$p"
 }
 
-# v_login: log in as the seeded admin, set the first password if none exists,
-# and keep the full session cookie in $V_JAR. A seeded admin with no hash
-# accepts any password and answers 200 must_change_password; once the hash
-# exists the same call with the right password answers 204. No API key is
-# involved: keys are not console credentials (ADR-6).
+# v_stub_google <port>: a local Google OAuth/OIDC stub (JWKS + token
+# exchange), from stub-google.py. Stands in for Google's OAuth boundary.
+v_stub_google() {
+  local port="$1"
+  mkdir -p "$V_RUN"
+  python3 "$V_ROOT/.verify/stub-google.py" "$port" "$V_GOOGLE_CLIENT_ID" "$V_GOOGLE_CLIENT_SECRET" \
+    >"${V_RUN}/stub-google-${port}.log" 2>&1 &
+  V_GOOGLE_PID=$!
+  local deadline=$((SECONDS + 10))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    if ss -ltn 2>/dev/null | grep -q "127.0.0.1:${port} "; then
+      V_GOOGLE_PORT="$port"
+      export V_GOOGLE_PORT
+      return 0
+    fi
+    sleep 0.05
+  done
+  v_log "stub google did not start on $port"
+  return 1
+}
+
+# v_stop_google: stop only the stub we started.
+v_stop_google() {
+  [ -n "${V_GOOGLE_PID:-}" ] || return 0
+  kill "$V_GOOGLE_PID" 2>/dev/null
+  wait "$V_GOOGLE_PID" 2>/dev/null
+  V_GOOGLE_PID=""
+}
+
+# v_google_start: call GET /admin/api/auth/google, save the state cookie jar in
+# $jar and print "state=<state> nonce=<nonce>" on stdout. Returns non-zero if
+# the route does not answer 302 with state/nonce.
+v_google_start() {
+  local jar="$1" hdr="${V_RUN}/oauth-start.hdr"
+  mkdir -p "$V_RUN"
+  rm -f "$jar" "$hdr"
+  local code
+  code="$(curl -s -o /dev/null -D "$hdr" -c "$jar" -w '%{http_code}' "${V_URL}/admin/api/auth/google")"
+  [ "$code" = 302 ] || { v_log "auth/google = $code, want 302"; return 1; }
+  local loc
+  loc="$(grep -i '^location:' "$hdr" | head -1 | tr -d '\r' | sed 's/^[Ll]ocation: *//')"
+  python3 - "$loc" <<'PY'
+import sys, urllib.parse
+q = urllib.parse.parse_qs(urllib.parse.urlparse(sys.argv[1]).query)
+print("state=" + q.get("state", [""])[0])
+print("nonce=" + q.get("nonce", [""])[0])
+PY
+}
+
+# v_google_callback <jar> <state> <kind>: call the callback with code=<kind>.<nonce>
+# where kind "ok" signs in as the seeded admin and "denied" as a non-allowlisted
+# user. The nonce is recovered from the state cookie jar written by v_google_start.
+v_google_callback() {
+  local jar="$1" state="$2" kind="$3"
+  local nonce
+  nonce="$(v_google_state_nonce "$jar")"
+  [ -n "$nonce" ] || { v_log "no nonce in state cookie"; return 1; }
+  curl -s -o "${V_RUN}/oauth-callback.body" -b "$jar" -c "$jar" -w '%{http_code}' -G \
+    --data-urlencode "code=${kind}.${nonce}" \
+    --data-urlencode "state=${state}" \
+    "${V_URL}/admin/api/auth/callback"
+}
+
+# v_google_state_nonce <jar>: print the nonce embedded in the signed state
+# cookie saved in the curl cookie jar. The cookie value is
+# <exp>.<state>.<nonce>.<verifier>.<ret>.<sig>.
+v_google_state_nonce() {
+  awk '$6 == "goga_oauth_state" { print $7 }' "$1" | tail -1 | cut -d. -f3
+}
+
+# v_login: sign in as the seeded admin through the stub Google OAuth flow and
+# keep the session cookie in $V_JAR. No API key is involved: keys are not
+# console credentials (ADR-6/ADR-7).
 v_login() {
   mkdir -p "$V_RUN"
   rm -f "$V_JAR"
-  local body code
-  body="$(curl -s -c "$V_JAR" -w '\n%{http_code}' -X POST "${V_URL}/admin/api/auth/login" \
-    -H 'Content-Type: application/json' \
-    -d "{\"email\":\"${V_ADMIN_EMAIL}\",\"password\":\"${V_ADMIN_PASS}\"}")"
-  code="${body##*$'\n'}"; body="${body%$'\n'*}"
-  case "$code" in
-    200)
-      # First login: the session may only set the password.
-      code="$(curl -s -b "$V_JAR" -c "$V_JAR" -o /dev/null -w '%{http_code}' -X POST \
-        "${V_URL}/admin/api/auth/password" -H 'Content-Type: application/json' \
-        -d "{\"password\":\"${V_ADMIN_PASS}\"}")"
-      [ "$code" = 204 ] || { v_log "set password failed: $code"; return 1; } ;;
-    204) : ;; # password already set (a re-login on an existing DB)
-    *) v_log "admin login failed: $code $body"; return 1 ;;
-  esac
+  local out state nonce code
+  out="$(v_google_start "$V_JAR")" || return 1
+  state="$(printf '%s\n' "$out" | awk -F= '$1=="state"{print $2}')"
+  nonce="$(printf '%s\n' "$out" | awk -F= '$1=="nonce"{print $2}')"
+  [ -n "$state" ] && [ -n "$nonce" ] || { v_log "google start produced no state/nonce"; return 1; }
+  code="$(v_google_callback "$V_JAR" "$state" "ok")"
+  [ "$code" = 302 ] || { v_log "google callback failed: $code $(cat "${V_RUN}/oauth-callback.body" 2>/dev/null)"; return 1; }
   # Prove the session opens the console before any drive relies on it.
   code="$(curl -s -b "$V_JAR" -o /dev/null -w '%{http_code}' "${V_URL}/admin/api/users")"
   [ "$code" = 200 ] || { v_log "admin session does not open the console: $code"; return 1; }

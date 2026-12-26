@@ -7,16 +7,24 @@ package e2e
 import (
 	"bufio"
 	"bytes"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -60,8 +68,9 @@ func freePort(t *testing.T) string {
 	return ln.Addr().String()
 }
 
-// start runs the binary and waits until it answers /healthz.
-func start(t *testing.T, dbPath string, extraEnv ...string) *instance {
+// start runs the binary against a fake Google OAuth server and waits until it
+// answers /healthz.
+func start(t *testing.T, dbPath string, google *googleStub, extraEnv ...string) *instance {
 	t.Helper()
 	addr := freePort(t)
 	inst := &instance{dbPath: dbPath, addr: addr, stderr: &bytes.Buffer{}}
@@ -71,6 +80,12 @@ func start(t *testing.T, dbPath string, extraEnv ...string) *instance {
 		"GOGA_DB="+dbPath,
 		"GOGA_SECRET_KEY="+masterKey,
 		"GOGA_BOOTSTRAP_ADMIN="+"admin@example.com",
+		"GOOGLE_CLIENT_ID="+google.clientID,
+		"GOOGLE_CLIENT_SECRET="+google.clientSecret,
+		"GOOGLE_REDIRECT_URI="+"http://"+addr+"/admin/api/auth/callback",
+		"GOOGLE_AUTHORIZE_URL="+google.authorizeURL,
+		"GOOGLE_TOKEN_URL="+google.tokenURL(),
+		"GOOGLE_JWKS_URL="+google.jwksURL(),
 	)
 	inst.cmd.Env = append(inst.cmd.Env, extraEnv...)
 	inst.cmd.Stderr = inst.stderr
@@ -114,47 +129,135 @@ func (i *instance) stop(t *testing.T) {
 
 func (i *instance) url(path string) string { return "http://" + i.addr + path }
 
-// adminCookie logs in as the seeded admin and, on the first run, sets the
-// first-login password (ADR-6: no bootstrap route exists anymore). Returns
-// the goga_session cookie for later console calls.
-func (i *instance) adminCookie(t *testing.T, firstRun bool) string {
+// googleStub is a local stand-in for Google's OAuth token endpoint and JWKS.
+// The binary is pointed at it with GOOGLE_AUTHORIZE_URL/GOOGLE_TOKEN_URL/
+// GOOGLE_JWKS_URL so the real OAuth redirect, token exchange and RS256 ID
+// token verification run end to end without network or credentials.
+type googleStub struct {
+	clientID     string
+	clientSecret string
+	authorizeURL string
+
+	srv      *httptest.Server
+	key      *rsa.PrivateKey
+	kid      string
+	nonces   sync.Map // code -> nonce
+	nextUser func(code string) (sub, email string)
+}
+
+func b64url(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
+
+func newGoogleStub(t *testing.T) *googleStub {
 	t.Helper()
-	if firstRun {
-		// First login with a seeded admin needs only the email; the marker
-		// must say a password is required.
-		resp, err := http.Post(i.url("/admin/api/auth/login"), "application/json",
-			strings.NewReader(`{"email":"admin@example.com","password":""}`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var v struct {
-			MustChangePassword bool `json:"must_change_password"`
-		}
-		_ = json.NewDecoder(resp.Body).Decode(&v)
-		resp.Body.Close()
-		if resp.StatusCode != 200 || !v.MustChangePassword {
-			t.Fatalf("first login = %d, want 200 must_change_password", resp.StatusCode)
-		}
-		cookie := sessionCookie(t, resp)
-		setResp := i.postJSON(t, "/admin/api/auth/password", `{"password":"correct horse battery"}`, cookie)
-		if setResp.StatusCode != 204 {
-			t.Fatalf("set password = %d", setResp.StatusCode)
-		}
-		setResp.Body.Close()
-		cookie = sessionCookie(t, setResp)
-		return cookie
-	}
-	resp, err := http.Post(i.url("/admin/api/auth/login"), "application/json",
-		strings.NewReader(`{"email":"admin@example.com","password":"correct horse battery"}`))
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 204 {
-		b, _ := io.ReadAll(resp.Body)
-		t.Fatalf("login = %d: %s", resp.StatusCode, b)
+	g := &googleStub{
+		clientID:     "e2e-client-id",
+		clientSecret: "e2e-client-secret",
+		authorizeURL: "https://accounts.google.com/o/oauth2/v2/auth",
+		key:          key,
+		kid:          "e2e-kid",
 	}
-	return sessionCookie(t, resp)
+	g.nextUser = func(code string) (string, string) {
+		return "google-sub-admin", "admin@example.com"
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]any{{
+			"kty": "RSA", "alg": "RS256", "use": "sig", "kid": g.kid,
+			"n": b64url(key.PublicKey.N.Bytes()),
+			"e": b64url(big.NewInt(int64(key.PublicKey.E)).Bytes()),
+		}}})
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+		if r.PostForm.Get("client_id") != g.clientID || r.PostForm.Get("client_secret") != g.clientSecret ||
+			r.PostForm.Get("grant_type") != "authorization_code" {
+			http.Error(w, "bad client", http.StatusUnauthorized)
+			return
+		}
+		code := r.PostForm.Get("code")
+		sub, email := g.nextUser(code)
+		nonce := ""
+		if st, ok := g.nonces.Load(code); ok {
+			nonce = st.(string)
+		}
+		header, _ := json.Marshal(map[string]any{"alg": "RS256", "typ": "JWT", "kid": g.kid})
+		payload, _ := json.Marshal(map[string]any{
+			"iss": "https://accounts.google.com", "aud": g.clientID, "azp": g.clientID,
+			"sub": sub, "email": email, "email_verified": true, "nonce": nonce,
+			"iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(),
+		})
+		signing := b64url(header) + "." + b64url(payload)
+		sum := sha256.Sum256([]byte(signing))
+		sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
+		if err != nil {
+			http.Error(w, "sign", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"id_token": signing + "." + b64url(sig), "token_type": "Bearer"})
+	})
+	g.srv = httptest.NewServer(mux)
+	t.Cleanup(g.srv.Close)
+	return g
+}
+
+func (g *googleStub) tokenURL() string { return g.srv.URL + "/token" }
+func (g *googleStub) jwksURL() string  { return g.srv.URL + "/jwks" }
+
+// adminCookie signs in as the seeded admin through the real Google OAuth flow:
+// GET /admin/api/auth/google (state + PKCE), then the callback with a code the
+// fake Google exchanges for a signed ID token. Returns the goga_session cookie.
+func (i *instance) adminCookie(t *testing.T, google *googleStub) string {
+	t.Helper()
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	startResp, err := noRedirect.Get(i.url("/admin/api/auth/google"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(startResp.Body)
+	startResp.Body.Close()
+	if startResp.StatusCode != http.StatusFound {
+		t.Fatalf("auth/google = %d: %s", startResp.StatusCode, body)
+	}
+	loc, err := url.Parse(startResp.Header.Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := loc.Query().Get("state")
+	nonce := loc.Query().Get("nonce")
+	if state == "" || nonce == "" {
+		t.Fatalf("auth/google redirect missing state/nonce: %s", loc)
+	}
+	var stateCookie string
+	for _, c := range startResp.Cookies() {
+		if c.Name == "goga_oauth_state" {
+			stateCookie = c.Name + "=" + c.Value
+		}
+	}
+	if stateCookie == "" {
+		t.Fatal("no oauth state cookie from auth/google")
+	}
+	code := "code-" + state
+	google.nonces.Store(code, nonce)
+	req, _ := http.NewRequest(http.MethodGet, i.url("/admin/api/auth/callback?code="+url.QueryEscape(code)+"&state="+url.QueryEscape(state)), nil)
+	req.Header.Set("Cookie", stateCookie)
+	cbResp, err := noRedirect.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(cbResp.Body)
+	cbResp.Body.Close()
+	if cbResp.StatusCode != http.StatusFound {
+		t.Fatalf("auth/callback = %d: %s", cbResp.StatusCode, body)
+	}
+	return sessionCookie(t, cbResp)
 }
 
 // sessionCookie pulls goga_session out of a response's Set-Cookie headers.
@@ -259,7 +362,8 @@ func chat(t *testing.T, inst *instance, key string, stream bool) *http.Response 
 func TestEndToEnd(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "goga.db")
-	inst := start(t, dbPath)
+	google := newGoogleStub(t)
+	inst := start(t, dbPath, google)
 	// The deleted bootstrap route must not mint anything (ADR-6).
 	if resp, err := http.Post(inst.url("/admin/api/bootstrap"), "application/json", nil); err != nil {
 		t.Fatal(err)
@@ -269,7 +373,7 @@ func TestEndToEnd(t *testing.T) {
 			t.Fatalf("deleted bootstrap = %d, want 401", resp.StatusCode)
 		}
 	}
-	cookie := inst.adminCookie(t, true)
+	cookie := inst.adminCookie(t, google)
 
 	// Unsupported path and missing key are contract errors.
 	if resp, err := http.Get(inst.url("/v1/models")); err != nil {
@@ -385,17 +489,17 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("stream = %d %q", resp.StatusCode, text)
 	}
 
-	// Restart with the same DB: user, key, provider and the admin's password
-	// persist; the seeded admin row is not duplicated.
+	// Restart with the same DB: user, key, provider and the admin's Google
+	// subject persist; the seeded admin row is not duplicated.
 	inst.stop(t)
-	inst2 := start(t, dbPath)
+	inst2 := start(t, dbPath, google)
 	resp = chat(t, inst2, adminKey, false) // same key still valid
 	body, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != 200 {
 		t.Fatalf("after restart = %d %s (persistence failed)", resp.StatusCode, body)
 	}
-	cookie2 := inst2.adminCookie(t, false) // password login survives restart
+	cookie2 := inst2.adminCookie(t, google) // Google sign-in survives restart
 	if cookie2 == "" {
 		t.Fatal("second-run login failed")
 	}
@@ -409,8 +513,9 @@ func TestEndToEnd(t *testing.T) {
 func TestLogSurvivesKill9(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "goga.db")
-	inst := start(t, dbPath)
-	cookie := inst.adminCookie(t, true)
+	google := newGoogleStub(t)
+	inst := start(t, dbPath, google)
+	cookie := inst.adminCookie(t, google)
 	registerProvider(t, inst, cookie, stubProvider(t))
 
 	resp := chat(t, inst, "sk-goga-nonexistent-key-000000", false)
@@ -479,9 +584,9 @@ func TestLogSurvivesKill9(t *testing.T) {
 	_ = inst.cmd.Process.Signal(syscall.SIGKILL)
 	_, _ = inst.cmd.Process.Wait()
 
-	inst2 := start(t, dbPath)
+	inst2 := start(t, dbPath, google)
 	defer inst2.stop(t)
-	cookie2 := inst2.adminCookie(t, false)
+	cookie2 := inst2.adminCookie(t, google)
 	req, _ := http.NewRequest(http.MethodGet, inst2.url("/admin/api/logs"), nil)
 	req.Header.Set("Cookie", cookie2)
 	r, err := http.DefaultClient.Do(req)

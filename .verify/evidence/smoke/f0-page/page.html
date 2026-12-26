@@ -8,14 +8,12 @@
 </head>
 <body>
   <div id="login-view" hidden>
-    <form id="login-form" class="card">
-      <h1>Goga Console</h1>
-      <p class="hint" id="login-hint">Masuk dengan email dan password admin.</p>
-      <label>Email <input name="email" type="email" required autocomplete="username"></label>
-      <label id="pw-label">Password <input name="password" type="password" required minlength="12" autocomplete="current-password"></label>
-      <button type="submit">Masuk</button>
+    <div class="card">
+      <h1>Sign in to Goga</h1>
+      <p class="hint">Use your Google account. Access is limited to accounts approved by the gateway owner.</p>
+      <a id="google-signin" class="button primary" href="/admin/api/auth/google">Continue with Google</a>
       <p id="login-msg" class="warn" role="status"></p>
-    </form>
+    </div>
   </div>
 
   <div id="app-view" hidden>
@@ -107,16 +105,6 @@
       <label><input name="enabled" type="checkbox" checked> enabled</label>
       <p class="hint">Secret tidak pernah ditampilkan ulang atau di-pre-fill.</p>
       <menu><button type="button" class="close">Batal</button><button type="submit" class="primary">Simpan</button></menu>
-    </form>
-  </dialog>
-
-  <dialog id="dlg-password">
-    <form id="password-form" method="dialog">
-      <h3>Setel password pertama</h3>
-      <p class="hint">Akun admin baru belum punya password. Minimal 12 karakter.</p>
-      <label>Password <input name="password" type="password" required minlength="12"></label>
-      <menu><button type="submit" class="primary">Simpan password</button></menu>
-      <p id="password-msg" class="warn" role="status"></p>
     </form>
   </dialog>
 

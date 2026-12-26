@@ -1,68 +1,75 @@
 # F1 Admin auth and console session
 
-An operator gets into the console: the seeded admin sets a first password,
-then logs in with it. Source: ADR-6, `internal/console/{console,handlers,auth}.go`,
-`internal/access/access.go` (admin part).
+An operator gets into the console with direct Google sign-in (no password).
+Source: ADR-7, `internal/console/{console,handlers,auth}.go`,
+`internal/access/access.go` (admin part), `internal/platform/platform.go`
+(allowlist seed).
 
 ## Sub-features
 
-- Seeding: at startup `GOGA_BOOTSTRAP_ADMIN=<email>` inserts one `admins` row
-  (email only, `must_change_password=1`, no hash), skipped if the email exists.
+- Seeding: at startup `GOGA_BOOTSTRAP_ADMIN=<email>` inserts one `admins`
+  allowlist row (email only, `google_sub` NULL), skipped if the email exists.
   It issues no credential.
-- `POST /admin/api/auth/login` `{"email","password"}`: a seeded admin with no
-  hash accepts any password and answers 200 `{"must_change_password":true}`
-  plus a first-login cookie; with a hash set, a right password answers 204,
-  a wrong one 401 `invalid_credentials`.
-- First-login gate: a first-login session may only call `auth/password`;
-  everything else is 403 `password_required`.
-- `POST /admin/api/auth/password` `{"password"}`: sets (or changes) the
-  password, minimum 12 characters (else 422 `weak_password`), 204, and the
-  cookie is re-issued as a full session. The first-login cookie stops working.
+- `GET /admin/api/auth/google` (O9): creates state + nonce + PKCE code
+  verifier, stores them in a signed 10-minute `goga_oauth_state` cookie, and
+  redirects 302 to `https://accounts.google.com/o/oauth2/v2/auth` with
+  `client_id`, `redirect_uri`, `response_type=code`, `scope=openid email
+  profile`, `state`, `nonce`, `code_challenge` (S256), `prompt=select_account`.
+- `GET /admin/api/auth/callback` (O10): validates state, exchanges the code at
+  `https://oauth2.googleapis.com/token` (client id/secret + code_verifier),
+  verifies the RS256 ID token against Google's JWKS (`iss` =
+  `https://accounts.google.com` or `accounts.google.com`, `aud` = client id,
+  `exp`, `nonce`, `email_verified=true`), checks the email against the
+  `admins` allowlist, binds `google_sub` on first login, issues the
+  `goga_session` cookie and redirects 302 to `/admin/`.
+- Allowlist refusal: an email not in `admins` (or an admin already bound to a
+  different `google_sub`) gets 403 `forbidden_admin` and no session cookie.
 - `POST /admin/api/auth/logout`: 204, clears the cookie.
 - Session = `goga_session` cookie, HMAC-signed with `GOGA_SECRET_KEY`, 12 h
   TTL, HttpOnly, SameSite=Strict. An API key is never a console credential.
-- Optional secondary session: Auth0 RS256 bearer JWT when `AUTH0_DOMAIN` is
-  set; a valid token whose email is not an admin gets 403 `forbidden_admin`.
-- Refusal envelopes: 401 `unauthorized_admin` (no/bad session),
-  403 `password_required`, 403 `forbidden_admin`.
+- `POST /admin/api/auth/login` and `POST /admin/api/auth/password` are gone
+  (401 `unauthorized_admin` without a session).
+- Refusal envelopes: 401 `unauthorized_admin` (no/bad session), 401
+  `oauth_state_invalid` (missing/mismatched/expired state), 401 `oauth_denied`
+  (`error=access_denied` from Google), 403 `forbidden_admin`.
 
 ## How to get to it (user POV)
 
-Start the binary on an empty database with `GOGA_BOOTSTRAP_ADMIN` set, open
-`/admin/`, log in with that email and no password, set a password, and use the
-console. Later sessions log in with the email and password.
+Start the binary on an empty database with `GOGA_BOOTSTRAP_ADMIN` set and the
+Google OAuth client env vars, open `/admin/`, click **Continue with Google**,
+pick the allowlisted Google account, and land in the console.
 
 ## Driving it with the harness
 
+`.verify/stub-google.py` stands in for Google's token endpoint and JWKS;
 `.verify/drives/f1-admin-auth.sh` (run id `smoke`) uses its own cookie jar and
-leaves a full-session jar at `.verify/run/cookies.txt` for F2-F5:
+leaves a session jar at `.verify/run/cookies.txt` for F2-F5:
 
 ```sh
-curl -s -o out.json -w '%{http_code}' $U/admin/api/users                    # 401 unauthorized_admin
-curl -s -o out.json -w '%{http_code}' -X POST $U/admin/api/bootstrap        # 401: route is gone
-curl -s -c jar -X POST $U/admin/api/auth/login -d '{"email":"admin@example.com","password":""}'  # 200 must_change_password
-curl -s -b jar $U/admin/api/users                                           # 403 password_required
-curl -s -b jar -c jar -X POST $U/admin/api/auth/password -d '{"password":"short"}'              # 422 weak_password
-curl -s -b jar -c jar -X POST $U/admin/api/auth/password -d '{"password":"correct horse battery"}' # 204
-curl -s -b jar $U/admin/api/users                                           # 200
-curl -s -X POST $U/admin/api/auth/login -d '{"email":"admin@example.com","password":"wrong horse"}' # 401 invalid_credentials
-curl -s -c jar2 -X POST $U/admin/api/auth/login -d '{"email":"admin@example.com","password":"correct horse battery"}' # 204
-curl -s -b jar2 -X POST $U/admin/api/auth/logout                            # 204; jar2 then gets 401
+curl -s -o out.json -w '%{http_code}' $U/admin/api/users            # 401 unauthorized_admin
+curl -s -o out.json -w '%{http_code}' -X POST $U/admin/api/bootstrap # 401: route is gone
+curl -s -o out.json -w '%{http_code}' -X POST $U/admin/api/auth/login -d '{"email":"admin@example.com","password":"x"}' # 401: route gone
+curl -s -D hdr -c jar $U/admin/api/auth/google                       # 302 to accounts.google.com with state/nonce/PKCE
+curl -s -b jar -o out.json -w '%{http_code}' "$U/admin/api/auth/callback?code=ok.<nonce>&state=<state>"  # 302 + goga_session
+curl -s -b jar $U/admin/api/users                                    # 200
+curl -s -b jar -o out.json -w '%{http_code}' "$U/admin/api/auth/callback?code=ok.<nonce>&state=wrong" # 401 oauth_state_invalid
+curl -s -b jar -o out.json -w '%{http_code}' "$U/admin/api/auth/callback?error=access_denied"          # 401 oauth_denied
 ```
 
-`.verify/lib.sh:v_login` does the same (login, set password if first login) and
-is reused by `docker-smoke.sh`.
+`v_login` in `.verify/lib.sh` performs the same start + callback flow and is
+reused by `docker-smoke.sh`.
 
 ## Gotchas
 
 - The seeded admin row is in `admins`, not `users`: `GET /admin/api/users` is
   empty on a fresh DB.
-- Before a password exists, login accepts any password: the point of the
-  first-login gate is to force setting one.
+- The state cookie is single-use and signed; a callback with a missing,
+  tampered or mismatched state is 401 `oauth_state_invalid` and clears the
+  state cookie.
 - The cookie is stateless: logout only clears the client cookie, and a copied
   token stays valid until its 12 h expiry.
-- Any change to the admin row (password set) invalidates cookies issued
-  before it; the set-password response carries the fresh cookie.
 - No `Secure` attribute is set on the cookie; run behind HTTPS for real use.
-- Losing the admin password means editing the SQLite `admins` row or starting
-  a fresh DB (README runbook).
+- Google's ID token is verified at the callback and never stored as the
+  session; only `google_sub` is stored on the admin row.
+- The env overrides `GOOGLE_AUTHORIZE_URL`/`GOOGLE_TOKEN_URL`/`GOOGLE_JWKS_URL`
+  exist for tests and the harness; leave them unset in production.

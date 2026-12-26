@@ -11,10 +11,10 @@ The web console a browser loads. Source: `cmd/goga/main.go` (routes),
 - `GET /admin/static/*`: `app.js` (`text/javascript`), `style.css`
   (`text/css`), `Cache-Control: no-cache`. A missing file or a path traversal
   (`/admin/static/../console.go`) is 404.
-- Page shell: login form (email + password), sidebar with Management User,
-  Provider, Request Log, per-menu data tables, create dialogs, first-login
-  password dialog, user-detail page with the publish-once key box.
-- No token/key prompt and no `auth0_sub` field (ADR-6).
+- Page shell: Google sign-in view (Continue with Google → `/admin/api/auth/google`),
+  sidebar with Management User, Provider, Request Log, per-menu data tables,
+  create dialogs, user-detail page with the publish-once key box.
+- No token/key prompt, no `auth0_sub` field (ADR-6), and no password form (ADR-7).
 
 ## How to get to it (user POV)
 
@@ -32,10 +32,10 @@ curl -s -o app.js $U/admin/static/app.js              # 200, contains /admin/api
 curl -s --path-as-is -o /dev/null -w '%{http_code}' $U/admin/static/../console.go  # 404
 ```
 
-Stable handles checked in the page: `id="login-form"`, `name="password"`,
-`data-page="users|providers|logs"`, `id="user-table"`, `id="provider-table"`,
-`id="log-table"`, `id="dlg-password"`, `id="issue-form"`, `name="expires_at"`,
-`/admin/static/app.js`.
+Stable handles checked in the page: `id="login-view"`, `Continue with Google`,
+`/admin/api/auth/google`, `data-page="users|providers|logs"`,
+`id="user-table"`, `id="provider-table"`, `id="log-table"`, `id="issue-form"`,
+`name="expires_at"`, `/admin/static/app.js`.
 
 ## Gotchas
 

@@ -14,8 +14,6 @@ import (
 	"strings"
 	"time"
 
-	"golang.org/x/crypto/bcrypt"
-
 	"goga/internal/platform"
 )
 
@@ -334,27 +332,16 @@ func isUniqueViolation(err error) bool {
 	return strings.Contains(msg, "UNIQUE constraint failed") || strings.Contains(msg, "constraint failed: UNIQUE")
 }
 
-// Admin is a console operator row (ADR-6): seeded once at startup, sets a
-// password at first login. PasswordHash is never returned over the wire.
+// Admin is a console operator row (ADR-7): an allowlisted email, optionally
+// bound to a Google subject after the first successful Google sign-in.
+// GoogleSub is never returned over the wire.
 type Admin struct {
-	ID                 int64     `json:"id"`
-	Email              string    `json:"email"`
-	PasswordHash       *string   `json:"-"`
-	MustChangePassword bool      `json:"must_change_password"`
-	Auth0Sub           *string   `json:"-"`
-	CreatedAt          time.Time `json:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
+	ID        int64     `json:"id"`
+	Email     string    `json:"email"`
+	GoogleSub *string   `json:"-"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
-
-// Sentinel errors for the admin password flow (O9/O10): callers map them to
-// invalid_credentials 401 / weak_password 422.
-var (
-	ErrInvalidCredentials = errors.New("access: invalid admin credentials")
-	ErrWeakPassword       = errors.New("access: weak password")
-)
-
-// MinPasswordLen is the console password floor (contracts.md O10).
-const MinPasswordLen = 12
 
 // rowScanner matches *sql.Row; declared as an interface so access does not
 // import database/sql (arch-check R2: database/sql stays in platform).
@@ -363,23 +350,20 @@ type rowScanner interface{ Scan(dest ...any) error }
 func scanAdmin(row rowScanner) (Admin, error) {
 	var a Admin
 	var email, created, updated string
-	var hash, sub *string
-	var flag int
-	if err := row.Scan(&a.ID, &email, &hash, &flag, &sub, &created, &updated); err != nil {
+	var sub *string
+	if err := row.Scan(&a.ID, &email, &sub, &created, &updated); err != nil {
 		return Admin{}, err
 	}
 	a.Email = email
-	a.PasswordHash = hash
-	a.MustChangePassword = flag == 1
-	a.Auth0Sub = sub
+	a.GoogleSub = sub
 	a.CreatedAt, _ = parseTS(created)
 	a.UpdatedAt, _ = parseTS(updated)
 	return a, nil
 }
 
-const adminCols = `id, email, password_hash, must_change_password, auth0_sub, created_at, updated_at`
+const adminCols = `id, email, google_sub, created_at, updated_at`
 
-// GetAdminByEmail reads one admin row (login).
+// GetAdminByEmail reads one admin row (allowlist check).
 func (s *Store) GetAdminByEmail(ctx context.Context, email string) (Admin, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	a, err := scanAdmin(s.db.QueryRowContext(ctx,
@@ -406,58 +390,55 @@ func (s *Store) GetAdmin(ctx context.Context, id int64) (Admin, error) {
 	return a, nil
 }
 
-// AuthenticateAdmin verifies email + password (bcrypt). A seeded admin with
-// no password yet logs in with email only and gets a first-login session —
-// the caller must gate it to auth/password (O9/O10, ADR-6). Unknown email
-// and wrong password are the same 401 to the caller.
-func (s *Store) AuthenticateAdmin(ctx context.Context, email, password string) (Admin, error) {
-	a, err := s.GetAdminByEmail(ctx, email)
+// GetAdminByGoogleSub reads one admin row by its bound Google subject.
+func (s *Store) GetAdminByGoogleSub(ctx context.Context, sub string) (Admin, error) {
+	sub = strings.TrimSpace(sub)
+	if sub == "" {
+		return Admin{}, ErrUserNotFound
+	}
+	a, err := scanAdmin(s.db.QueryRowContext(ctx,
+		`SELECT `+adminCols+` FROM admins WHERE google_sub = ?`, sub))
+	if errors.Is(err, errNoRows) {
+		return Admin{}, ErrUserNotFound
+	}
 	if err != nil {
-		return Admin{}, ErrInvalidCredentials
-	}
-	if a.PasswordHash == nil {
-		return a, nil // first login; MustChangePassword decides the scope
-	}
-	if password == "" || bcrypt.CompareHashAndPassword([]byte(*a.PasswordHash), []byte(password)) != nil {
-		return Admin{}, ErrInvalidCredentials
+		return Admin{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	return a, nil
 }
 
-// LinkAuth0 records the optional Auth0 subject on an admin row (secondary
-// login, ADR-6). Idempotent: only fills it when empty.
-func (s *Store) LinkAuth0(ctx context.Context, adminID int64, auth0Sub string) error {
-	auth0Sub = strings.TrimSpace(auth0Sub)
-	if auth0Sub == "" {
-		return fmt.Errorf("%w: auth0_sub is required", ErrValidation)
+// BindGoogleSub records the Google subject on an admin row (ADR-7).
+// Idempotent when the same sub is already bound; a different sub already
+// bound to another admin is a conflict (ErrConflict), and an admin already
+// bound to a different sub is a conflict too.
+func (s *Store) BindGoogleSub(ctx context.Context, adminID int64, sub string) error {
+	sub = strings.TrimSpace(sub)
+	if sub == "" {
+		return fmt.Errorf("%w: google_sub is required", ErrValidation)
 	}
-	_, err := s.db.ExecContext(ctx,
-		`UPDATE admins SET auth0_sub = ?, updated_at = ? WHERE id = ? AND auth0_sub IS NULL`,
-		auth0Sub, formatTS(now()), adminID)
+	a, err := s.GetAdmin(ctx, adminID)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		return err
 	}
-	return nil
-}
-
-// SetPassword stores the bcrypt hash and clears must_change_password (one
-// way). Minimum length enforced here so every caller shares the policy.
-func (s *Store) SetPassword(ctx context.Context, adminID int64, password string) error {
-	if len(password) < MinPasswordLen {
-		return fmt.Errorf("%w: password must be at least %d characters", ErrWeakPassword, MinPasswordLen)
+	if a.GoogleSub != nil {
+		if *a.GoogleSub == sub {
+			return nil // idempotent
+		}
+		return fmt.Errorf("%w: admin already bound to another google_sub", ErrConflict)
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if other, err := s.GetAdminByGoogleSub(ctx, sub); err == nil && other.ID != adminID {
+		return fmt.Errorf("%w: google_sub already bound to another admin", ErrConflict)
+	} else if err != nil && !errors.Is(err, ErrUserNotFound) {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx,
+		`UPDATE admins SET google_sub = ?, updated_at = ? WHERE id = ? AND google_sub IS NULL`,
+		sub, formatTS(now()), adminID)
 	if err != nil {
+		if isUniqueViolation(err) {
+			return fmt.Errorf("%w: google_sub already bound to another admin", ErrConflict)
+		}
 		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-	}
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE admins SET password_hash = ?, must_change_password = 0, updated_at = ? WHERE id = ?`,
-		string(hash), formatTS(now()), adminID)
-	if err != nil {
-		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return ErrUserNotFound
 	}
 	return nil
 }

@@ -1,7 +1,6 @@
 package console
 
 import (
-	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -17,18 +16,7 @@ import (
 
 // fail writes the one error envelope with the code's HTTP status.
 func (k *Console) fail(c fiber.Ctx, status int, code openaiapi.Code, message string) error {
-	reqID := c.Get("X-Request-Id")
-	if reqID == "" {
-		reqID = openaiapi.NewRequestID()
-		c.Set("X-Request-Id", reqID)
-	}
-	c.Status(status)
-	c.Set("Content-Type", "application/json")
-	b, err := json.Marshal(openaiapi.NewError(reqID, code, message))
-	if err != nil {
-		return c.SendString(`{"error":{"message":"internal","type":"server_error","code":"internal_error","param":null,"request_id":""}}`)
-	}
-	return c.Send(b)
+	return failCode(c, status, code, message)
 }
 
 // failAccess maps the Access sentinels onto the contract codes.
@@ -66,56 +54,6 @@ func (k *Console) failUsage(c fiber.Ctx, err error) error {
 		return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
 	}
 	return k.fail(c, 500, openaiapi.CodeInternalError, "kesalahan internal")
-}
-
-// handleLogin is O9: password login, session cookie, first-login marker.
-func (k *Console) handleLogin(c fiber.Ctx) error {
-	var body struct {
-		Email    string `json:"email"`
-		Password string `json:"password"`
-	}
-	if err := c.Bind().Body(&body); err != nil {
-		return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON login yang valid")
-	}
-	if strings.TrimSpace(body.Email) == "" {
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, "email wajib")
-	}
-	a, err := k.deps.Access.AuthenticateAdmin(c.Context(), body.Email, body.Password)
-	if err != nil {
-		return k.fail(c, 401, openaiapi.CodeInvalidCredentials, "email atau password salah")
-	}
-	Issue(c, k.deps.Secret, a)
-	if a.MustChangePassword {
-		c.Status(200)
-		return c.JSON(fiber.Map{"must_change_password": true})
-	}
-	return c.SendStatus(204)
-}
-
-// handleSetPassword is O10: set (first login) or change the admin password.
-func (k *Console) handleSetPassword(c fiber.Ctx) error {
-	var body struct {
-		Password string `json:"password"`
-	}
-	if err := c.Bind().Body(&body); err != nil {
-		return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON yang valid")
-	}
-	admin, err := k.deps.Session.Authenticate(c)
-	if err != nil {
-		return k.renderSessionError(c, err)
-	}
-	if err := k.deps.Access.SetPassword(c.Context(), admin.ID, body.Password); err != nil {
-		if errors.Is(err, access.ErrWeakPassword) {
-			return k.fail(c, 422, openaiapi.CodeWeakPassword, "password minimal 12 karakter")
-		}
-		return k.failAccess(c, err)
-	}
-	// Refresh the cookie so the first-login scope lifts immediately.
-	fresh, err := k.deps.Access.GetAdmin(c.Context(), admin.ID)
-	if err == nil {
-		Issue(c, k.deps.Secret, fresh)
-	}
-	return c.SendStatus(204)
 }
 
 // handleUsers: POST /users (create), GET /users (list), POST /users/{id}/apikeys (O5).

@@ -1,6 +1,6 @@
-// Goga console client v2 (ADR-6): cookie session, hash-routed pages with a
-// responsive sidebar, data tables, create dialogs. No framework, no build
-// step (single binary). The plaintext key is rendered once, nowhere stored.
+// Goga console client v3 (ADR-7): Google sign-in session cookie, hash-routed
+// pages with a responsive sidebar, data tables, create dialogs. No framework,
+// no build step (single binary). The plaintext key is rendered once, nowhere stored.
 "use strict";
 
 const $ = (sel) => document.querySelector(sel);
@@ -17,7 +17,6 @@ async function api(method, path, body) {
   if (!res.ok) {
     const err = data && data.error ? data.error : { code: res.status, message: res.statusText };
     if (res.status === 401) showLogin();
-    if (res.status === 403 && err.code === "password_required") showPasswordDialog();
     throw new Error(err.code ? `${err.code}: ${err.message}` : err.message);
   }
   return data;
@@ -34,49 +33,12 @@ function el(tag, text, attrs) {
 function showLogin() {
   $("#app-view").hidden = true;
   $("#login-view").hidden = false;
-  $("#pw-label").hidden = false;
-  $("#login-hint").textContent = "Masuk dengan email dan password admin.";
 }
 
 function showApp() {
   $("#login-view").hidden = true;
   $("#app-view").hidden = false;
 }
-
-function showPasswordDialog() {
-  showApp();
-  $("#dlg-password").showModal();
-}
-
-$("#login-form").addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const f = new FormData(ev.target);
-  $("#login-msg").textContent = "";
-  try {
-    const out = await api("POST", "/auth/login", { email: f.get("email"), password: f.get("password") || "" });
-    ev.target.reset();
-    if (out && out.must_change_password) {
-      $("#pw-label").hidden = true;
-      $("#login-hint").textContent = "Akun belum punya password. Setel password pertama (menu setelah masuk).";
-      status("login ok; setel password dari dialog");
-      showPasswordDialog();
-      return;
-    }
-    showApp();
-    route();
-  } catch (e) { $("#login-msg").textContent = e.message; }
-});
-
-$("#password-form").addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const pw = new FormData(ev.target).get("password");
-  try {
-    await api("POST", "/auth/password", { password: pw });
-    $("#dlg-password").close();
-    status("password disimpan");
-    route();
-  } catch (e) { $("#password-msg").textContent = e.message; }
-});
 
 $("#logout").addEventListener("click", async () => {
   try { await api("POST", "/auth/logout"); } catch { /* already out */ }

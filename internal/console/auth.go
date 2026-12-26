@@ -1,23 +1,33 @@
 package console
 
-// Admin session (v2, ADR-6): password-local primary, Auth0 optional secondary.
-// CookieSession verifies the HMAC-signed goga_session cookie against the
-// admins table; Auth0Session keeps verifying RS256 bearer tokens against the
-// tenant JWKS and maps `sub` to the admins table. No other package knows
-// about either mechanism.
+// Admin session (v3, ADR-7): direct Google OAuth 2.0 / OIDC sign-in with
+// Goga's own OAuth client, Authorization Code + PKCE.
+//
+// Flow:
+//   GET /admin/api/auth/google   -> signed state cookie + 302 to accounts.google.com
+//   GET /admin/api/auth/callback -> exchange code at oauth2.googleapis.com, verify
+//                                    the RS256 ID token against Google's JWKS,
+//                                    check the admins allowlist, bind google_sub,
+//                                    issue Goga's own goga_session cookie.
+//
+// The session stays Goga's HMAC-signed cookie; Google's ID token is verified
+// and never stored as the session. No other package knows about the flow.
 
 import (
 	"context"
 	"crypto"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,68 +36,366 @@ import (
 	"github.com/gofiber/fiber/v3"
 
 	"goga/internal/access"
+	"goga/pkg/openaiapi"
 )
 
-// Auth0Config is what the adapter needs; empty Domain disables it.
-type Auth0Config struct {
-	Domain   string // e.g. tenant.eu.auth0.com (issuer is https://<domain>/)
-	Audience string // the API identifier the access token must target
-	JWKSURL  string // override; default https://<domain>/.well-known/jwks.json
-	Access   *access.Store
+// failCode writes the one error envelope with the code's HTTP status. Used by
+// the Google auth flow before the Console (and its method) exists.
+func failCode(c fiber.Ctx, status int, code openaiapi.Code, message string) error {
+	reqID := c.Get("X-Request-Id")
+	if reqID == "" {
+		reqID = openaiapi.NewRequestID()
+		c.Set("X-Request-Id", reqID)
+	}
+	c.Status(status)
+	c.Set("Content-Type", "application/json")
+	b, err := json.Marshal(openaiapi.NewError(reqID, code, message))
+	if err != nil {
+		return c.SendString(`{"error":{"message":"internal","type":"server_error","code":"internal_error","param":null,"request_id":""}}`)
+	}
+	return c.Send(b)
 }
 
-// Auth0Session verifies Auth0 access tokens (Bearer JWT).
-type Auth0Session struct {
-	cfg  Auth0Config
+// Default Google endpoints (ADR-7).
+const (
+	GoogleAuthorizeURL = "https://accounts.google.com/o/oauth2/v2/auth"
+	GoogleTokenURL     = "https://oauth2.googleapis.com/token"
+	GoogleJWKSURL      = "https://www.googleapis.com/oauth2/v3/certs"
+)
+
+// GoogleConfig is what the direct Google OAuth flow needs (ADR-7).
+type GoogleConfig struct {
+	ClientID     string // GOOGLE_CLIENT_ID
+	ClientSecret string // GOOGLE_CLIENT_SECRET
+	RedirectURI  string // GOOGLE_REDIRECT_URI (default <GOGA_PUBLIC_URL>/admin/api/auth/callback)
+	Access       *access.Store
+	// Endpoint overrides; empty = Google production endpoints. Tests point
+	// these at a local fake Google server.
+	AuthorizeURL string
+	TokenURL     string
+	JWKSURL      string
+	Secret       []byte // HMAC key for state cookie and session cookie (GOGA_SECRET_KEY)
+}
+
+// GoogleAuth is the direct Google OAuth start/callback implementation.
+type GoogleAuth struct {
+	cfg  GoogleConfig
 	keys *jwksCache
 }
 
-// NewAuth0Session builds the adapter.
-func NewAuth0Session(cfg Auth0Config) *Auth0Session {
-	url := cfg.JWKSURL
-	if url == "" && cfg.Domain != "" {
-		url = "https://" + strings.TrimSuffix(cfg.Domain, "/") + "/.well-known/jwks.json"
+// NewGoogleAuth builds the Google auth flow.
+func NewGoogleAuth(cfg GoogleConfig) *GoogleAuth {
+	if cfg.AuthorizeURL == "" {
+		cfg.AuthorizeURL = GoogleAuthorizeURL
 	}
-	return &Auth0Session{cfg: cfg, keys: &jwksCache{url: url, client: &http.Client{Timeout: 5 * time.Second}}}
+	if cfg.TokenURL == "" {
+		cfg.TokenURL = GoogleTokenURL
+	}
+	if cfg.JWKSURL == "" {
+		cfg.JWKSURL = GoogleJWKSURL
+	}
+	return &GoogleAuth{
+		cfg:  cfg,
+		keys: &jwksCache{url: cfg.JWKSURL, client: &http.Client{Timeout: 5 * time.Second}},
+	}
 }
 
-// Enabled reports whether Auth0 verification is configured.
-func (s *Auth0Session) Enabled() bool { return s.cfg.Domain != "" && s.cfg.Access != nil }
+// Enabled reports whether the Google client is configured.
+func (g *GoogleAuth) Enabled() bool {
+	return g.cfg.ClientID != "" && g.cfg.ClientSecret != "" && g.cfg.RedirectURI != "" && g.cfg.Access != nil
+}
 
-// Authenticate verifies the token and checks admin membership. The row must
-// exist in admins (seeded or created by an operator); auth0_sub is stored on
-// it so the next login maps back to the same row.
-func (s *Auth0Session) Authenticate(c fiber.Ctx) (Admin, error) {
-	raw, ok := strings.CutPrefix(c.Get("Authorization"), "Bearer ")
-	if !ok || strings.Count(raw, ".") != 2 {
-		return Admin{}, ErrUnauthorizedAdmin
+// oauthStateCookie carries the signed OAuth state between start and callback.
+// State is HMAC-signed and expires after 10 minutes.
+const (
+	oauthStateCookieName = "goga_oauth_state"
+	oauthStateTTL        = 10 * time.Minute
+)
+
+type oauthState struct {
+	Exp      int64
+	State    string
+	Nonce    string
+	Verifier string
+	ReturnTo string
+}
+
+func randomToken(nBytes int) (string, error) {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
 	}
-	claims, err := s.verify(c.Context(), raw)
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+func (g *GoogleAuth) encodeState(st oauthState) string {
+	parts := []string{
+		strconv.FormatInt(st.Exp, 10),
+		st.State,
+		st.Nonce,
+		st.Verifier,
+		base64.RawURLEncoding.EncodeToString([]byte(st.ReturnTo)),
+	}
+	payload := strings.Join(parts, ".")
+	return payload + "." + signPayload(g.cfg.Secret, payload)
+}
+
+func (g *GoogleAuth) decodeState(raw string) (oauthState, error) {
+	var st oauthState
+	parts := strings.Split(raw, ".")
+	if len(parts) != 6 {
+		return st, errors.New("oauth state: bad shape")
+	}
+	sig := parts[5]
+	payload := strings.Join(parts[:5], ".")
+	if !hmac.Equal([]byte(signPayload(g.cfg.Secret, payload)), []byte(sig)) {
+		return st, errors.New("oauth state: bad signature")
+	}
+	exp, err := strconv.ParseInt(parts[0], 10, 64)
 	if err != nil {
-		return Admin{}, ErrUnauthorizedAdmin
+		return st, errors.New("oauth state: bad expiry")
 	}
-	sub, _ := claims["sub"].(string)
+	if time.Now().Unix() >= exp {
+		return st, errors.New("oauth state: expired")
+	}
+	ret, err := base64.RawURLEncoding.DecodeString(parts[4])
+	if err != nil {
+		return st, errors.New("oauth state: bad return path")
+	}
+	st.Exp = exp
+	st.State = parts[1]
+	st.Nonce = parts[2]
+	st.Verifier = parts[3]
+	st.ReturnTo = string(ret)
+	return st, nil
+}
+
+// pkceChallenge is BASE64URL(SHA256(verifier)) per RFC 7636 S256.
+func pkceChallenge(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+// Start is GET /admin/api/auth/google (O9): create state/nonce/PKCE verifier,
+// store them in a signed cookie, and redirect 302 to Google's authorize URL.
+func (g *GoogleAuth) Start(c fiber.Ctx) error {
+	if !g.Enabled() {
+		return failCode(c, 503, openaiapi.CodeInternalError, "Google sign-in belum dikonfigurasi")
+	}
+	state, err := randomToken(16)
+	if err != nil {
+		return failCode(c, 500, openaiapi.CodeInternalError, "kesalahan internal")
+	}
+	nonce, err := randomToken(16)
+	if err != nil {
+		return failCode(c, 500, openaiapi.CodeInternalError, "kesalahan internal")
+	}
+	verifier, err := randomToken(32)
+	if err != nil {
+		return failCode(c, 500, openaiapi.CodeInternalError, "kesalahan internal")
+	}
+	st := oauthState{
+		Exp:      time.Now().Add(oauthStateTTL).Unix(),
+		State:    state,
+		Nonce:    nonce,
+		Verifier: verifier,
+		ReturnTo: safeReturnPath(c.Query("return_to")),
+	}
+	c.Cookie(&fiber.Cookie{
+		Name:     oauthStateCookieName,
+		Value:    g.encodeState(st),
+		Path:     "/",
+		HTTPOnly: true,
+		SameSite: "Lax", // the redirect back from Google is a cross-site top-level GET
+		MaxAge:   int(oauthStateTTL.Seconds()),
+	})
+	q := url.Values{}
+	q.Set("client_id", g.cfg.ClientID)
+	q.Set("redirect_uri", g.cfg.RedirectURI)
+	q.Set("response_type", "code")
+	q.Set("scope", "openid email profile")
+	q.Set("state", state)
+	q.Set("nonce", nonce)
+	q.Set("code_challenge", pkceChallenge(verifier))
+	q.Set("code_challenge_method", "S256")
+	q.Set("prompt", "select_account")
+	c.Set("Cache-Control", "no-store")
+	return c.Redirect().Status(fiber.StatusFound).To(g.cfg.AuthorizeURL + "?" + q.Encode())
+}
+
+// Callback is GET /admin/api/auth/callback (O10): validate state, exchange
+// code, verify the ID token, resolve the admin allowlist, bind google_sub,
+// issue the session cookie, redirect to /admin/.
+func (g *GoogleAuth) Callback(c fiber.Ctx) error {
+	if !g.Enabled() {
+		return failCode(c, 503, openaiapi.CodeInternalError, "Google sign-in belum dikonfigurasi")
+	}
+	// The state cookie is single-use: clear it whatever happens next.
+	rawState := c.Cookies(oauthStateCookieName)
+	c.Cookie(&fiber.Cookie{
+		Name: oauthStateCookieName, Value: "", Path: "/",
+		HTTPOnly: true, SameSite: "Lax", MaxAge: -1,
+	})
+
+	if errCode := c.Query("error"); errCode != "" {
+		return failCode(c, 401, openaiapi.CodeOAuthDenied, "Login Google dibatalkan atau ditolak")
+	}
+	if rawState == "" {
+		return failCode(c, 401, openaiapi.CodeOAuthStateInvalid, "state OAuth tidak ada atau kedaluwarsa; ulangi login")
+	}
+	st, err := g.decodeState(rawState)
+	if err != nil {
+		return failCode(c, 401, openaiapi.CodeOAuthStateInvalid, "state OAuth tidak valid atau kedaluwarsa; ulangi login")
+	}
+	if c.Query("state") == "" || !hmac.Equal([]byte(c.Query("state")), []byte(st.State)) {
+		return failCode(c, 401, openaiapi.CodeOAuthStateInvalid, "state OAuth tidak cocok; ulangi login")
+	}
+	code := c.Query("code")
+	if code == "" {
+		return failCode(c, 400, openaiapi.CodeInvalidRequest, "parameter code wajib")
+	}
+
+	idToken, err := g.exchange(c.Context(), code, st.Verifier)
+	if err != nil {
+		return failCode(c, 401, openaiapi.CodeUnauthorizedAdmin, "penukaran kode Google gagal")
+	}
+	claims, err := g.verifyIDToken(c.Context(), idToken)
+	if err != nil {
+		return failCode(c, 401, openaiapi.CodeUnauthorizedAdmin, "ID token Google tidak valid")
+	}
+	if nonce, _ := claims["nonce"].(string); nonce != st.Nonce {
+		return failCode(c, 401, openaiapi.CodeUnauthorizedAdmin, "nonce ID token tidak cocok")
+	}
+	if verified, _ := claims["email_verified"].(bool); !verified {
+		return failCode(c, 401, openaiapi.CodeUnauthorizedAdmin, "email Google belum terverifikasi")
+	}
 	email, _ := claims["email"].(string)
-	if sub == "" {
-		return Admin{}, ErrUnauthorizedAdmin
+	sub, _ := claims["sub"].(string)
+	if email == "" || sub == "" {
+		return failCode(c, 401, openaiapi.CodeUnauthorizedAdmin, "klaim email/sub Google tidak lengkap")
 	}
-	a, err := s.cfg.Access.GetAdminByEmail(c.Context(), email)
+
+	// Allowlist: the email must be in admins. Binding:
+	//  - row with google_sub NULL -> bind this sub (first login)
+	//  - row with the same sub     -> ok
+	//  - row bound to another sub -> forbidden
+	a, err := g.cfg.Access.GetAdminByEmail(c.Context(), email)
 	if err != nil {
-		return Admin{}, ErrForbiddenAdmin
+		return failCode(c, 403, openaiapi.CodeForbiddenAdmin, "email Google ini tidak ada di allowlist admin")
 	}
-	if a.Auth0Sub != nil && *a.Auth0Sub != sub {
-		return Admin{}, ErrForbiddenAdmin
+	if a.GoogleSub != nil && *a.GoogleSub != sub {
+		return failCode(c, 403, openaiapi.CodeForbiddenAdmin, "akun Google ini tidak cocok dengan admin yang terdaftar")
 	}
-	if a.Auth0Sub == nil {
-		if err := s.cfg.Access.LinkAuth0(c.Context(), a.ID, sub); err != nil {
-			return Admin{}, ErrUnauthorizedAdmin
+	if a.GoogleSub == nil {
+		if err := g.cfg.Access.BindGoogleSub(c.Context(), a.ID, sub); err != nil {
+			return failCode(c, 403, openaiapi.CodeForbiddenAdmin, "google_sub sudah terikat ke admin lain")
 		}
 	}
-	return Admin{Subject: sub, Email: email, ID: a.ID, MustChangePassword: a.MustChangePassword}, nil
+	Issue(c, g.cfg.Secret, a)
+	return c.Redirect().Status(fiber.StatusFound).To(st.ReturnTo)
+}
+
+// safeReturnPath keeps only local paths ("/..." but not "//..." or a full URL).
+func safeReturnPath(p string) string {
+	if p == "" || !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
+		return "/admin/"
+	}
+	return p
+}
+
+// exchange trades the authorization code for tokens at Google's token
+// endpoint and returns the ID token.
+func (g *GoogleAuth) exchange(ctx context.Context, code, verifier string) (string, error) {
+	form := url.Values{}
+	form.Set("code", code)
+	form.Set("client_id", g.cfg.ClientID)
+	form.Set("client_secret", g.cfg.ClientSecret)
+	form.Set("redirect_uri", g.cfg.RedirectURI)
+	form.Set("grant_type", "authorization_code")
+	form.Set("code_verifier", verifier)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.cfg.TokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("google token endpoint status %d", resp.StatusCode)
+	}
+	var body struct {
+		IDToken string `json:"id_token"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
+		return "", err
+	}
+	if body.IDToken == "" {
+		return "", errors.New("google token response has no id_token")
+	}
+	return body.IDToken, nil
+}
+
+// verifyIDToken checks header alg/kid, RS256 signature against Google's
+// JWKS, exp, iss and aud (ADR-7).
+func (g *GoogleAuth) verifyIDToken(ctx context.Context, raw string) (map[string]any, error) {
+	parts := strings.Split(raw, ".")
+	if len(parts) != 3 {
+		return nil, errors.New("google id token: bad shape")
+	}
+	header, err := decodeJSON(parts[0])
+	if err != nil {
+		return nil, err
+	}
+	if header["alg"] != "RS256" {
+		return nil, errors.New("google id token: alg must be RS256")
+	}
+	kid, _ := header["kid"].(string)
+	key, err := g.keys.key(ctx, kid)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
+	if err := rsa.VerifyPKCS1v15(key, crypto.SHA256, sum[:], sig); err != nil {
+		return nil, fmt.Errorf("google id token: signature: %w", err)
+	}
+	claims, err := decodeJSON(parts[1])
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().Unix()
+	if exp, ok := claims["exp"].(float64); !ok || int64(exp) <= now {
+		return nil, errors.New("google id token: expired")
+	}
+	if nbf, ok := claims["nbf"].(float64); ok && int64(nbf) > now {
+		return nil, errors.New("google id token: not yet valid")
+	}
+	iss, _ := claims["iss"].(string)
+	if iss != "https://accounts.google.com" && iss != "accounts.google.com" {
+		return nil, errors.New("google id token: wrong issuer")
+	}
+	aud, _ := claims["aud"].(string)
+	if aud != g.cfg.ClientID {
+		return nil, errors.New("google id token: wrong audience")
+	}
+	azp, _ := claims["azp"].(string)
+	if azp != "" && azp != g.cfg.ClientID {
+		return nil, errors.New("google id token: wrong authorized party")
+	}
+	return claims, nil
 }
 
 // CookieSession authenticates the goga_session cookie (HMAC-signed admin id
-// + expiry). Password-primary console login (ADR-6).
+// + expiry). ADR-7: the cookie is Goga's own session; the Google ID token is
+// verified at callback and never stored.
 type CookieSession struct {
 	access *access.Store
 	secret []byte
@@ -101,9 +409,8 @@ func NewCookieSession(store *access.Store, secret []byte) *CookieSession {
 // Session token: <adminID>.<unixExpiry>.<hmac(sha256, secret)> over the first
 // two fields. Compact, stateless; revocation = TTL 12 h.
 type sessionClaims struct {
-	ID    int64
-	Exp   int64
-	First bool // first-login scope: only auth/password allowed
+	ID  int64
+	Exp int64
 }
 
 func signPayload(secret []byte, payload string) string {
@@ -113,25 +420,18 @@ func signPayload(secret []byte, payload string) string {
 }
 
 func encodeSession(secret []byte, cl sessionClaims) string {
-	payload := strconv.FormatInt(cl.ID, 10) + "." + strconv.FormatInt(cl.Exp, 10) + "." + boolStr(cl.First)
+	payload := strconv.FormatInt(cl.ID, 10) + "." + strconv.FormatInt(cl.Exp, 10)
 	return payload + "." + signPayload(secret, payload)
-}
-
-func boolStr(b bool) string {
-	if b {
-		return "1"
-	}
-	return "0"
 }
 
 func decodeSession(secret []byte, token string) (sessionClaims, error) {
 	var cl sessionClaims
 	parts := strings.Split(token, ".")
-	if len(parts) != 4 {
+	if len(parts) != 3 {
 		return cl, errors.New("session: bad shape")
 	}
-	payload := parts[0] + "." + parts[1] + "." + parts[2]
-	if !hmac.Equal([]byte(signPayload(secret, payload)), []byte(parts[3])) {
+	payload := parts[0] + "." + parts[1]
+	if !hmac.Equal([]byte(signPayload(secret, payload)), []byte(parts[2])) {
 		return cl, errors.New("session: bad signature")
 	}
 	id, err1 := strconv.ParseInt(parts[0], 10, 64)
@@ -143,7 +443,6 @@ func decodeSession(secret []byte, token string) (sessionClaims, error) {
 		return cl, errors.New("session: expired")
 	}
 	cl.ID, cl.Exp = id, exp
-	cl.First = parts[2] == "1"
 	return cl, nil
 }
 
@@ -155,8 +454,7 @@ const SessionTTL = 12 * time.Hour
 
 // Issue writes the session cookie for the admin.
 func Issue(c fiber.Ctx, secret []byte, a access.Admin) {
-	first := a.MustChangePassword || a.PasswordHash == nil
-	token := encodeSession(secret, sessionClaims{ID: a.ID, Exp: time.Now().Add(SessionTTL).Unix(), First: first})
+	token := encodeSession(secret, sessionClaims{ID: a.ID, Exp: time.Now().Add(SessionTTL).Unix()})
 	c.Cookie(&fiber.Cookie{
 		Name: SessionCookieName, Value: token, Path: "/",
 		HTTPOnly: true, SameSite: "Strict", MaxAge: int(SessionTTL.Seconds()),
@@ -182,71 +480,11 @@ func (s *CookieSession) Authenticate(c fiber.Ctx) (Admin, error) {
 	if err != nil {
 		return Admin{}, ErrUnauthorizedAdmin
 	}
-	first := a.MustChangePassword || a.PasswordHash == nil
-	if first != cl.First {
-		// Row state changed since issue; re-derive scope from the row.
-		return Admin{}, ErrUnauthorizedAdmin
+	sub := "local"
+	if a.GoogleSub != nil {
+		sub = *a.GoogleSub
 	}
-	return Admin{ID: a.ID, Email: a.Email, Subject: "local", MustChangePassword: first}, nil
-}
-
-// verify checks header alg/kid, signature, exp/nbf, iss and aud.
-func (s *Auth0Session) verify(ctx context.Context, raw string) (map[string]any, error) {
-	parts := strings.Split(raw, ".")
-	header, err := decodeJSON(parts[0])
-	if err != nil {
-		return nil, err
-	}
-	if header["alg"] != "RS256" {
-		return nil, errors.New("auth0: alg must be RS256")
-	}
-	kid, _ := header["kid"].(string)
-	key, err := s.keys.key(ctx, kid)
-	if err != nil {
-		return nil, err
-	}
-
-	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
-	if err != nil {
-		return nil, err
-	}
-	sum := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
-	if err := rsa.VerifyPKCS1v15(key, crypto.SHA256, sum[:], sig); err != nil {
-		return nil, fmt.Errorf("auth0: signature: %w", err)
-	}
-
-	claims, err := decodeJSON(parts[1])
-	if err != nil {
-		return nil, err
-	}
-	now := time.Now().Unix()
-	if exp, ok := claims["exp"].(float64); !ok || int64(exp) <= now {
-		return nil, errors.New("auth0: token expired")
-	}
-	if nbf, ok := claims["nbf"].(float64); ok && int64(nbf) > now {
-		return nil, errors.New("auth0: token not yet valid")
-	}
-	if iss, _ := claims["iss"].(string); iss != "https://"+strings.TrimSuffix(s.cfg.Domain, "/")+"/" {
-		return nil, errors.New("auth0: wrong issuer")
-	}
-	if !audienceMatches(claims["aud"], s.cfg.Audience) {
-		return nil, errors.New("auth0: wrong audience")
-	}
-	return claims, nil
-}
-
-func audienceMatches(aud any, want string) bool {
-	switch v := aud.(type) {
-	case string:
-		return v == want
-	case []any:
-		for _, a := range v {
-			if s, _ := a.(string); s == want {
-				return true
-			}
-		}
-	}
-	return false
+	return Admin{ID: a.ID, Email: a.Email, Subject: sub}, nil
 }
 
 func decodeJSON(seg string) (map[string]any, error) {
@@ -261,8 +499,8 @@ func decodeJSON(seg string) (map[string]any, error) {
 	return m, nil
 }
 
-// jwksCache fetches the tenant keys, refreshing on unknown kid and at most
-// once per minute (a rotated key is picked up without hammering the tenant).
+// jwksCache fetches Google's public keys, refreshing on unknown kid and at
+// most once per minute (a rotated key is picked up without hammering Google).
 type jwksCache struct {
 	url    string
 	client *http.Client
@@ -285,7 +523,7 @@ func (j *jwksCache) key(ctx context.Context, kid string) (*rsa.PublicKey, error)
 		if k, ok := j.keys[kid]; ok {
 			return k, nil
 		}
-		return nil, errors.New("auth0: unknown kid")
+		return nil, errors.New("google: unknown kid")
 	}
 	if err := j.fetch(ctx); err != nil {
 		if k, ok := j.keys[kid]; ok { // serve stale on outage
@@ -296,7 +534,7 @@ func (j *jwksCache) key(ctx context.Context, kid string) (*rsa.PublicKey, error)
 	if k, ok := j.keys[kid]; ok {
 		return k, nil
 	}
-	return nil, errors.New("auth0: unknown kid")
+	return nil, errors.New("google: unknown kid")
 }
 
 func (j *jwksCache) fetch(ctx context.Context) error {
@@ -310,14 +548,14 @@ func (j *jwksCache) fetch(ctx context.Context) error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("auth0: jwks status %d", resp.StatusCode)
+		return fmt.Errorf("google: jwks status %d", resp.StatusCode)
 	}
 	var doc struct {
 		Keys []struct {
 			Kty, Kid, N, E, Alg string
 		} `json:"keys"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&doc); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&doc); err != nil {
 		return err
 	}
 	keys := make(map[string]*rsa.PublicKey, len(doc.Keys))

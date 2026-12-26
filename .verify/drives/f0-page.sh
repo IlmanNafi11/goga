@@ -20,17 +20,18 @@ code="$(curl -s -o "$EV/app.js" -w '%{http_code}' "${V_URL}/admin/static/app.js"
 v_check "app.js -> 200" 200 "$code"
 grep -q '/admin/api' "$EV/app.js" && printf 'PASS: client script targets console API\n' || v_fail "app.js does not target /admin/api"
 
-# The page is the v2 shell: login form, sidebar menus, tables, dialogs.
-for h in 'id="login-form"' 'name="password"' 'data-page="users"' 'data-page="providers"' \
+# The page is the v3 shell: Google sign-in, sidebar menus, tables, dialogs.
+for h in 'id="login-view"' 'Continue with Google' '/admin/api/auth/google' \
+         'data-page="users"' 'data-page="providers"' \
          'data-page="logs"' 'id="user-table"' 'id="provider-table"' 'id="log-table"' \
-         'id="dlg-password"' 'id="issue-form"' 'name="expires_at"' '/admin/static/app.js'; do
+         'id="issue-form"' 'name="expires_at"' '/admin/static/app.js'; do
   grep -q "$h" "$EV/page.html" && printf 'PASS: page has %s\n' "$h" || v_fail "page missing $h"
 done
-# No token/key prompt and no removed user field (ADR-6).
-if grep -Eqi 'Bearer token|goga_admin_token|auth0_sub' "$EV/page.html" "$EV/app.js"; then
-  v_fail "page/script still prompts for a token or mentions auth0_sub"
+# No token/key prompt, no removed user field (ADR-6), no password form (ADR-7).
+if grep -Eqi 'Bearer token|goga_admin_token|auth0_sub|name="password"|dlg-password' "$EV/page.html" "$EV/app.js"; then
+  v_fail "page/script still prompts for a token, mentions auth0_sub or has a password form"
 else
-  printf 'PASS: no token prompt, no auth0_sub\n'
+  printf 'PASS: no token prompt, no auth0_sub, no password form\n'
 fi
 
 code="$(curl -s --path-as-is -o /dev/null -w '%{http_code}' "${V_URL}/admin/static/../console.go")"

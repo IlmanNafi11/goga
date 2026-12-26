@@ -26,13 +26,12 @@ var schemaSQL string
 // Keep internal/platform/schema.sql byte-identical to docs/architecture/schema.sql
 // (TestSchemaMatchesDesign); a change there bumps this constant and ships as a
 // new migration step, never as an edit of an applied one.
-const schemaVersion = 2
+const schemaVersion = 3
 
 // SeedAdmin is called once after Open by the composition root: it seeds the
-// first admin row from GOGA_BOOTSTRAP_ADMIN (email only). Idempotent: an
-// existing row is never touched; a seeded row starts with
-// must_change_password=1 and no password (first login sets it, ADR-6).
-// It issues nothing — no API key, no credential.
+// admin allowlist row from GOGA_BOOTSTRAP_ADMIN (email only, google_sub NULL).
+// Idempotent: an existing row is never touched. It issues nothing — no API
+// key, no credential (ADR-7: admin signs in with Google only).
 func (d *DB) SeedAdmin(ctx context.Context, email string) error {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" {
@@ -40,8 +39,8 @@ func (d *DB) SeedAdmin(ctx context.Context, email string) error {
 	}
 	ts := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	if _, err := d.ExecContext(ctx,
-		`INSERT INTO admins(email, must_change_password, created_at, updated_at)
-		 VALUES(?, 1, ?, ?) ON CONFLICT(email) DO NOTHING`,
+		`INSERT INTO admins(email, created_at, updated_at)
+		 VALUES(?, ?, ?) ON CONFLICT(email) DO NOTHING`,
 		email, ts, ts); err != nil {
 		return fmt.Errorf("platform: seed admin: %w", err)
 	}
@@ -120,51 +119,76 @@ func (d *DB) prepare() error {
 	return nil
 }
 
-// migrate applies the schema and records the version. The DDL is
-// CREATE ... IF NOT EXISTS, so re-applying is harmless; the version row is
-// inserted only when absent. A pending version over an existing file is
-// preceded by a file copy to <db>.bak-<version> (the rollback mechanism in
-// data.md).
+// migrationStep is one schema step; run is only called when its version is
+// not yet recorded in schema_migrations.
+type migrationStep struct {
+	version int
+	name    string
+	run     func() error
+}
+
+// migrate brings the database to schemaVersion and records each version.
+// A fresh file gets schemaSQL (the current shape) and every version row.
+// An existing file is copied to <db>.bak-<version> first (the rollback in
+// data.md), then only the pending steps run in order.
 func (d *DB) migrate() error {
-	applied, err := d.versionApplied(schemaVersion)
+	if applied, err := d.versionApplied(schemaVersion); err != nil {
+		return err
+	} else if applied {
+		return nil
+	}
+	hasData, err := d.hasTables()
 	if err != nil {
 		return err
 	}
-	if applied {
-		return nil
-	}
-	if hasData, err := d.hasTables(); err != nil {
-		return err
-	} else if hasData {
-		if err := d.backup(schemaVersion); err != nil {
-			return err
-		}
-	}
-	for _, step := range []struct {
-		version int
-		name    string
-		run     func() error
-	}{
+	steps := []migrationStep{
 		{1, "v1-initial", func() error {
 			_, err := d.Exec(schemaSQL)
 			return err
 		}},
 		{2, "v2-admin-local-auth", d.migrateV1toV2},
-	} {
-		if step.version < schemaVersion || step.version == schemaVersion {
-			if applied, err := d.versionApplied(step.version); err == nil && applied {
-				continue
-			}
-			if err := step.run(); err != nil {
-				return fmt.Errorf("platform: apply schema v%d: %w", step.version, err)
-			}
-			if _, err := d.Exec(
-				`INSERT INTO schema_migrations(version, name, applied_at) SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = ?)`,
-				step.version, step.name, time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), step.version,
-			); err != nil {
-				return fmt.Errorf("platform: record schema v%d: %w", step.version, err)
+		{3, "v3-google-signin", d.migrateV2toV3},
+	}
+	if !hasData {
+		// Empty file: schema.sql already is the current shape; record every
+		// version so later opens skip the historical steps.
+		if _, err := d.Exec(schemaSQL); err != nil {
+			return fmt.Errorf("platform: apply schema: %w", err)
+		}
+		for _, step := range steps {
+			if err := d.recordVersion(step.version, step.name); err != nil {
+				return err
 			}
 		}
+		return nil
+	}
+	if err := d.backup(schemaVersion); err != nil {
+		return err
+	}
+	for _, step := range steps {
+		applied, err := d.versionApplied(step.version)
+		if err != nil {
+			return err
+		}
+		if applied {
+			continue
+		}
+		if err := step.run(); err != nil {
+			return fmt.Errorf("platform: apply schema v%d: %w", step.version, err)
+		}
+		if err := d.recordVersion(step.version, step.name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *DB) recordVersion(version int, name string) error {
+	if _, err := d.Exec(
+		`INSERT INTO schema_migrations(version, name, applied_at) SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = ?)`,
+		version, name, time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), version,
+	); err != nil {
+		return fmt.Errorf("platform: record schema v%d: %w", version, err)
 	}
 	return nil
 }
@@ -202,6 +226,49 @@ func (d *DB) migrateV1toV2() error {
 		 SELECT lower(email), auth0_sub, 1, created_at, strftime('%Y-%m-%dT%H:%M:%S.000Z','now') FROM admins`,
 		`DROP TABLE admins`,
 		`ALTER TABLE admins_v2 RENAME TO admins`,
+		`COMMIT`,
+		`PRAGMA foreign_keys=ON`,
+	}
+	for _, s := range steps {
+		if _, err := d.Exec(s); err != nil {
+			_, _ = d.Exec(`ROLLBACK`)
+			_, _ = d.Exec(`PRAGMA foreign_keys=ON`)
+			return err
+		}
+	}
+	return nil
+}
+
+// migrateV2toV3 reshapes `admins` for ADR-7: drops password_hash and
+// must_change_password, renames auth0_sub to google_sub (data.md migration
+// v2→v3). Ids and emails are preserved; FK-free table, so a plain rebuild.
+func (d *DB) migrateV2toV3() error {
+	// A crash between the table swap and the schema_migrations insert leaves
+	// a v3-shaped admins table with version 3 unrecorded; re-running is a
+	// no-op once google_sub exists.
+	var hasGoogleSub int
+	if err := d.QueryRow(
+		`SELECT COUNT(*) FROM pragma_table_info('admins') WHERE name = 'google_sub'`,
+	).Scan(&hasGoogleSub); err != nil {
+		return err
+	}
+	if hasGoogleSub > 0 {
+		return nil
+	}
+	steps := []string{
+		`PRAGMA foreign_keys=OFF`,
+		`BEGIN IMMEDIATE`,
+		`CREATE TABLE admins_v3 (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  email      TEXT    NOT NULL UNIQUE CHECK (email = lower(email)),
+  google_sub TEXT    UNIQUE,
+  created_at TEXT    NOT NULL,
+  updated_at TEXT    NOT NULL
+)`,
+		`INSERT INTO admins_v3(id, email, google_sub, created_at, updated_at)
+		 SELECT id, lower(email), auth0_sub, created_at, updated_at FROM admins`,
+		`DROP TABLE admins`,
+		`ALTER TABLE admins_v3 RENAME TO admins`,
 		`COMMIT`,
 		`PRAGMA foreign_keys=ON`,
 	}

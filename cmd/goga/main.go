@@ -37,9 +37,15 @@ type config struct {
 	addr           string
 	dbPath         string
 	secretKey      []byte // GOGA_SECRET_KEY: 64 hex chars (32 bytes) or raw 32 bytes
-	bootstrapAdmin string // GOGA_BOOTSTRAP_ADMIN: email of the first admin (seed once; empty = skip)
-	auth0Domain    string // AUTH0_DOMAIN
-	auth0Audience  string // AUTH0_AUDIENCE
+	bootstrapAdmin string // GOGA_BOOTSTRAP_ADMIN: email of the first admin allowlist row (seed once; empty = skip)
+	publicURL      string // GOGA_PUBLIC_URL: base URL used to derive the OAuth redirect URI
+	googleClientID string // GOOGLE_CLIENT_ID
+	googleSecret   string // GOOGLE_CLIENT_SECRET
+	googleRedirect string // GOOGLE_REDIRECT_URI (default <GOGA_PUBLIC_URL>/admin/api/auth/callback)
+	// Endpoint overrides for tests and the verification harness; empty = Google production.
+	googleAuthorizeURL string // GOOGLE_AUTHORIZE_URL
+	googleTokenURL     string // GOOGLE_TOKEN_URL
+	googleJWKSURL      string // GOOGLE_JWKS_URL
 }
 
 func loadConfig() (config, error) {
@@ -47,8 +53,17 @@ func loadConfig() (config, error) {
 		addr:           envOr("GOGA_ADDR", "127.0.0.1:8080"),
 		dbPath:         envOr("GOGA_DB", "goga.db"),
 		bootstrapAdmin: strings.ToLower(strings.TrimSpace(os.Getenv("GOGA_BOOTSTRAP_ADMIN"))), // seed email, no credential
-		auth0Domain:    strings.TrimSpace(os.Getenv("AUTH0_DOMAIN")),
-		auth0Audience:  strings.TrimSpace(os.Getenv("AUTH0_AUDIENCE")),
+		publicURL:      strings.TrimRight(strings.TrimSpace(os.Getenv("GOGA_PUBLIC_URL")), "/"),
+		googleClientID: strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_ID")),
+		googleSecret:   strings.TrimSpace(os.Getenv("GOOGLE_CLIENT_SECRET")),
+		googleRedirect: strings.TrimSpace(os.Getenv("GOOGLE_REDIRECT_URI")),
+
+		googleAuthorizeURL: strings.TrimSpace(os.Getenv("GOOGLE_AUTHORIZE_URL")),
+		googleTokenURL:     strings.TrimSpace(os.Getenv("GOOGLE_TOKEN_URL")),
+		googleJWKSURL:      strings.TrimSpace(os.Getenv("GOOGLE_JWKS_URL")),
+	}
+	if c.googleRedirect == "" && c.publicURL != "" {
+		c.googleRedirect = c.publicURL + "/admin/api/auth/callback"
 	}
 	raw := os.Getenv("GOGA_SECRET_KEY")
 	switch {
@@ -131,7 +146,14 @@ func run() error {
 	}
 	admin, err := console.Mount(console.Deps{
 		Access: acc, Registry: reg, UsageLog: logs, Secret: cfg.secretKey,
-		Auth0: console.Auth0Config{Domain: cfg.auth0Domain, Audience: cfg.auth0Audience, Access: acc},
+		Google: console.GoogleConfig{
+			ClientID:     cfg.googleClientID,
+			ClientSecret: cfg.googleSecret,
+			RedirectURI:  cfg.googleRedirect,
+			AuthorizeURL: cfg.googleAuthorizeURL,
+			TokenURL:     cfg.googleTokenURL,
+			JWKSURL:      cfg.googleJWKSURL,
+		},
 	})
 	if err != nil {
 		return err

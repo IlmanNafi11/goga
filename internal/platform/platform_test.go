@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -26,9 +27,9 @@ func count(t *testing.T, db *DB, q string, args ...any) int {
 	return n
 }
 
-// Fresh DB gets the full v2 schema (6 domain tables + schema_migrations)
+// Fresh DB gets the full v3 schema (6 domain tables + schema_migrations)
 // and the pragmas the data design depends on.
-func TestOpenAppliesSchemaV2(t *testing.T) {
+func TestOpenAppliesSchemaV3(t *testing.T) {
 	db := open(t, filepath.Join(t.TempDir(), "goga.db"))
 	defer db.Close()
 
@@ -41,17 +42,27 @@ func TestOpenAppliesSchemaV2(t *testing.T) {
 			t.Errorf("missing table %s", name)
 		}
 	}
-	if v := count(t, db, `SELECT COUNT(*) FROM schema_migrations WHERE version IN (1,2) AND name != '' AND applied_at LIKE '%Z'`); v != 2 {
-		t.Errorf("schema_migrations v1+v2 rows = %d, want 2", v)
+	if v := count(t, db, `SELECT COUNT(*) FROM schema_migrations WHERE version IN (1,2,3) AND name != '' AND applied_at LIKE '%Z'`); v != 3 {
+		t.Errorf("schema_migrations v1+v2+v3 rows = %d, want 3", v)
 	}
 	// ADR-6: users carry no IdP identity.
 	if hasSub := count(t, db, `SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = 'auth0_sub'`); hasSub != 0 {
 		t.Errorf("users.auth0_sub exists, want dropped")
 	}
+	// ADR-7: admins is an allowlist with google_sub; no password columns.
+	for _, gone := range []string{"password_hash", "must_change_password", "auth0_sub"} {
+		if n := count(t, db, `SELECT COUNT(*) FROM pragma_table_info('admins') WHERE name = ?`, gone); n != 0 {
+			t.Errorf("admins.%s exists, want dropped (ADR-7)", gone)
+		}
+	}
+	if n := count(t, db, `SELECT COUNT(*) FROM pragma_table_info('admins') WHERE name = 'google_sub'`); n != 1 {
+		t.Errorf("admins.google_sub missing")
+	}
 }
 
-// SeedAdmin inserts the first admin (email only, no credential) and is
-// idempotent: a second call never overwrites an existing row (ADR-6).
+// SeedAdmin inserts the first admin allowlist row (email only, no
+// credential, google_sub NULL) and is idempotent: a second call never
+// overwrites an existing row (ADR-7).
 func TestSeedAdminIdempotent(t *testing.T) {
 	db := open(t, filepath.Join(t.TempDir(), "goga.db"))
 	defer db.Close()
@@ -67,13 +78,12 @@ func TestSeedAdminIdempotent(t *testing.T) {
 		t.Fatalf("admins = %d, want 1 (idempotent seed)", n)
 	}
 	var email string
-	var flag int
-	var hash *string
-	if err := db.QueryRow(`SELECT email, must_change_password, password_hash FROM admins`).Scan(&email, &flag, &hash); err != nil {
+	var sub *string
+	if err := db.QueryRow(`SELECT email, google_sub FROM admins`).Scan(&email, &sub); err != nil {
 		t.Fatal(err)
 	}
-	if email != "admin@example.com" || flag != 1 || hash != nil {
-		t.Fatalf("seed row = (%q, %d, %v), want (admin@example.com, 1, nil)", email, flag, hash)
+	if email != "admin@example.com" || sub != nil {
+		t.Fatalf("seed row = (%q, %v), want (admin@example.com, nil)", email, sub)
 	}
 }
 
@@ -101,8 +111,8 @@ func TestOpenIdempotent(t *testing.T) {
 
 	db := open(t, path)
 	defer db.Close()
-	if n := count(t, db, `SELECT COUNT(*) FROM schema_migrations`); n != 2 {
-		t.Fatalf("migration rows = %d, want 2 (v1+v2)", n)
+	if n := count(t, db, `SELECT COUNT(*) FROM schema_migrations`); n != 3 {
+		t.Fatalf("migration rows = %d, want 3 (v1+v2+v3)", n)
 	}
 	if n := count(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`); n != 7 {
 		t.Fatalf("tables = %d, want 7", n)
@@ -116,16 +126,16 @@ func TestBackupBeforeMigrationAndRestore(t *testing.T) {
 	path := filepath.Join(dir, "goga.db")
 	open(t, path).Close()
 
-	// Seed a row and make v1 look pending again (as an older binary would see it).
+	// Seed a row and make v3 look pending again (as a v2 database would see it).
 	raw, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ts := "2026-12-21T00:00:00Z"
-	if _, err := raw.Exec(`INSERT INTO users(email, created_at, updated_at) VALUES('a@example.com',?,?)`, ts, ts); err != nil {
+	if _, err := raw.Exec(`INSERT INTO admins(email, created_at, updated_at) VALUES('a@example.com',?,?)`, ts, ts); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := raw.Exec(`DELETE FROM schema_migrations`); err != nil {
+	if _, err := raw.Exec(`DELETE FROM schema_migrations WHERE version = 3`); err != nil {
 		t.Fatal(err)
 	}
 	raw.Close()
@@ -133,7 +143,7 @@ func TestBackupBeforeMigrationAndRestore(t *testing.T) {
 	db := open(t, path) // pending schema over existing data -> backup, then idempotent apply
 	db.Close()
 
-	bak := path + ".bak-2"
+	bak := path + ".bak-3"
 	if _, err := os.Stat(bak); err != nil {
 		t.Fatalf("backup file missing: %v", err)
 	}
@@ -143,7 +153,7 @@ func TestBackupBeforeMigrationAndRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := raw.Exec(`DELETE FROM users`); err != nil {
+	if _, err := raw.Exec(`DELETE FROM admins`); err != nil {
 		t.Fatal(err)
 	}
 	raw.Close()
@@ -160,11 +170,86 @@ func TestBackupBeforeMigrationAndRestore(t *testing.T) {
 	}
 	defer raw.Close()
 	var n int
-	if err := raw.QueryRow(`SELECT COUNT(*) FROM users WHERE email = 'a@example.com'`).Scan(&n); err != nil {
+	if err := raw.QueryRow(`SELECT COUNT(*) FROM admins WHERE email = 'a@example.com'`).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 1 {
-		t.Fatalf("restored users = %d, want 1", n)
+		t.Fatalf("restored admins = %d, want 1", n)
+	}
+}
+
+// A v2 database (with password columns and auth0_sub) migrates to v3:
+// admins keeps ids/emails, drops password columns and carries auth0_sub
+// into google_sub; a .bak-3 backup of the pre-migration file is written.
+func TestMigrateV2toV3(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "goga.db")
+
+	// Hand-build a v2 database exactly as the v2 binary left it.
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmts := []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`,
+		`CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE CHECK (email = lower(email)), name TEXT, is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		`CREATE TABLE admins (
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  email                TEXT    NOT NULL UNIQUE CHECK (email = lower(email)),
+  password_hash        TEXT,
+  must_change_password INTEGER NOT NULL DEFAULT 1 CHECK (must_change_password IN (0,1)),
+  auth0_sub            TEXT UNIQUE,
+  created_at           TEXT    NOT NULL,
+  updated_at           TEXT    NOT NULL,
+  CHECK (password_hash IS NULL OR password_hash LIKE '$2%')
+)`,
+		`CREATE TABLE api_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, key_hash TEXT NOT NULL UNIQUE, key_prefix TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked')), expires_at TEXT NOT NULL, revoked_at TEXT, created_at TEXT NOT NULL, CHECK ((status = 'active') = (revoked_at IS NULL)))`,
+		`CREATE TABLE providers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE, base_url TEXT NOT NULL CHECK (base_url LIKE 'https://%' OR base_url LIKE 'http://localhost:%'), enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		`CREATE TABLE connections (id INTEGER PRIMARY KEY AUTOINCREMENT, provider_id INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE, secret_enc BLOB NOT NULL, secret_fingerprint TEXT NOT NULL, api_key_prefix TEXT NOT NULL CHECK (length(api_key_prefix) <= 16), enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (provider_id, secret_fingerprint))`,
+		`CREATE TABLE request_log (request_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, api_key_id INTEGER NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE, provider_id INTEGER, connection_id INTEGER, endpoint TEXT NOT NULL, model TEXT NOT NULL, status INTEGER NOT NULL CHECK (status BETWEEN 200 AND 599), error_code TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 1 CHECK (attempts BETWEEN 1 AND 3), prompt_tokens INTEGER, completion_tokens INTEGER, latency_ms INTEGER NOT NULL CHECK (latency_ms >= 0), user_agent TEXT, started_at TEXT NOT NULL, CHECK (status = 200 OR error_code <> ''), CHECK (connection_id IS NULL OR provider_id IS NOT NULL))`,
+		`INSERT INTO schema_migrations(version,name,applied_at) VALUES (1,'v1-initial','2026-12-21T00:00:00Z'), (2,'v2-admin-local-auth','2026-12-21T00:00:00Z')`,
+		`INSERT INTO admins(email,password_hash,must_change_password,auth0_sub,created_at,updated_at) VALUES ('admin@example.com','$2a$10$` + "x" + strings.Repeat("y", 52) + `',0,'auth0|legacy','2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`,
+		`INSERT INTO admins(email,password_hash,must_change_password,auth0_sub,created_at,updated_at) VALUES ('second@example.com',NULL,1,NULL,'2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`,
+		`INSERT INTO users(email,name,is_active,created_at,updated_at) VALUES ('dev@example.com','Dev',1,'2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`,
+	}
+	for _, s := range stmts {
+		if _, err := raw.Exec(s); err != nil {
+			t.Fatalf("build v2 db: %v", err)
+		}
+	}
+	raw.Close()
+
+	db := open(t, path)
+	defer db.Close()
+
+	if n := count(t, db, `SELECT COUNT(*) FROM schema_migrations WHERE version = 3`); n != 1 {
+		t.Fatalf("schema_migrations v3 = %d, want 1", n)
+	}
+	for _, gone := range []string{"password_hash", "must_change_password", "auth0_sub"} {
+		if n := count(t, db, `SELECT COUNT(*) FROM pragma_table_info('admins') WHERE name = ?`, gone); n != 0 {
+			t.Errorf("admins.%s still present after migration", gone)
+		}
+	}
+	var email string
+	var sub *string
+	if err := db.QueryRow(`SELECT email, google_sub FROM admins WHERE id = 1`).Scan(&email, &sub); err != nil {
+		t.Fatal(err)
+	}
+	if email != "admin@example.com" || sub == nil || *sub != "auth0|legacy" {
+		t.Fatalf("migrated admin 1 = (%q, %v), want (admin@example.com, auth0|legacy)", email, sub)
+	}
+	var sub2 *string
+	if err := db.QueryRow(`SELECT google_sub FROM admins WHERE id = 2`).Scan(&sub2); err != nil {
+		t.Fatal(err)
+	}
+	if sub2 != nil {
+		t.Fatalf("migrated admin 2 google_sub = %v, want NULL", *sub2)
+	}
+	if n := count(t, db, `SELECT COUNT(*) FROM users WHERE email = 'dev@example.com'`); n != 1 {
+		t.Errorf("users rows after migration = %d, want 1", n)
+	}
+	if _, err := os.Stat(path + ".bak-3"); err != nil {
+		t.Fatalf("backup .bak-3 missing: %v", err)
 	}
 }
 

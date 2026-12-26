@@ -236,3 +236,76 @@ func TestListAPIKeys(t *testing.T) {
 		t.Fatalf("view = %+v", keys[0])
 	}
 }
+
+// Admin is an allowlist row (ADR-7): seeded email only, google_sub NULL
+// until the first successful Google sign-in binds it.
+func TestAdminAllowlistBindGoogleSub(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	if err := s.db.SeedAdmin(ctx, "Admin@Example.com"); err != nil {
+		t.Fatal(err)
+	}
+	a, err := s.GetAdminByEmail(ctx, "admin@example.com")
+	if err != nil {
+		t.Fatalf("GetAdminByEmail: %v", err)
+	}
+	if a.Email != "admin@example.com" || a.GoogleSub != nil {
+		t.Fatalf("seeded admin = %+v, want email + nil google_sub", a)
+	}
+
+	// First bind stores the sub.
+	if err := s.BindGoogleSub(ctx, a.ID, "google-sub-1"); err != nil {
+		t.Fatalf("BindGoogleSub: %v", err)
+	}
+	got, err := s.GetAdminByGoogleSub(ctx, "google-sub-1")
+	if err != nil || got.ID != a.ID {
+		t.Fatalf("GetAdminByGoogleSub = %+v, %v", got, err)
+	}
+	// Idempotent: same sub again is a no-op.
+	if err := s.BindGoogleSub(ctx, a.ID, "google-sub-1"); err != nil {
+		t.Fatalf("BindGoogleSub idempotent: %v", err)
+	}
+	// Same admin, different sub: conflict.
+	if err := s.BindGoogleSub(ctx, a.ID, "google-sub-2"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("rebind to other sub = %v, want ErrConflict", err)
+	}
+	// Another admin cannot take a bound sub.
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO admins(email, created_at, updated_at) VALUES ('other@example.com','2026-12-26T00:00:00Z','2026-12-26T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	other, _ := s.GetAdminByEmail(ctx, "other@example.com")
+	if err := s.BindGoogleSub(ctx, other.ID, "google-sub-1"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("sub already bound to another admin = %v, want ErrConflict", err)
+	}
+	// Unknown admin is ErrUserNotFound.
+	if err := s.BindGoogleSub(ctx, 999, "google-sub-9"); !errors.Is(err, ErrUserNotFound) {
+		t.Fatalf("unknown admin = %v, want ErrUserNotFound", err)
+	}
+}
+
+// Schema v3 stores an allowlist only: admins has exactly id, email,
+// google_sub, created_at, updated_at (ADR-7).
+func TestAdminHasNoPasswordStorage(t *testing.T) {
+	s := newStore(t)
+	rows, err := s.db.Query(`SELECT name FROM pragma_table_info('admins') ORDER BY cid`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var cols []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		cols = append(cols, name)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"id", "email", "google_sub", "created_at", "updated_at"}
+	if strings.Join(cols, ",") != strings.Join(want, ",") {
+		t.Fatalf("admins columns = %v, want %v (ADR-7: allowlist + google_sub only)", cols, want)
+	}
+}

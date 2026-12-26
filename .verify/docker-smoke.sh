@@ -18,6 +18,7 @@ V_URL="$URL" # lib.sh helpers (v_login, v_api) talk through V_URL
 
 cleanup() {
   [ -n "${STUB_PID:-}" ] && kill "$STUB_PID" 2>/dev/null
+  v_stop_google
   docker rm -f "goga-cp4-$RUN" >/dev/null 2>&1
   docker volume rm "$VOL" >/dev/null 2>&1
 }
@@ -25,6 +26,7 @@ trap cleanup EXIT
 
 v_stub_provider 38019 || exit 1
 STUB_PID=$V_STUB_PID
+v_stub_google 38018 || exit 1
 
 docker volume create "$VOL" >/dev/null || { v_log "volume create failed"; exit 1; }
 
@@ -35,6 +37,12 @@ docker run -d --rm --name "goga-cp4-$RUN" --network host \
   -e GOGA_DB=/data/goga.db \
   -e GOGA_SECRET_KEY=$SECRET \
   -e GOGA_BOOTSTRAP_ADMIN=admin@example.com \
+  -e GOOGLE_CLIENT_ID="$V_GOOGLE_CLIENT_ID" \
+  -e GOOGLE_CLIENT_SECRET="$V_GOOGLE_CLIENT_SECRET" \
+  -e GOOGLE_REDIRECT_URI="$URL/admin/api/auth/callback" \
+  -e GOOGLE_AUTHORIZE_URL="$V_GOOGLE_AUTHORIZE_URL" \
+  -e GOOGLE_TOKEN_URL="http://127.0.0.1:38018/token" \
+  -e GOOGLE_JWKS_URL="http://127.0.0.1:38018/jwks" \
   -v "$VOL":/data "$IMG" >/dev/null || { v_log "docker run failed"; exit 1; }
 
 up=0
@@ -67,6 +75,12 @@ docker run -d --rm --name "goga-cp4-$RUN" --network host \
   -e GOGA_ADDR=127.0.0.1:$PORT \
   -e GOGA_DB=/data/goga.db \
   -e GOGA_SECRET_KEY=$SECRET \
+  -e GOOGLE_CLIENT_ID="$V_GOOGLE_CLIENT_ID" \
+  -e GOOGLE_CLIENT_SECRET="$V_GOOGLE_CLIENT_SECRET" \
+  -e GOOGLE_REDIRECT_URI="$URL/admin/api/auth/callback" \
+  -e GOOGLE_AUTHORIZE_URL="$V_GOOGLE_AUTHORIZE_URL" \
+  -e GOOGLE_TOKEN_URL="http://127.0.0.1:38018/token" \
+  -e GOOGLE_JWKS_URL="http://127.0.0.1:38018/jwks" \
   -v "$VOL":/data "$IMG" >/dev/null || { v_log "restart run failed"; exit 1; }
 
 up=0
@@ -76,8 +90,8 @@ for _ in $(seq 1 30); do
 done
 [ "$up" = 1 ] || { v_log "restarted container never became healthy"; exit 1; }
 
-# The admin password persisted with the volume: log in again with it.
-v_login || { v_log "admin password did not survive kill+restart"; exit 1; }
+# The admin allowlist and google_sub persisted with the volume: sign in again.
+v_login || { v_log "admin Google allowlist did not survive kill+restart"; exit 1; }
 v_api GET /users >"$EV/users-after.json"
 v_check "admin session after restart" 200 "$(curl -s -b "$V_JAR" -o /dev/null -w '%{http_code}' "$URL/admin/api/users")"
 v_api GET /providers >"$EV/providers-after.json"

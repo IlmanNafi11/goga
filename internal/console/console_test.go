@@ -20,9 +20,8 @@ import (
 	"goga/internal/usagelog"
 )
 
-// stubSession is the U8 session: no cookies, no Auth0. It reads a header so
-// tests can switch between authorized, unauthorized and forbidden. The "ok"
-// case may also carry a first-login marker via "first".
+// stubSession is the U8 session: no cookies, no Google. It reads a header so
+// tests can switch between authorized, unauthorized and forbidden.
 type stubSession struct {
 	calls atomic.Int64
 }
@@ -30,8 +29,8 @@ type stubSession struct {
 func (s *stubSession) Authenticate(c fiber.Ctx) (Admin, error) {
 	s.calls.Add(1)
 	switch c.Get("X-Test-Admin") {
-	case "ok", "first":
-		return Admin{Subject: "local", Email: "admin@example.com", ID: 1, MustChangePassword: c.Get("X-Test-Admin") == "first"}, nil
+	case "ok":
+		return Admin{Subject: "local", Email: "admin@example.com", ID: 1}, nil
 	case "forbidden":
 		return Admin{}, ErrForbiddenAdmin
 	default:
@@ -137,22 +136,6 @@ func TestAuthRequired(t *testing.T) {
 		resp, v := e.do(r.method, r.path, "{}", "")
 		if resp.StatusCode != 401 || errorCode(t, v) != "unauthorized_admin" {
 			t.Fatalf("%s %s = %d %v, want 401 unauthorized_admin", r.method, r.path, resp.StatusCode, v)
-		}
-	}
-}
-
-// First-login sessions (password not yet set) may only call auth/password:
-// everything else is 403 password_required (ADR-6).
-func TestFirstLoginGate(t *testing.T) {
-	e := newEnv(t)
-	for _, r := range []struct{ method, path string }{
-		{http.MethodGet, "/admin/api/users"},
-		{http.MethodGet, "/admin/api/providers"},
-		{http.MethodGet, "/admin/api/logs"},
-	} {
-		resp, v := e.do(r.method, r.path, "{}", "first")
-		if resp.StatusCode != 403 || errorCode(t, v) != "password_required" {
-			t.Fatalf("%s %s = %d %v, want 403 password_required", r.method, r.path, resp.StatusCode, v)
 		}
 	}
 }
@@ -346,49 +329,6 @@ func TestUnknownAdminRoute(t *testing.T) {
 	resp, v := e.do(http.MethodGet, "/admin/api/nope", "", "ok")
 	if resp.StatusCode != 404 || errorCode(t, v) != "not_found" {
 		t.Fatalf("= %d %v", resp.StatusCode, v)
-	}
-}
-
-// Login with a seeded admin: 200 + first-login marker (no password yet).
-func TestLoginFirstLoginMarker(t *testing.T) {
-	e := newEnv(t)
-	if err := e.db.SeedAdmin(context.Background(), "admin@example.com"); err != nil {
-		t.Fatal(err)
-	}
-	resp, v := e.do(http.MethodPost, "/admin/api/auth/login", `{"email":"admin@example.com","password":"whatever"}`, "")
-	if resp.StatusCode != 200 || v["must_change_password"] != true {
-		t.Fatalf("login = %d %v, want 200 must_change_password", resp.StatusCode, v)
-	}
-}
-
-// Wrong password / unknown email are the same 401 invalid_credentials.
-func TestLoginBadCredentials(t *testing.T) {
-	e := newEnv(t)
-	if err := e.db.SeedAdmin(context.Background(), "admin@example.com"); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.access.SetPassword(context.Background(), 1, "correct horse battery"); err != nil {
-		t.Fatal(err)
-	}
-	resp, v := e.do(http.MethodPost, "/admin/api/auth/login", `{"email":"admin@example.com","password":"wrong horse"}`, "")
-	if resp.StatusCode != 401 || errorCode(t, v) != "invalid_credentials" {
-		t.Fatalf("wrong pw = %d %v", resp.StatusCode, v)
-	}
-	resp, v = e.do(http.MethodPost, "/admin/api/auth/login", `{"email":"nobody@example.com","password":"whatever123"}`, "")
-	if resp.StatusCode != 401 || errorCode(t, v) != "invalid_credentials" {
-		t.Fatalf("unknown email = %d %v", resp.StatusCode, v)
-	}
-}
-
-// Weak passwords are rejected with 422 weak_password (O10).
-func TestSetPasswordWeak(t *testing.T) {
-	e := newEnv(t)
-	if err := e.db.SeedAdmin(context.Background(), "admin@example.com"); err != nil {
-		t.Fatal(err)
-	}
-	resp, v := e.do(http.MethodPost, "/admin/api/auth/password", `{"password":"short"}`, "first")
-	if resp.StatusCode != 422 || errorCode(t, v) != "weak_password" {
-		t.Fatalf("weak pw = %d %v", resp.StatusCode, v)
 	}
 }
 

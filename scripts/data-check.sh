@@ -34,22 +34,30 @@ tmp = tempfile.mkdtemp(prefix="goga-data-check-")
 db = os.path.join(tmp, "goga.db")
 schema = open(schema_path).read()
 
-# --- apply v1 ---
+# --- apply v3 ---
 conn = sqlite3.connect(db)
 conn.execute("PRAGMA foreign_keys=ON")
 conn.executescript(schema)
 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 need = {"schema_migrations", "users", "admins", "api_keys", "providers", "connections", "request_log"}
-check("apply v1: 7 tables present", need <= tables, str(need - tables))
+check("apply v3: 7 tables present", need <= tables, str(need - tables))
 idx = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-check("apply v1: purge indexes present", {"idx_rl_started", "idx_rl_user_started"} <= idx)
+check("apply v3: purge indexes present", {"idx_rl_started", "idx_rl_user_started"} <= idx)
+
+# --- admins shape (ADR-7): no password columns, google_sub nullable unique ---
+admin_cols = [r[1] for r in conn.execute("PRAGMA table_info(admins)")]
+check("admins has no password_hash column (ADR-7)", "password_hash" not in admin_cols, str(admin_cols))
+check("admins has no must_change_password column (ADR-7)", "must_change_password" not in admin_cols, str(admin_cols))
+check("admins has google_sub column", "google_sub" in admin_cols, str(admin_cols))
+check("admins columns are id,email,google_sub,created_at,updated_at",
+      admin_cols == ["id", "email", "google_sub", "created_at", "updated_at"], str(admin_cols))
 
 # --- seed (now = 2025-12-21T10:00Z) ---
 now = "2025-12-21T10:00:00Z"
 conn.execute("INSERT INTO users (email,name,is_active,created_at,updated_at) VALUES (?,?,?,?,?)",
              ("dev@example.com", None, 1, now, now))
-conn.execute("INSERT INTO admins (email,password_hash,must_change_password,auth0_sub,created_at,updated_at) VALUES (?,?,?,?,?,?)",
-             ("admin@example.com", None, 1, None, now, now))
+conn.execute("INSERT INTO admins (email,google_sub,created_at,updated_at) VALUES (?,?,?,?)",
+             ("admin@example.com", None, now, now))
 conn.execute("INSERT INTO api_keys (user_id,key_hash,key_prefix,status,expires_at,revoked_at,created_at) VALUES (?,?,?,?,?,?,?)",
              (1, "a" * 64, "sk-goga-7Qm2", "active", "2026-12-31T00:00:00Z", None, now))
 conn.execute("INSERT INTO providers (name,base_url,enabled,created_at,updated_at) VALUES (?,?,?,?,?)",
@@ -79,15 +87,19 @@ expect_integrity(conn,
     "INSERT INTO api_keys (user_id,key_hash,key_prefix,status,expires_at,revoked_at,created_at) VALUES (1,?,'sk-goga-dup','active','2026-12-31T00:00:00Z',NULL,?)",
     ("a" * 64, now), "duplicate key_hash rejected by UNIQUE")
 expect_integrity(conn,
-    "INSERT INTO admins (email,password_hash,must_change_password,created_at,updated_at) VALUES ('x@example.com',?,'0',?,?)",
-    ("hunter2plaintext", now, now), "plaintext password rejected by bcrypt CHECK")
-conn.execute("INSERT INTO admins (email,password_hash,must_change_password,created_at,updated_at) VALUES (?,?,?,?,?)",
-             ("y@example.com", "$2a$10$" + "x" * 53, 0, now, now))
+    "INSERT INTO admins (email,google_sub,created_at,updated_at) VALUES ('admin@example.com',?,?,?)",
+    ("google-sub-dup-email", now, now), "duplicate admin email rejected by UNIQUE")
+conn.execute("INSERT INTO admins (email,google_sub,created_at,updated_at) VALUES (?,?,?,?)",
+             ("google@example.com", "sub-123", now, now))
 conn.commit()
-check("bcrypt hash accepted, must_change_password 0 allowed", True)
+check("admin email lowercase + google_sub accepted", True)
 expect_integrity(conn,
-    "INSERT INTO admins (email,password_hash,must_change_password,created_at,updated_at) VALUES ('y@example.com','$2a$10$' || 'y', '0', ?, ?)",
-    (now, now), "duplicate admin email rejected by UNIQUE")
+    "INSERT INTO admins (email,google_sub,created_at,updated_at) VALUES ('other@example.com',?,?,?)",
+    ("sub-123", now, now), "duplicate google_sub rejected by UNIQUE")
+conn.execute("INSERT INTO admins (email,google_sub,created_at,updated_at) VALUES ('second@example.com',NULL,?,?)",
+             (now, now))
+conn.commit()
+check("multiple admins with NULL google_sub allowed (allowlisted, never logged in)", True)
 cols = {r[1] for r in conn.execute("PRAGMA table_info(users)")}
 check("users has no auth0_sub column (ADR-6)", "auth0_sub" not in cols)
 # 200 + error_code is legal (mid-stream SSE error keeps status 200); a
@@ -115,7 +127,7 @@ check("purge removed only rows older than 1 day", deleted == 1 and left == 2,
 # --- rollback rehearsal: backup -> destroy -> restore ---
 conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 conn.close()
-bak = db + ".bak-v1"
+bak = db + ".bak-v3"
 shutil.copy2(db, bak)
 c2 = sqlite3.connect(db)
 c2.execute("DELETE FROM api_keys")
@@ -126,6 +138,48 @@ c3 = sqlite3.connect(db)
 c3.execute("PRAGMA foreign_keys=ON")
 n = c3.execute("SELECT COUNT(*) FROM api_keys").fetchone()[0]
 check("restore from .bak returns seeded data (rollback works)", n == 1, f"rows={n}")
+
+# --- v2 -> v3 migration rehearsal (admins: drop password columns, auth0_sub -> google_sub) ---
+mdb = os.path.join(tmp, "migrate.db")
+mc = sqlite3.connect(mdb)
+mc.executescript("""
+CREATE TABLE admins (
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  email                TEXT    NOT NULL UNIQUE CHECK (email = lower(email)),
+  password_hash        TEXT,
+  must_change_password INTEGER NOT NULL DEFAULT 1 CHECK (must_change_password IN (0,1)),
+  auth0_sub            TEXT UNIQUE,
+  created_at           TEXT    NOT NULL,
+  updated_at           TEXT    NOT NULL,
+  CHECK (password_hash IS NULL OR password_hash LIKE '$2%')
+);
+""")
+mc.execute("INSERT INTO admins (email,password_hash,must_change_password,auth0_sub,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+            ("admin@example.com", "$2a$10$" + "x" * 53, 0, "auth0|abc", now, now))
+mc.execute("INSERT INTO admins (email,password_hash,must_change_password,auth0_sub,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+            ("second@example.com", None, 1, None, now, now))
+mc.commit()
+mc.execute("BEGIN IMMEDIATE")
+mc.execute("""
+CREATE TABLE admins_v3 (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  email      TEXT    NOT NULL UNIQUE CHECK (email = lower(email)),
+  google_sub TEXT    UNIQUE,
+  created_at TEXT    NOT NULL,
+  updated_at TEXT    NOT NULL
+)
+""")
+mc.execute("INSERT INTO admins_v3(id, email, google_sub, created_at, updated_at) SELECT id, lower(email), auth0_sub, created_at, updated_at FROM admins")
+mc.execute("DROP TABLE admins")
+mc.execute("ALTER TABLE admins_v3 RENAME TO admins")
+mc.commit()
+mcols = [r[1] for r in mc.execute("PRAGMA table_info(admins)")]
+mrow = mc.execute("SELECT email, google_sub FROM admins WHERE email='admin@example.com'").fetchone()
+mnull = mc.execute("SELECT google_sub FROM admins WHERE email='second@example.com'").fetchone()[0]
+mc.close()
+check("v2->v3 migration drops password columns", "password_hash" not in mcols and "must_change_password" not in mcols, str(mcols))
+check("v2->v3 migration carries auth0_sub into google_sub", mrow == ("admin@example.com", "auth0|abc"), str(mrow))
+check("v2->v3 migration keeps NULL google_sub for never-logged-in admin", mnull is None, str(mnull))
 
 # --- idempotent re-apply on restored copy ---
 try:
