@@ -119,6 +119,6 @@ SELECT COUNT(*) FROM T WHERE X IS NULL;  -- harus 0 setelah backfill
 
 ## Verifikasi menyeluruh
 
-`scripts/data-check.sh` (deterministik, python3 sqlite3, DB di /tmp): apply `schema.sql`, negatif-test CHECK (duplikat key_hash ditolak; status 200 + error_code≠'' ditolak; connection tanpa provider ditolak), assert `key_hash` 64-hex & secret bukan ASCII `sk-`, hitung log per request, purge 1 hari, restore backup, dan re-apply idempoten. Return non-zero bila ada assert gagal.
+`scripts/data-check.sh` (deterministik, python3 sqlite3, DB di /tmp): apply `schema.sql` v3, assert bentuk `admins` (kolom `password_hash`/`must_change_password` tidak ada; `google_sub` ada; urutan kolom persis `id,email,google_sub,created_at,updated_at`), negatif-test CHECK & UNIQUE (duplikat `key_hash`, duplikat `admins.email`, duplikat `admins.google_sub` ditolak; banyak `google_sub` NULL boleh; status 200 + error_code≠'' ditolak; connection tanpa provider ditolak), assert `key_hash` 64-hex & secret bukan ASCII `sk-`, hitung log per request, purge 1 hari, restore backup, rehearsal migrasi v2→v3 (kolom password terhapus, `auth0_sub` → `google_sub`, NULL dipertahankan), dan re-apply idempoten. Return non-zero bila ada assert gagal.
 
 Keputusan terkait: [ADR-1](decisions/ADR-1-sqlite-single-binary.md) (SQLite tunggal di dalam binary), [ADR-5](decisions/ADR-5-async-request-log-1-day-retention.md) (writer log async, retensi 1 hari).

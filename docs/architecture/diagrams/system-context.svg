@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="560" viewBox="0 0 940 560" font-family="Helvetica, Arial, sans-serif">
+  <title>System context for Goga</title>
+  <desc>Seven elements. A client application calls the Goga gateway over HTTP with a Goga API key. Goga is one Go binary with an embedded console UI and SQLite. Admins sign in to the console through direct Google OAuth/OIDC. Goga forwards chat requests to OpenAI-compatible providers.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#334155"/>
+    </marker>
+  </defs>
+
+  <g class="node external" id="client">
+    <rect x="30" y="70" width="170" height="80" rx="6" fill="#f8fafc" stroke="#334155" stroke-width="2" stroke-dasharray="6 4"/>
+    <text x="115" y="102" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">Client app</text>
+    <text x="115" y="122" font-size="11" text-anchor="middle" fill="#475569">opencode, claude code, codex</text>
+  </g>
+
+  <g class="node external" id="admin">
+    <rect x="30" y="220" width="170" height="80" rx="6" fill="#f8fafc" stroke="#334155" stroke-width="2" stroke-dasharray="6 4"/>
+    <text x="115" y="252" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">Admin</text>
+    <text x="115" y="272" font-size="11" text-anchor="middle" fill="#475569">operator with a Google account</text>
+  </g>
+
+  <g class="node" id="goga">
+    <rect x="330" y="70" width="280" height="230" rx="6" fill="#dbeafe" stroke="#334155" stroke-width="2"/>
+    <text x="470" y="100" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">Goga</text>
+    <text x="470" y="120" font-size="11" text-anchor="middle" fill="#475569">single Go binary (Fiber)</text>
+    <text x="470" y="150" font-size="12" text-anchor="middle" fill="#0f172a">Gateway Proxy /v1</text>
+    <text x="470" y="172" font-size="12" text-anchor="middle" fill="#0f172a">Admin Console /admin/api</text>
+    <text x="470" y="194" font-size="12" text-anchor="middle" fill="#0f172a">Admin UI /admin (embedded)</text>
+    <text x="470" y="216" font-size="12" text-anchor="middle" fill="#0f172a">Access · Registry · Usage Log</text>
+    <text x="470" y="238" font-size="12" text-anchor="middle" fill="#0f172a">Google OAuth client (ADR-7)</text>
+  </g>
+
+  <g class="node" id="sqlite">
+    <rect x="700" y="70" width="200" height="80" rx="6" fill="#dcfce7" stroke="#334155" stroke-width="2"/>
+    <text x="800" y="102" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">SQLite</text>
+    <text x="800" y="122" font-size="11" text-anchor="middle" fill="#475569">goga.db (WAL), one file</text>
+  </g>
+
+  <g class="node external" id="google">
+    <rect x="330" y="400" width="280" height="90" rx="6" fill="#f8fafc" stroke="#334155" stroke-width="2" stroke-dasharray="6 4"/>
+    <text x="470" y="430" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">Google OAuth / OIDC</text>
+    <text x="470" y="450" font-size="11" text-anchor="middle" fill="#475569">accounts.google.com (authorize)</text>
+    <text x="470" y="466" font-size="11" text-anchor="middle" fill="#475569">oauth2.googleapis.com (token), JWKS certs</text>
+  </g>
+
+  <g class="node external" id="provider">
+    <rect x="700" y="220" width="200" height="80" rx="6" fill="#f8fafc" stroke="#334155" stroke-width="2" stroke-dasharray="6 4"/>
+    <text x="800" y="252" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">Providers</text>
+    <text x="800" y="272" font-size="11" text-anchor="middle" fill="#475569">OpenAI-compatible endpoints</text>
+  </g>
+
+  <g class="node external" id="llm">
+    <rect x="700" y="400" width="200" height="90" rx="6" fill="#f8fafc" stroke="#334155" stroke-width="2" stroke-dasharray="6 4"/>
+    <text x="800" y="430" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">LLM models</text>
+    <text x="800" y="450" font-size="11" text-anchor="middle" fill="#475569">chat completions, streaming or not</text>
+    <text x="800" y="466" font-size="11" text-anchor="middle" fill="#475569">OpenAI-compatible wire format</text>
+  </g>
+
+  <g class="edge" id="e1">
+    <title>calls /v1/chat/completions with Goga API key</title>
+    <line x1="200" y1="110" x2="322" y2="110" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="261" y="100" font-size="11" text-anchor="middle" fill="#334155">Bearer sk-goga-…</text>
+  </g>
+
+  <g class="edge" id="e2">
+    <title>opens /admin/ and signs in</title>
+    <line x1="200" y1="260" x2="322" y2="220" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="255" y="250" font-size="11" text-anchor="middle" fill="#334155">browser session</text>
+  </g>
+
+  <g class="edge" id="e3">
+    <title>reads and writes</title>
+    <line x1="610" y1="150" x2="692" y2="130" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="651" y="128" font-size="11" text-anchor="middle" fill="#334155">SQL</text>
+  </g>
+
+  <g class="edge" id="e4">
+    <title>authorize redirect, token exchange, JWKS</title>
+    <line x1="470" y1="300" x2="470" y2="392" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="478" y="350" font-size="11" fill="#334155">OAuth 2.0 / OIDC (PKCE)</text>
+  </g>
+
+  <g class="edge" id="e5">
+    <title>forwards chat completions</title>
+    <line x1="610" y1="240" x2="692" y2="250" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="651" y="238" font-size="11" text-anchor="middle" fill="#334155">HTTPS</text>
+  </g>
+
+  <g class="edge" id="e6">
+    <title>serves models</title>
+    <line x1="800" y1="300" x2="800" y2="392" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="808" y="350" font-size="11" fill="#334155">upstream</text>
+  </g>
+
+  <g class="legend" id="legend">
+    <rect x="30" y="400" width="220" height="90" rx="4" fill="#ffffff" stroke="#94a3b8" stroke-width="1"/>
+    <text x="42" y="422" font-size="12" fill="#0f172a">Solid: Goga (we run it)</text>
+    <text x="42" y="442" font-size="12" fill="#0f172a">Dashed: outside our control</text>
+    <text x="42" y="462" font-size="12" fill="#0f172a">Arrow: who calls whom</text>
+  </g>
+</svg>

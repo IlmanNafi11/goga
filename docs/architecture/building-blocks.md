@@ -32,7 +32,7 @@ flowchart TD
 | Provider Registry | `internal/registry` | platform | fiber, access, proxy, console, usagelog, openaiapi | tabel provider + connection, cache in-mem + invalidate saat admin mengubah | `Snapshot() []Connection`, `Invalidate()`, CRUD service untuk console, tipe `Connection` |
 | Gateway Proxy | `internal/proxy` | access, registry, usagelog, openaiapi, fiber | platform (tidak boleh sentuh DB), console, admin API lain | state in-flight (connection terpilih, timer), failover error-only, cooldown map in-mem | `Handler() fiber.Handler` (dipasang cmd), tipe konfigurasi internal |
 | Usage Log | `internal/usagelog` | platform | fiber, access, registry, proxy, console, openaiapi | tabel request_log, redact material connection, purge retensi 1 hari (batch) | `Submit(ev LogEvent)`, query read untuk console, tipe `LogEvent` |
-| Admin Console | `internal/console` | access, registry, usagelog, openaiapi, fiber, adapter Auth0 (opsional, sekunder) | platform (tidak ada jalur DB langsung), proxy | seeding admin (via Access), login password + first-login gate, cookie sesi ter-sign HMAC, handler UI multi-page ([ADR-6](decisions/ADR-6-admin-local-auth-no-bootstrap.md)) | `Mount() fiber.Handler` (sub-router `/admin/api` + `/admin` UI) |
+| Admin Console | `internal/console` | access, registry, usagelog, openaiapi, fiber, Google OAuth/OIDC (HTTPS keluar ke `accounts.google.com`, `oauth2.googleapis.com`, `www.googleapis.com`) | platform (tidak ada jalur DB langsung), proxy | seeding admin allowlist (via platform/Access), direct Google OAuth start/callback (PKCE, state cookie ter-sign, verifikasi ID token RS256 via JWKS), bind `google_sub`, cookie sesi `goga_session` ter-sign HMAC, handler UI React multi-page ([ADR-7](decisions/ADR-7-google-signin-only.md)) | `Mount() fiber.Handler` (sub-router `/admin/api` + `/admin` UI) |
 | (foundation, bukan boundary) | `internal/platform` | driver SQLite, config | semua package internal lain, fiber | koneksi DB, migrasi skema, WAL + busy_timeout | `Open(cfg) (*DB, error)` |
 | (published language, bukan boundary) | `pkg/openaiapi` | — | semua package internal, fiber | tipe wire OpenAI-compatible + bentuk error | tipe request/response/error publik |
 | (composition root, bukan boundary) | `cmd/goga` | semua | — | wiring: buka DB → susun boundary → pasang handler | `main()` |
@@ -49,6 +49,7 @@ Trace ke domain.md: 5 module pertama = 5 boundary di domain.md (nama identik). `
 | Admin Console → Access | 1 | function call CRUD |
 | Admin Console → Provider Registry | 1 | function call CRUD + `Invalidate()` |
 | Admin Console → Usage Log | 1 | query read API |
+| Admin Console → Google OAuth/OIDC | 2 | shared type (OAuth client id/secret + ID token claims, hanya di `internal/console/auth.go`) |
 | Access / Provider Registry / Usage Log → platform | 3 | shared state: satu file SQLite (lihat catatan) |
 | cmd/goga → semua | — | wiring, bukan edge antar-boundary |
 
@@ -74,4 +75,6 @@ Satu asersi per aturan:
 
 Uji negatif tercatat (2026-12-21): menyisipkan sementara `internal/access/bad.go` (import fiber) + `internal/proxy/bad.go` (import platform) membuat script exit non-zero; setelah file dihapus script kembali exit 0 dan `git status` tidak meninggalkan sisa.
 
-Keputusan terkait: [ADR-1](decisions/ADR-1-sqlite-single-binary.md) (SQLite tunggal di dalam binary; platform sebagai satu-satunya pembuka koneksi), [ADR-2](decisions/ADR-2-local-apikey-auth-auth0-admin-only.md) (Auth0 hanya di `internal/console`).
+Keputusan terkait: [ADR-1](decisions/ADR-1-sqlite-single-binary.md) (SQLite tunggal di dalam binary; platform sebagai satu-satunya pembuka koneksi), [ADR-2](decisions/ADR-2-local-apikey-auth-auth0-admin-only.md) (validasi apikey lokal di hot path), [ADR-7](decisions/ADR-7-google-signin-only.md) (admin sign-in hanya direct Google OAuth/OIDC, adapter OAuth hanya di `internal/console/auth.go`).
+
+Catatan v3: adapter Google OAuth (authorize redirect, token exchange, JWKS, verifikasi ID token, state cookie) seluruhnya tinggal di `internal/console/auth.go`; tidak ada package lain yang mengetahui detail Google (sama seperti aturan Auth0 sebelumnya).

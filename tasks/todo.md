@@ -46,6 +46,6 @@ Checklist dari [plan.md §Routing v3](plan.md). Unit maju hanya bila proof comma
 ^- [x] W9 — halaman Providers + Logs (L, W8)
 ^- [x] W10 — halaman Routing rules + Virtual keys + gap kontrak di ui-system.md (L, W9)
 ^- [x] **CP-W2** — `make verify` + smoke UI 320/390px
-^- [ ] W11 — propagasi contracts/domain/building-blocks/fitness + diagram SVG (L, W2, W6)
+^- [x] W11 — propagasi contracts/domain/building-blocks/fitness + diagram SVG (L, W2, W6)
 ^- [ ] W12 — e2e stub Google + harness + runbook + gate final (M, W11)
 ^- [ ] **CP-W3** — final gate: `make verify` + ketiga arch script + smoke

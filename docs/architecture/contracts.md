@@ -2,22 +2,26 @@
 
 Turunan [domain.md](domain.md) (context map) dan [building-blocks.md](building-blocks.md) (exposes). Satu bentuk error untuk seluruh sistem. Semua angka volume dari [quality-attributes.md](quality-attributes.md): puncak 50 SSE stream + 20 rps non-stream (~70 rps).
 
-## Sesi admin (v2 — [ADR-6](decisions/ADR-6-admin-local-auth-no-bootstrap.md))
+## Sesi admin (v3 — [ADR-7](decisions/ADR-7-google-signin-only.md))
 
-- Console dijaga sesi cookie: `goga_session`, httpOnly, SameSite=Strict, Secure saat HTTPS; berisi token ter-sign HMAC (`GOGA_SECRET_KEY`), TTL 12 jam, kedaluwarsa = 401 `unauthorized_admin`.
-- Admin di-seed sekali saat startup dari `GOGA_BOOTSTRAP_ADMIN` (email saja, skip jika row sudah ada — bukan mekanisme penerbitan apikey). Row seed mulai dengan `must_change_password = 1` dan tanpa hash.
-- Login pertama: setelah `auth/login` sukses, sesi first-login hanya boleh memanggil `auth/password`; semua endpoint lain menjawab 403 `password_required` sampai password diset.
-- Auth0 Bearer JWT tetap diterima sebagai sesi sekunder bila `AUTH0_DOMAIN` ter-set (adapter lama, `admins` wajib berisi row-nya); tanpa Auth0, password lokal satu-satunya jalan masuk.
+- Login admin **hanya** lewat Google sign-in langsung (direct Google OAuth 2.0 / OIDC, Authorization Code + PKCE) dengan OAuth client milik Goga: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` (default `<GOGA_PUBLIC_URL>/admin/api/auth/callback`). Tidak ada password admin di mana pun (tabel `admins` v3 tidak punya kolom password).
+- `GET /admin/api/auth/google` (O9) memulai login; `GET /admin/api/auth/callback` (O10) menukar kode di Google, memverifikasi ID token RS256 terhadap JWKS Google, mencocokkan email ke allowlist `admins`, mengikat `google_sub` pada login pertama, lalu menerbitkan sesi.
+- Admin allowlist di-seed sekali saat startup dari `GOGA_BOOTSTRAP_ADMIN` (email saja, `google_sub` NULL, skip jika row sudah ada). Google account dengan email terverifikasi yang tidak ada di `admins` ditolak 403 `forbidden_admin`.
+- Console dijaga sesi cookie: `goga_session`, httpOnly, SameSite=Strict, Secure saat HTTPS; berisi token ter-sign HMAC (`GOGA_SECRET_KEY`), TTL 12 jam, kedaluwarsa = 401 `unauthorized_admin`. ID token Google tidak pernah disimpan sebagai sesi.
+- Route `POST /admin/api/auth/login` dan `POST /admin/api/auth/password` dihapus; `POST /admin/api/auth/logout` tetap ada (204, hapus cookie). Auth0 dihapus total (tidak ada env `AUTH0_DOMAIN`/`AUTH0_AUDIENCE`, tidak ada adapter).
 - Tidak ada route unauthenticated lain; route `bootstrap` dan env `GOGA_BOOTSTRAP_ADMIN`-mints-a-key dihapus.
 - `auth0_sub` tidak ada di `users`; CRUD user murni pendataan customer ([ADR-6](decisions/ADR-6-admin-local-auth-no-bootstrap.md)).
 
-Kode error baru v2 (masuk daftar tertutup):
+Kode error v3 (daftar tertutup):
 
 | code | HTTP | Arti | Langkah caller |
 |---|---|---|---|
-| `invalid_credentials` | 401 | email/password salah pada login | perbaiki input; jangan retry berulang |
-| `password_required` | 403 | sesi first-login belum menyetel password | panggil `auth/password` dulu |
-| `weak_password` | 422 | password tidak memenuhi minimum (≥ 12 karakter) | perbaiki input |
+| `oauth_state_invalid` | 401 | state OAuth tidak ada / tidak cocok / kedaluwarsa | ulangi login dari `/admin/` |
+| `oauth_denied` | 401 | Google mengembalikan `error=access_denied` (login dibatalkan) | coba lagi |
+| `forbidden_admin` | 403 | email Google tidak ada di allowlist `admins`, atau `google_sub` tidak cocok / sudah terikat ke admin lain | minta pemilik menambah email ke allowlist; jangan retry |
+| `unauthorized_admin` | 401 | tanpa sesi / sesi kedaluwarsa / token exchange atau verifikasi ID token gagal | login ulang |
+
+Kode v2 yang dihapus bersama password flow: `invalid_credentials`, `password_required`, `weak_password`.
 
 ## Konsumen
 
@@ -64,8 +68,10 @@ Kode mesin (daftar tertutup — kode baru = breaking change untuk caller yang sw
 | `provider_unavailable` | 502 | semua connection gagal 5xx/timeout/401 | retry dengan backoff; admin periksa connection |
 | `no_provider_configured` | 503 | belum ada provider/connection aktif | admin konfigurasi provider; client retry setelah jeda |
 | `apikey_store_unavailable` | 503 | lookup apikey gagal (SQLite) | retry dengan backoff |
-| `unauthorized_admin` | 401 | sesi Auth0 admin tidak ada/kedaluwarsa | login ulang ke console |
-| `forbidden_admin` | 403 | admin tidak berwenang | jangan retry |
+| `unauthorized_admin` | 401 | sesi admin tidak ada/kedaluwarsa, atau verifikasi Google ID token gagal | login ulang ke console |
+| `forbidden_admin` | 403 | akun Google tidak ada di allowlist `admins` / `google_sub` tidak cocok | jangan retry |
+| `oauth_state_invalid` | 401 | state OAuth Google tidak ada, tidak cocok, atau kedaluwarsa | ulangi login dari `/admin/` |
+| `oauth_denied` | 401 | Google mengembalikan `error=access_denied` | coba lagi |
 | `user_not_found` / `provider_not_found` / `not_found` | 404 | resource tidak ada | jangan retry |
 | `conflict` | 409 | duplikat (nama provider unik / apikey bentrok) | perbaiki input |
 | `validation_failed` | 422 | field gagal validasi (`param` menunjuk field) | perbaiki input |
@@ -245,7 +251,7 @@ Dipanggil dari halaman detail user (v2: admin tidak pernah mengetik user_id — 
 | Field | Isi |
 |---|---|
 | **Intent** | Menerbitkan apikey baru untuk satu user; plaintext hanya dikembalikan sekali di response ini, selanjutnya hanya hash yang disimpan |
-| **Input** | Path `user_id` (int64, wajib), sesi admin (cookie `goga_session` atau Bearer Auth0, wajib, password sudah diset), body `{"expires_at": "<RFC3339 UTC>"}` (wajib, tidak boleh null — tidak ada key permanen) |
+| **Input** | Path `user_id` (int64, wajib), sesi admin (cookie `goga_session`, wajib), body `{"expires_at": "<RFC3339 UTC>"}` (wajib, tidak boleh null — tidak ada key permanen) |
 | **Output** | 201: `{"id": int64, "user_id": int64, "api_key": "sk-goga-…", "api_key_prefix": "sk-goga-7Qm2", "expires_at": "RFC3339"}`; `api_key` plaintext hanya di response ini |
 | **Failures** | `unauthorized_admin` 401 (login ulang); `forbidden_admin` 403 (jangan retry); `user_not_found` 404; `validation_failed` 422 (format `expires_at` / sudah lewat); `internal_error` 500 |
 | **Idempotency** | Tidak idempoten — retry tanpa sadar menerbitkan key kedua; console harus menampilkan daftar key untuk memeriksa sebelum retry manual |
@@ -277,7 +283,7 @@ Contoh response (201):
 | Field | Isi |
 |---|---|
 | **Intent** | Mencabut apikey agar langsung ditolak di validasi, tanpa menghapus baris (status revoked, jejak log tetap valid) |
-| **Input** | Path `id` (int64, wajib), sesi admin Auth0 |
+| **Input** | Path `id` (int64, wajib), sesi admin (`goga_session` cookie) |
 | **Output** | 204 tanpa body |
 | **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `not_found` 404 (id tak ada); `internal_error` 500 |
 | **Idempotency** | Idempoten — mencabut key yang sudah revoked tetap 204 |
@@ -305,9 +311,9 @@ Contoh response (204, body kosong):
 | Field | Isi |
 |---|---|
 | **Intent** | Membuat (id=0) atau memperbarui provider beserta seluruh connection-nya, lalu `Invalidate()` cache proxy; secret connection tidak pernah dikembalikan di response |
-| **Input** | Path `id` (int64 ≥ 0), sesi admin Auth0; body `{"name": string unik, "base_url": "https://…/v1", "connections": [{"id": int64 opsional, "api_key": string opsional — wajib untuk connection baru, kosong = tidak berubah untuk id lama, "enabled": bool}]}` |
-| **Output** | 200: `{"id", "name", "base_url", "connections": [{"id", "api_key_prefix", "enabled"}]}` — hanya prefix, tidak pernah secret penuh |
-| **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `conflict` 409 (nama duplikat); `validation_failed` 422 (`base_url` bukan http(s), connection tanpa key untuk id baru, connections kosong); `internal_error` 500 |
+| **Input** | Path `id` (int64 ≥ 0), sesi admin (`goga_session` cookie); body `{"name": string unik, "base_url": "https://…/v1", "enabled": bool opsional (default true), "connections": [{"id": int64 opsional, "api_key": string opsional — wajib untuk connection baru, kosong = tidak berubah untuk id lama, "enabled": bool}]}` — `connections` boleh kosong (create provider dulu, key ditambah kemudian; v3 additive) |
+| **Output** | 200: `{"id", "name", "base_url", "enabled", "connections": [{"id", "api_key_prefix", "enabled"}]}` — hanya prefix, tidak pernah secret penuh; `connections` selalu array (`[]` bila kosong) |
+| **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `conflict` 409 (nama duplikat); `provider_not_found` 404 (id tidak ada); `validation_failed` 422 (`base_url` bukan http(s), connection tanpa key untuk id baru); `internal_error` 500 |
 | **Idempotency** | Idempoten per isi body (PUT penuh; mengirim body sama menghasilkan state sama; id connection baru beda hanya bila id tidak dikirim) |
 | **Timeout & retry** | p95 ≤ 150 ms; aman retry |
 | **Volume** | ≤ 1 rps; payload ≤ 100 KB |
@@ -344,7 +350,7 @@ Contoh response (200):
 | Field | Isi |
 |---|---|
 | **Intent** | Membaca log request dengan filter dan pagination cursor untuk konsol admin |
-| **Input** | Query opsional: `user_id` (int64), `model` (string), `status` (int), `error_code` (string), `from`/`to` (RFC3339), `cursor` (opaque, dari response sebelumnya), `limit` (1–200, default 50) |
+| **Input** | Query opsional: `user_id` (int64), `model` (string), `status` (int), `status_group` (`success` = status 200 dan `error_code` kosong; `error` = sisanya termasuk 200 mid-stream; nilai lain 422), `error_code` (string), `from`/`to` (RFC3339), `cursor` (opaque, dari response sebelumnya), `limit` (1–200, default 50) |
 | **Output** | 200: `{"rows": [LogEvent…], "next_cursor": string|null}`; baris punya field sama dengan input O4, urut `started_at` menurun |
 | **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `validation_failed` 422 (filter tak valid, limit di luar 1–200); `internal_error` 500 |
 | **Idempotency** | Aman di-retry (read-only) |
@@ -388,60 +394,63 @@ Contoh response (200):
 }
 ```
 
-### O9 — `POST /admin/api/auth/login` (Admin Console → Access)
+### O9 — `GET /admin/api/auth/google` (Admin Console → Google OAuth)
 
 | Field | Isi |
 |---|---|
-| **Intent** | Mengautentikasi admin lokal (email + password bcrypt) dan menerbitkan sesi cookie; satu-satunya route login console |
-| **Input** | Body `{"email": string, "password": string}`; tanpa sesi (route ini publik) |
-| **Output** | 204 + `Set-Cookie: goga_session=<token HMAC>; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200` (+ `Secure` saat HTTPS); bila `must_change_password=1`, response 200 dengan `{"must_change_password": true}` dan sesi first-login |
-| **Failures** | `invalid_credentials` 401 (email tak dikenal / password salah); `validation_failed` 422 (email/password kosong); `internal_error` 500. Admin seed yang belum menyetel password login dengan email saja → 200 + `must_change_password: true` + sesi first-login (hanya `auth/password` yang bisa dipanggil) |
-| **Idempotency** | Idempoten — login berulang menerbitkan sesi baru, state tidak berubah |
-| **Timeout & retry** | p95 ≤ 100 ms (bcrypt ~100 ms sengaja); rate: jangan retry berulang tanpa jeda |
+| **Intent** | Memulai Google sign-in langsung: membuat state + nonce + PKCE code verifier, menyimpannya di cookie ter-sign 10 menit, dan mengarahkan admin ke halaman otorisasi Google |
+| **Input** | Tanpa sesi (route publik). Query opsional `return_to` (path lokal `/...`, default `/admin/`) |
+| **Output** | 302 `Location: https://accounts.google.com/o/oauth2/v2/auth?client_id=<GOOGLE_CLIENT_ID>&redirect_uri=<GOOGLE_REDIRECT_URI>&response_type=code&scope=openid+email+profile&state=…&nonce=…&code_challenge=…&code_challenge_method=S256&prompt=select_account` + `Set-Cookie: goga_oauth_state=<state ter-sign>; HttpOnly; SameSite=Lax; Path=/; Max-Age=600` |
+| **Failures** | `internal_error` 503 (`GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`/`GOOGLE_REDIRECT_URI` belum dikonfigurasi); `internal_error` 500 (gagal membuat token acak); `internal_error` 500 |
+| **Idempotency** | Idempoten — setiap panggilan membuat state baru dan menimpa cookie state; callback hanya cocok dengan state terakhir |
+| **Timeout & retry** | p95 ≤ 10 ms; tanpa panggilan jaringan |
 | **Volume** | Sangat rendah, hanya interaksi admin |
 
-Contoh request:
-
+Contoh request (query):
 ```json
 {
-  "email": "admin@example.com",
-  "password": "correct horse battery staple"
+  "return_to": "/admin/providers"
 }
 ```
 
-Contoh response (200, first login):
-
+Contoh response (302):
 ```json
 {
-  "must_change_password": true
+  "status": 302,
+  "location": "https://accounts.google.com/o/oauth2/v2/auth?client_id=...&redirect_uri=http%3A%2F%2F127.0.0.1%3A8080%2Fadmin%2Fapi%2Fauth%2Fcallback&response_type=code&scope=openid+email+profile&state=...&nonce=...&code_challenge=...&code_challenge_method=S256&prompt=select_account",
+  "set_cookie": "goga_oauth_state=...; Path=/; Max-Age=600; HttpOnly; SameSite=Lax"
 }
 ```
 
-### O10 — `POST /admin/api/auth/password` (Admin Console → Access)
+### O10 — `GET /admin/api/auth/callback` (Admin Console → Google OAuth / Access)
 
 | Field | Isi |
 |---|---|
-| **Intent** | Menyetel (first login) atau mengganti password admin; setelah sukses `must_change_password` = 0 dan sesi menjadi sesi penuh |
-| **Input** | Sesi admin (cookie; first-login sesi cukup di sini); body `{"password": string}` — ≥ 12 karakter |
-| **Output** | 204 tanpa body; cookie sesi diperbarui jadi sesi penuh |
-| **Failures** | `unauthorized_admin` 401 (tanpa sesi); `weak_password` 422 (< 12 karakter); `validation_failed` 422 (body tidak valid); `internal_error` 500. Sesi first-login BOLEH memanggil endpoint ini — memang itu satu-satunya yang boleh |
-| **Idempotency** | Tidak idempoten (mengubah hash) tapi aman dipanggil ulang dengan nilai sama |
-| **Timeout & retry** | p95 ≤ 150 ms (bcrypt saat tulis); aman retry dengan body sama |
-| **Volume** | Sangat rendah; biasanya sekali per admin |
+| **Intent** | Menyelesaikan Google sign-in: validasi state, tukar `code` menjadi ID token, verifikasi ID token, cek allowlist `admins`, ikat `google_sub`, terbitkan `goga_session`, redirect ke `/admin/` |
+| **Input** | Query dari Google: `code` (wajib), `state` (wajib, harus cocok dengan `state` di cookie), `error` (bila admin membatalkan). Cookie `goga_oauth_state` dari O9 |
+| **Output** | 302 `Location: /admin/` (atau `return_to` dari O9) + `Set-Cookie: goga_session=<token HMAC>; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`; cookie state dihapus (`Max-Age=0`) di setiap response |
+| **Failures** | `oauth_denied` 401 (`error=access_denied` dari Google); `oauth_state_invalid` 401 (cookie state tidak ada / signature salah / kedaluwarsa > 10 menit / `state` tidak cocok); `invalid_request` 400 (`code` kosong); `unauthorized_admin` 401 (token exchange gagal, ID token gagal verifikasi: signature/iss/aud/exp/nonce/`email_verified=false`/klaim email+sub kosong); `forbidden_admin` 403 (email tidak ada di `admins`, `google_sub` sudah terikat ke sub lain, atau sub sudah terikat ke admin lain); `internal_error` 500/503 |
+| **Idempotency** | Tidak idempoten — cookie state sekali pakai (dihapus); setiap login perlu O9 lagi. `BindGoogleSub` idempoten untuk sub yang sama |
+| **Timeout & retry** | p95 ≤ 1500 ms (satu token exchange ke `oauth2.googleapis.com` + JWKS fetch pertama; JWKS di-cache 1 menit); admin mengulang dari `/admin/` bila gagal |
+| **Volume** | Sangat rendah, hanya interaksi admin |
 
-Contoh request:
-
+Contoh request (query dari redirect Google):
 ```json
 {
-  "password": "correct horse battery staple"
+  "code": "4/0A...",
+  "state": "SxL3...",
+  "cookie": {
+    "goga_oauth_state": "<exp>.<state>.<nonce>.<verifier>.<return_to>.<hmac>"
+  }
 }
 ```
 
-Contoh response (204, body kosong):
-
+Contoh response (302):
 ```json
 {
-  "set": true
+  "status": 302,
+  "location": "/admin/",
+  "set_cookie": "goga_session=1.1798330521.<hmac>; Path=/; Max-Age=43200; HttpOnly; SameSite=Strict"
 }
 ```
 
@@ -450,9 +459,9 @@ Contoh response (204, body kosong):
 | Field | Isi |
 |---|---|
 | **Intent** | Mendaftarkan user/customer baru (pendataan saja; user tidak punya akses console dan tidak punya identitas IdP) |
-| **Input** | Sesi admin (cookie/Bearer, password sudah diset); body `{"email": string, "name": string opsional}` — tanpa `auth0_sub` ([ADR-6](decisions/ADR-6-admin-local-auth-no-bootstrap.md)) |
+| **Input** | Sesi admin (`goga_session` cookie); body `{"email": string, "name": string opsional}` — tanpa `auth0_sub` ([ADR-6](decisions/ADR-6-admin-local-auth-no-bootstrap.md)) |
 | **Output** | 201: `{"id": int64, "email": string, "name": string|null, "is_active": bool, "created_at": RFC3339, "updated_at": RFC3339}` |
-| **Failures** | `unauthorized_admin` 401; `password_required` 403 (first login belum set password); `conflict` 409 (email sudah terdaftar); `validation_failed` 422 (email kosong/bukan email); `internal_error` 500 |
+| **Failures** | `unauthorized_admin` 401; `conflict` 409 (email sudah terdaftar); `validation_failed` 422 (email kosong/bukan email); `internal_error` 500 |
 | **Idempotency** | Tidak idempoten — email sama ditolak 409, tidak membuat duplikat |
 | **Timeout & retry** | p95 ≤ 100 ms; jangan retry tanpa cek 409 |
 | **Volume** | Rendah, ≤ 1 rps |
@@ -479,6 +488,66 @@ Contoh response (201):
 }
 ```
 
+### O12 — `GET /admin/api/dashboard` (Admin Console → Usage Log)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Memberikan agregat 24 jam untuk stat card Dashboard (Total requests, Success rate, Avg latency, Total tokens) beserta 10 request terbaru |
+| **Input** | Sesi admin (`goga_session` cookie); tanpa query |
+| **Output** | 200: `{"total_requests": int64, "success_requests": int64, "avg_latency_ms": int64, "total_tokens": int64, "recent": [LogRow…]}` — `success_requests` = baris dengan `status = 200 AND error_code = ''`; `avg_latency_ms` dibulatkan ke integer terdekat, 0 bila tidak ada baris; `total_tokens` = jumlah `prompt_tokens + completion_tokens` (NULL = 0); `recent` = 10 baris `request_log` terbaru bentuk O8 |
+| **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `internal_error` 500 |
+| **Idempotency** | Aman di-retry (read-only) |
+| **Timeout & retry** | p95 ≤ 200 ms; aman retry |
+| **Volume** | ≤ 1 rps; respons ≤ 10 baris + 4 angka |
+
+Contoh request:
+
+```json
+{
+  "session": "goga_session cookie"
+}
+```
+
+Contoh response (200):
+
+```json
+{
+  "total_requests": 3,
+  "success_requests": 3,
+  "avg_latency_ms": 1,
+  "total_tokens": 30,
+  "recent": []
+}
+```
+
+### O13 — `DELETE /admin/api/providers/{id}` (Admin Console → Provider Registry)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Menghapus provider beserta seluruh connection-nya (ON DELETE CASCADE) dan meng-invalidate snapshot proxy |
+| **Input** | Path `id` (int64, wajib), sesi admin (`goga_session` cookie) |
+| **Output** | 204 tanpa body |
+| **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `validation_failed` 422 (id bukan angka); `provider_not_found` 404 (id tidak ada); `internal_error` 500 |
+| **Idempotency** | Tidak idempoten — panggilan kedua 404 `provider_not_found` |
+| **Timeout & retry** | p95 ≤ 150 ms; jangan retry tanpa cek 404 |
+| **Volume** | ≤ 1 rps |
+
+Contoh request (path, tanpa body):
+
+```json
+{
+  "id": 2
+}
+```
+
+Contoh response (204, body kosong):
+
+```json
+{
+  "deleted": true
+}
+```
+
 ## Aturan perubahan (breaking change)
 
 - **Additive only, tanpa nomor versi** untuk `/v1` dan `/admin/api`: producer menambah field hanya sebagai opsional; consumer JSON mengabaikan field tak dikenal (Go: jangan pakai `DisallowUnknownFields`); producer tidak pernah memakai ulang nama field dengan makna baru.
@@ -490,7 +559,8 @@ Contoh response (201):
   - Mengganti arti `request_log.status` dari "status upstream" menjadi "status HTTP ke Client" (diputuskan di domain.md) → **breaking** secara makna; ditolak setelah rilis, diizinkan sekarang karena belum ada producer.
   - Menghapus route `POST /admin/api/bootstrap` dan perilaku `GOGA_BOOTSTRAP_ADMIN`-mints-a-key ([ADR-6](decisions/ADR-6-admin-local-auth-no-bootstrap.md)) → **breaking** (endpoint dihapus); hanya konsumennya adalah operator deployment pertama — diganti seeding admin otomatis + first-login password, dan route lama pernah menjadi lubang keamanan (mint kredensial tanpa sesi saat DB fresh), jadi dihapus tanpa periode deprecation.
   - Menghapus field `auth0_sub` dari `POST /admin/api/users` dan dari row `users` → **breaking** (field request wajib hilang); belum ada consumer produksi, dan keberadaannya sendiri adalah cacat konsep (user = pendataan customer).
-  - Menambah O9 `auth/login`, O10 `auth/password`, cookie sesi `goga_session`, kode `invalid_credentials`/`password_required`/`weak_password` → **non-breaking** (operasi/field baru; caller lama mengabaikan).
+  - Menambah O9 `auth/login`, O10 `auth/password`, cookie sesi `goga_session`, kode `invalid_credentials`/`password_required`/`weak_password` → **non-breaking** (operasi/field baru; caller lama mengabaikan). (Kemudian dihapus oleh ADR-7 di bawah.)
+  - **ADR-7 (2026-12-26)**: mengganti O9 `POST /admin/api/auth/login` dan O10 `POST /admin/api/auth/password` dengan O9 `GET /admin/api/auth/google` dan O10 `GET /admin/api/auth/callback`; menghapus kode `invalid_credentials`, `password_required`, `weak_password`; menambah `oauth_state_invalid`, `oauth_denied`; menghapus Auth0 Bearer. Klasifikasi: **breaking** untuk O9/O10 dan daftar kode error (endpoint/token dihapus) — diizinkan karena belum ada consumer produksi (single binary, rilis v0.1.0 pra-publik, admin operator hanya UI bawaan) sesuai [ADR-7](decisions/ADR-7-google-signin-only.md). `goga_session` cookie tetap nama dan bentuknya (token HMAC berubah ke 3 field `<id>.<exp>.<sig>`).
 
 ## Check
 
