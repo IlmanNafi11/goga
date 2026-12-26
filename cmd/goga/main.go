@@ -166,6 +166,8 @@ func run() error {
 	app.Get("/admin", admin.UIPage())
 	app.Get("/admin/", admin.UIPage())
 	app.Get("/admin/static/*", admin.UIStatic())
+	// SPA deep links (/admin/providers, /admin/logs?...) serve the same page.
+	app.Get("/admin/*", admin.UIPage())
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

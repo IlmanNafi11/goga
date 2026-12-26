@@ -41,7 +41,7 @@ Checklist dari [plan.md §Routing v3](plan.md). Unit maju hanya bila proof comma
 ^- [x] W5 — direct Google OAuth PKCE: `/admin/api/auth/google` + `/admin/api/auth/callback` (L, W4)
 ^- [x] W6 — console API + env dipangkas ke Google-only; hapus login/password routes (L, W5)
 ^- [x] **CP-W1** — `make verify` + 3 arch scripts
-^- [ ] W7 — UI build pipeline (React/Vite/Tailwind/shadcn) + tokens + shell 5 destinasi (L, W6)
+^- [x] W7 — UI build pipeline (React/Vite/Tailwind/shadcn) + tokens + shell 5 destinasi (L, W6)
 ^- [ ] W8 — halaman Sign in (Google) + Dashboard (L, W7)
 ^- [ ] W9 — halaman Providers + Logs (L, W8)
 ^- [ ] W10 — halaman Routing rules + Virtual keys + gap kontrak di ui-system.md (L, W9)

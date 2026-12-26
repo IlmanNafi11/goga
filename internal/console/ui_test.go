@@ -1,7 +1,9 @@
 package console
 
-// UI tests (U10): the pages are served by the same console and must never
-// pre-fill or re-render a full secret.
+// UI tests (W7): the console is a React + Vite + Tailwind v4 + shadcn/ui build
+// embedded in the binary. The page must carry the design tokens and the five
+// fixed destinations, the sign-in screen is Google-only, and assets must never
+// expose secrets or allow path traversal.
 
 import (
 	"io"
@@ -38,88 +40,83 @@ func get(t *testing.T, app *fiber.App, path string) (int, string, http.Header) {
 	return resp.StatusCode, string(b), resp.Header
 }
 
+// assetPaths returns the /admin/static/... URLs the built index.html references.
+func assetPaths(t *testing.T, html string) []string {
+	t.Helper()
+	re := regexp.MustCompile(`/admin/static/[^"']+`)
+	found := re.FindAllString(html, -1)
+	if len(found) == 0 {
+		t.Fatal("built index.html references no /admin/static/ assets")
+	}
+	return found
+}
+
 func TestUIPageServed(t *testing.T) {
 	k := mounted(t)
 	app := fiber.New()
-	app.Get("/admin/", k.ui().Page("index"))
+	app.Get("/admin/", k.ui().Page())
+	app.Get("/admin/static/*", k.ui().Static())
 	code, body, ct := get(t, app, "/admin/")
 	if code != 200 || !strings.Contains(ct.Get("Content-Type"), "text/html") {
 		t.Fatalf("= %d %s", code, ct.Get("Content-Type"))
 	}
-	// The page must be the shell: Google sign-in, sidebar menus, data tables,
-	// dialogs, the publish-once warning, and no secret pre-filled anywhere.
+	// The built page loads a JS module and a stylesheet from /admin/static/.
+	if !strings.Contains(body, `id="root"`) {
+		t.Error("page missing #root mount point")
+	}
+	assets := assetPaths(t, body)
+	var hasJS, hasCSS bool
+	var js, css string
+	for _, a := range assets {
+		c, b, h := get(t, app, a)
+		if c != 200 {
+			t.Errorf("asset %s = %d", a, c)
+			continue
+		}
+		if strings.Contains(h.Get("Content-Type"), "javascript") {
+			hasJS = true
+			js = b
+		}
+		if strings.Contains(h.Get("Content-Type"), "text/css") {
+			hasCSS = true
+			css = b
+		}
+	}
+	if !hasJS || !hasCSS {
+		t.Fatalf("built page must reference js and css assets (js=%v css=%v, assets=%v)", hasJS, hasCSS, assets)
+	}
+
+	// Design tokens are emitted as CSS custom properties (light + dark).
+	for _, tok := range []string{"--color-primary", "--color-background", "--color-foreground", "--color-muted-foreground", "--color-sidebar"} {
+		if !strings.Contains(css, tok) {
+			t.Errorf("built CSS missing token %s", tok)
+		}
+	}
+	if !strings.Contains(css, ".dark") {
+		t.Error("built CSS missing dark theme block")
+	}
+
+	// Five fixed destinations and the Google-only sign-in shell are in the bundle.
 	for _, want := range []string{
-		"sidebar",    // responsive sidebar
-		"user-table", // data table per menu
-		"provider-table",
-		"log-table",
-		"dlg-user", // create dialogs
-		"dlg-provider",
-		"user-detail",          // per-user key issuing page
-		"sekali",               // publish-once warning
-		"expires_at",           // issue form field
-		"Continue with Google", // Google sign-in entry
-		"app.js",               // client script
+		"Dashboard", "Providers", "Routing rules", "Virtual keys", "Logs",
+		"Sign in to Goga", "Continue with Google", "/admin/api/auth/google",
 	} {
-		if !strings.Contains(strings.ToLower(body), strings.ToLower(want)) {
-			t.Errorf("page missing %q", want)
+		if !strings.Contains(js, want) {
+			t.Errorf("built JS missing %q", want)
 		}
 	}
-	// ADR-6: the removed user field must not come back in any form.
-	if strings.Contains(strings.ToLower(body), "auth0_sub") {
-		t.Error("page still contains auth0_sub (ADR-6: users carry no IdP identity)")
-	}
-	if strings.Contains(body, "sk-or-") || strings.Contains(body, "sk-goga-") {
-		t.Error("page contains what looks like a full key")
-	}
-	// ADR-7: Google is the only sign-in; no password form or login route.
-	for _, bad := range []string{"dlg-password", "password-form", "name=\"password\"", "auth/login", "auth/password"} {
-		if strings.Contains(body, bad) {
-			t.Errorf("page still contains %q (ADR-7: Google sign-in only)", bad)
-		}
-	}
-}
-
-// The UI references no apikey/token prompt: console access is login-based.
-func TestUINoTokenPrompt(t *testing.T) {
-	k := mounted(t)
-	app := fiber.New()
-	app.Get("/admin/", k.ui().Page("index"))
-	_, body, _ := get(t, app, "/admin/")
-	for _, bad := range []string{"Bearer token", "apikey Goga", "goga_admin_token"} {
-		if strings.Contains(body, bad) {
-			t.Errorf("page still references %q (ADR-6: no key/token console login)", bad)
-		}
-	}
-}
-
-// ADR-7: the client script has no password login or password gate left.
-func TestUIScriptGoogleOnly(t *testing.T) {
-	k := mounted(t)
-	app := fiber.New()
-	app.Get("/admin/static/*", k.ui().Static())
-	_, js, _ := get(t, app, "/admin/static/app.js")
+	// ADR-7: no password login or password gate left in the bundle.
 	for _, bad := range []string{"auth/login", "auth/password", "password_required", "must_change_password"} {
 		if strings.Contains(js, bad) {
-			t.Errorf("app.js still contains %q (ADR-7: Google sign-in only)", bad)
+			t.Errorf("built JS still contains %q (ADR-7: Google sign-in only)", bad)
 		}
 	}
-}
-
-// The UI toggles views with the hidden attribute. Author display rules
-// (#login-view grid, #app-view grid, form/label flex) otherwise override the
-// UA [hidden] { display: none } rule, so the stylesheet must neutralize it
-// explicitly or both the login form and console shell stay rendered.
-func TestUIHiddenAttributeNeutralized(t *testing.T) {
-	k := mounted(t)
-	app := fiber.New()
-	app.Get("/admin/static/*", k.ui().Static())
-	code, body, _ := get(t, app, "/admin/static/style.css")
-	if code != 200 {
-		t.Fatalf("style.css = %d", code)
+	// No secret material is baked into the bundle.
+	if strings.Contains(js, "sk-goga-") || strings.Contains(js, "sk-or-") {
+		t.Error("built JS contains what looks like a full key")
 	}
-	if !regexp.MustCompile(`\[\s*hidden\s*\][^{]*\{[^}]*display\s*:\s*none`).MatchString(body) {
-		t.Fatal("style.css does not neutralize the hidden attribute; author display rules keep hidden views rendered")
+	if strings.Contains(strings.ToLower(body+js), "auth0_sub") {
+		t.Error("page/bundle contains auth0_sub (ADR-6: users carry no IdP identity)")
 	}
 }
 
@@ -127,22 +124,66 @@ func TestUIHiddenAttributeNeutralized(t *testing.T) {
 func TestUIStaticServed(t *testing.T) {
 	k := mounted(t)
 	app := fiber.New()
+	app.Get("/admin/", k.ui().Page())
 	app.Get("/admin/static/*", k.ui().Static())
-	for _, name := range []string{"app.js", "style.css"} {
-		code, body, _ := get(t, app, "/admin/static/"+name)
-		if code != 200 || len(body) == 0 {
-			t.Fatalf("%s = %d (%d bytes)", name, code, len(body))
+	_, body, _ := get(t, app, "/admin/")
+	for _, a := range assetPaths(t, body) {
+		code, b, _ := get(t, app, a)
+		if code != 200 || len(b) == 0 {
+			t.Fatalf("%s = %d (%d bytes)", a, code, len(b))
 		}
 	}
 }
 
-// Unknown asset is 404, never a directory listing.
+// Unknown asset is 404, never a directory listing or traversal.
 func TestUIStaticNotFound(t *testing.T) {
 	k := mounted(t)
 	app := fiber.New()
 	app.Get("/admin/static/*", k.ui().Static())
-	code, _, _ := get(t, app, "/admin/static/../console.go")
-	if code != 404 {
-		t.Fatalf("path traversal = %d, want 404", code)
+	for _, p := range []string{"/admin/static/../console.go", "/admin/static/", "/admin/static/nope.js"} {
+		code, _, _ := get(t, app, p)
+		if code != 404 {
+			t.Fatalf("%s = %d, want 404", p, code)
+		}
+	}
+}
+
+// The built page must never reference a removed password form or secret
+// prompt; Google sign-in is the only auth entry.
+func TestUINoTokenPrompt(t *testing.T) {
+	k := mounted(t)
+	app := fiber.New()
+	app.Get("/admin/", k.ui().Page())
+	app.Get("/admin/static/*", k.ui().Static())
+	_, body, _ := get(t, app, "/admin/")
+	all := body
+	for _, a := range assetPaths(t, body) {
+		_, b, _ := get(t, app, a)
+		all += b
+	}
+	for _, bad := range []string{"Bearer token", "apikey Goga", "goga_admin_token", "name=\"password\"", "dlg-password"} {
+		if strings.Contains(all, bad) {
+			t.Errorf("page/bundle still references %q (ADR-6/ADR-7: no key/token/password console login)", bad)
+		}
+	}
+}
+
+// The stylesheet must neutralize the [hidden] attribute so author display
+// rules never keep a hidden view rendered (regression guard kept from v2).
+func TestUIHiddenAttributeNeutralized(t *testing.T) {
+	k := mounted(t)
+	app := fiber.New()
+	app.Get("/admin/", k.ui().Page())
+	app.Get("/admin/static/*", k.ui().Static())
+	_, body, _ := get(t, app, "/admin/")
+	var allCSS string
+	for _, a := range assetPaths(t, body) {
+		_, b, h := get(t, app, a)
+		if strings.Contains(h.Get("Content-Type"), "text/css") {
+			allCSS += b
+		}
+	}
+	if !regexp.MustCompile(`\[\s*hidden\s*\][^{]*\{[^}]*display\s*:\s*none`).MatchString(allCSS) {
+		t.Fatal("built CSS does not neutralize the hidden attribute")
 	}
 }

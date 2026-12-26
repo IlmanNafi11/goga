@@ -2,6 +2,9 @@
 /goga
 /goga.exe
 /dist/
+node_modules/
+internal/console/ui/node_modules/
+internal/console/ui/dist/
 # local databases and keys
 *.db
 *.db-wal

@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -386,21 +387,37 @@ func TestEndToEnd(t *testing.T) {
 
 	// The console page and its assets are served by the binary itself.
 	page := inst.url("/admin/")
+	var pageBody string
 	if resp, err := http.Get(page); err != nil {
 		t.Fatal(err)
 	} else {
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if resp.StatusCode != 200 || !strings.Contains(resp.Header.Get("Content-Type"), "text/html") || !strings.Contains(string(body), "app.js") {
-			t.Fatalf("/admin/ = %d %q %q", resp.StatusCode, resp.Header.Get("Content-Type"), body[:min(200, len(body))])
+		pageBody = string(body)
+		if resp.StatusCode != 200 || !strings.Contains(resp.Header.Get("Content-Type"), "text/html") || !strings.Contains(pageBody, `id="root"`) {
+			t.Fatalf("/admin/ = %d %q %q", resp.StatusCode, resp.Header.Get("Content-Type"), pageBody[:min(200, len(pageBody))])
 		}
 	}
-	if resp, err := http.Get(inst.url("/admin/static/app.js")); err != nil {
+	assetRe := regexp.MustCompile(`/admin/static/[^"]+\.js`)
+	jsAsset := assetRe.FindString(pageBody)
+	if jsAsset == "" {
+		t.Fatalf("/admin/ references no JS asset: %s", pageBody)
+	}
+	if resp, err := http.Get(inst.url(jsAsset)); err != nil {
 		t.Fatal(err)
 	} else {
 		resp.Body.Close()
 		if resp.StatusCode != 200 || !strings.Contains(resp.Header.Get("Content-Type"), "javascript") {
-			t.Fatalf("/admin/static/app.js = %d %s", resp.StatusCode, resp.Header.Get("Content-Type"))
+			t.Fatalf("%s = %d %s", jsAsset, resp.StatusCode, resp.Header.Get("Content-Type"))
+		}
+	}
+	// SPA deep links serve the same embedded page.
+	if resp, err := http.Get(inst.url("/admin/providers")); err != nil {
+		t.Fatal(err)
+	} else {
+		resp.Body.Close()
+		if resp.StatusCode != 200 || !strings.Contains(resp.Header.Get("Content-Type"), "text/html") {
+			t.Fatalf("/admin/providers = %d %s", resp.StatusCode, resp.Header.Get("Content-Type"))
 		}
 	}
 	if resp := chat(t, inst, "", false); resp.StatusCode != 401 {
