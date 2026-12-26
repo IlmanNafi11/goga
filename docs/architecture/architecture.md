@@ -18,7 +18,8 @@ Goga: single-binary OpenAI-compatible LLM gateway (Go/Fiber, SQLite, Auth0). Fil
 - [ADR-3](decisions/ADR-3-error-only-connection-failover.md) — Fail over provider connections only on request errors, with no background health prober — accepted — 2026-12-21
 - [ADR-4](decisions/ADR-4-additive-contract-evolution.md) — Evolve the /v1 OpenAI surface and admin API additively, with no version header in v1 — accepted — 2026-12-21
 - [ADR-5](decisions/ADR-5-async-request-log-1-day-retention.md) — Write one request-log row per completed request asynchronously with a 1-day retention — accepted — 2026-12-21
-- [ADR-6](decisions/ADR-6-admin-local-auth-no-bootstrap.md) — Admin identity: local password auth with seeded admin; users carry no IdP identity; no bootstrap route — accepted — 2026-12-21
+- [ADR-6](decisions/ADR-6-admin-local-auth-no-bootstrap.md) — Admin identity: local password auth with seeded admin; users carry no IdP identity; no bootstrap route — superseded by ADR-7 — 2026-12-21
+- [ADR-7](decisions/ADR-7-google-signin-only.md) — Admin sign-in is direct Google OAuth/OIDC only; no password, no Auth0 — accepted — 2026-12-26
 
 ## Tasks (implementasi)
 

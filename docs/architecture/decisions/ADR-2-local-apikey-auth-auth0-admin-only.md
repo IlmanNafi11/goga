@@ -3,7 +3,8 @@
 - Status: accepted
 - Date: 2026-12-21
 - Deciders: pemilik repo (solo)
-- Related: [constraints.md](../../constraints.md), [domain.md](../../domain.md), [contracts.md](../../contracts.md), [data.md](../../data.md)
+- Related: [constraints.md](../../constraints.md), [domain.md](../../domain.md), [contracts.md](../../contracts.md), [data.md](../../data.md), [ADR-7](ADR-7-google-signin-only.md)
+- Note: the Auth0-for-admin-console part is superseded by [ADR-7](ADR-7-google-signin-only.md) (2026-12-26) — the admin console uses direct Google sign-in and the Auth0 adapter is removed; local API key validation for clients is unchanged.
 
 ## Context
 
