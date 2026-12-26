@@ -1,0 +1,62 @@
+/** Shared wire types for the Goga admin API (contracts.md O5-O8). */
+
+export interface LogRow {
+  request_id: string
+  user_id: number
+  api_key_id: number
+  provider_id: number | null
+  connection_id: number | null
+  endpoint: string
+  model: string
+  status: number
+  error_code: string
+  attempts: number
+  prompt_tokens: number | null
+  completion_tokens: number | null
+  latency_ms: number
+  user_agent: string | null
+  started_at: string
+}
+
+export interface UserRow {
+  id: number
+  email: string
+  name: string | null
+  is_active: boolean
+  created_at: string
+  updated_at: string
+}
+
+export interface APIKeyView {
+  id: number
+  user_id: number
+  api_key_prefix: string
+  status: "active" | "revoked"
+  expires_at: string
+  revoked_at: string | null
+  created_at: string
+}
+
+export interface IssuedAPIKey {
+  id: number
+  user_id: number
+  api_key: string
+  api_key_prefix: string
+  expires_at: string
+}
+
+export interface ConnectionView {
+  id: number
+  api_key_prefix: string
+  enabled: boolean
+}
+
+export interface ProviderView {
+  id: number
+  name: string
+  base_url: string
+  enabled: boolean
+  connections: ConnectionView[]
+  created_at: string
+  updated_at: string
+}

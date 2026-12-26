@@ -101,6 +101,8 @@ func (k *Console) Handler() fiber.Handler {
 			return k.handleProviders(c, strings.TrimPrefix(path, "/providers"))
 		case path == "/logs":
 			return k.handleLogs(c)
+		case path == "/dashboard" && c.Method() == fiber.MethodGet:
+			return k.handleDashboard(c)
 		default:
 			return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
 		}

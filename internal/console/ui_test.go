@@ -96,10 +96,12 @@ func TestUIPageServed(t *testing.T) {
 		t.Error("built CSS missing dark theme block")
 	}
 
-	// Five fixed destinations and the Google-only sign-in shell are in the bundle.
+	// Five fixed destinations, the Google-only sign-in shell and the Dashboard
+	// stat cards are in the bundle.
 	for _, want := range []string{
 		"Dashboard", "Providers", "Routing rules", "Virtual keys", "Logs",
 		"Sign in to Goga", "Continue with Google", "/admin/api/auth/google",
+		"Total requests", "Success rate", "Avg latency", "Total tokens", "Recent requests",
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("built JS missing %q", want)

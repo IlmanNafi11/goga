@@ -80,6 +80,16 @@ type Page struct {
 	NextCursor *string  `json:"next_cursor"`
 }
 
+// Summary is the Dashboard's 24-hour aggregate over request_log.
+// SuccessRequests counts rows with status 200 and an empty error_code (a 200
+// mid-stream SSE error carries an error_code and is a failure).
+type Summary struct {
+	TotalRequests   int64 `json:"total_requests"`
+	SuccessRequests int64 `json:"success_requests"`
+	AvgLatencyMS    int64 `json:"avg_latency_ms"`
+	TotalTokens     int64 `json:"total_tokens"`
+}
+
 // Config tunes the writer. Zero values take the documented defaults
 // (flush 250 ms / 256 rows, queue 1024, retention 24 h).
 type Config struct {
@@ -420,6 +430,29 @@ func (s *Store) Query(ctx context.Context, f QueryFilter) (Page, error) {
 		page.Rows = []LogRow{}
 	}
 	return page, nil
+}
+
+// Summary aggregates the request log rows with started_at >= from: total
+// requests, successful requests, average latency (over all in-window rows,
+// 0 when none) and total tokens (NULL tokens count as 0).
+func (s *Store) Summary(ctx context.Context, from time.Time) (Summary, error) {
+	var out Summary
+	var avg *float64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*),
+		       COALESCE(SUM(CASE WHEN status = 200 AND error_code = '' THEN 1 ELSE 0 END), 0),
+		       AVG(latency_ms),
+		       COALESCE(SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)), 0)
+		FROM request_log WHERE started_at >= ?`,
+		from.UTC().Format("2006-01-02T15:04:05.000Z")).
+		Scan(&out.TotalRequests, &out.SuccessRequests, &avg, &out.TotalTokens)
+	if err != nil {
+		return Summary{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	if avg != nil {
+		out.AvgLatencyMS = int64(*avg + 0.5)
+	}
+	return out, nil
 }
 
 func encodeCursor(ts time.Time, id string) string {

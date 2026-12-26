@@ -213,6 +213,27 @@ func (k *Console) putProvider(c fiber.Ctx, id int64) error {
 	return c.JSON(view)
 }
 
+// handleDashboard serves the Dashboard's 24-hour aggregate plus the newest
+// requests (10 rows) in one call. Metrics come from usagelog.Summary; a
+// failure is the single error envelope, never partial fake numbers.
+func (k *Console) handleDashboard(c fiber.Ctx) error {
+	sum, err := k.deps.UsageLog.Summary(c.Context(), time.Now().UTC().Add(-24*time.Hour))
+	if err != nil {
+		return k.failUsage(c, err)
+	}
+	page, err := k.deps.UsageLog.Query(c.Context(), usagelog.QueryFilter{Limit: 10})
+	if err != nil {
+		return k.failUsage(c, err)
+	}
+	return c.JSON(fiber.Map{
+		"total_requests":   sum.TotalRequests,
+		"success_requests": sum.SuccessRequests,
+		"avg_latency_ms":   sum.AvgLatencyMS,
+		"total_tokens":     sum.TotalTokens,
+		"recent":           page.Rows,
+	})
+}
+
 // handleLogs is O8: filters + cursor pagination.
 func (k *Console) handleLogs(c fiber.Ctx) error {
 	if c.Method() != fiber.MethodGet {

@@ -62,7 +62,7 @@ Shell-specific components: `src/layouts/AppShell.tsx` (sidebar 240px ≥1024px, 
 | Straye screen / spec | Go route (SPA) | Go API used | Backend status |
 |---|---|---|---|
 | Sign in (`specs/sign-in.md`) | `/admin/login` | `GET /admin/api/auth/google` (302 to Google), `GET /admin/api/auth/callback`, `POST /admin/api/auth/logout` | Implemented (W5/W6) |
-| Dashboard (`specs/dashboard.md`) | `/admin/` | `GET /admin/api/logs` (recent requests); dashboard aggregates `GET /admin/api/dashboard` | **Gap**: metrics endpoint pending — see gap table below |
+| Dashboard (`specs/dashboard.md`) | `/admin/` | `GET /admin/api/dashboard` (24h aggregate from `usagelog.Summary` + 10 newest rows), `GET /admin/api/logs` (cursor pages) | Implemented (W8); missing log fields render `-` |
 | Providers (`specs/providers.md`) | `/admin/providers` | `GET /admin/api/providers`, `GET /admin/api/providers/{id}`, `PUT /admin/api/providers/{id}` (id 0 = create) | Partial — see gap table |
 | Routing rules (`specs/routing-rules.md`) | `/admin/routing-rules` | none | **Gap**: no backend domain — ADR-8 |
 | Virtual keys (`specs/virtual-keys.md`) | `/admin/virtual-keys` | `GET/POST /admin/api/users`, `POST/GET /admin/api/users/{id}/apikeys`, `DELETE /admin/api/apikeys/{id}` (the existing user API key model is what Goga calls an API key; the Straye "Virtual keys" scope/limits model has no backend) | **Gap**: scope/rate-limit/allowed-IPs domain — ADR-8 |
@@ -74,11 +74,30 @@ The design documents describe a vendor console that has more surface than Goga's
 
 | Design feature | Needed endpoint / data | Go API today | Resolution |
 |---|---|---|---|
-| Dashboard metrics (4 stat cards: Total requests, Success rate, Avg latency, Total tokens) | `GET /admin/api/dashboard` (24h aggregate over `request_log`) | Not in contracts.md / handlers.go | W8 adds aggregate via `usagelog` if small, otherwise ships `0`/`—` with "metrics endpoint pending" banner; recorded in this file |
+| Dashboard metrics (4 stat cards: Total requests, Success rate, Avg latency, Total tokens) | `GET /admin/api/dashboard` (24h aggregate over `request_log`) | **Implemented in W8**: `usagelog.Summary(ctx, from)` returns `total_requests`, `success_requests`, `avg_latency_ms`, `total_tokens`; `console.handleDashboard` adds `recent` (10 newest rows). Success = `status=200 AND error_code=''` | Done — additive endpoint (ADR-4); response documented below |
 | Provider list with per-provider keys table (Name masked, Weight, Enabled switch, actions), model list (context/cost/cache columns), Probe, Refresh models, Add/Edit model | `GET/PUT /admin/api/providers/{id}` covers name/base_url/connections; weight, models table, probe have no columns/endpoints | `connections` has `enabled` and prefix only; `providers` has `enabled`; no model table, no weight, no probe | W9 renders real provider list + existing key toggle; models table and probe shown with coming-from-backend state; gap recorded for ADR-8 |
 | Virtual keys (scope providers+models, routing rules, token/request/IP rate limits with reset periods, allowed IPs, expiry choices, one-time secret) | new tables/endpoints | Only user API keys (`users` + `api_keys`: id, prefix, expires_at, status, revoke) | W10 renders the existing user API key surface and the design shell; scope/limits fields shown as coming-from-backend; gap recorded for ADR-8 |
 | Logs: Type, IP, Virtual key name, Routing rule, TTFT, tokens split | fields on log rows | `request_log` has model, status, error_code, attempts, prompt/completion tokens, latency_ms, user_agent, started_at, user_id, api_key_id, provider_id, connection_id | W9 maps available fields; missing columns render `-`; gap recorded |
 | Routing rules | `GET/POST/PUT/DELETE /admin/api/routing-rules` + schema | none | W10 renders empty state + create dialog shell; ADR-8 |
+
+## Additive endpoint added for the Dashboard (W8)
+
+`GET /admin/api/dashboard` (session required, same 401/403 as other admin routes):
+
+```json
+{
+  "total_requests": 3,
+  "success_requests": 3,
+  "avg_latency_ms": 1,
+  "total_tokens": 30,
+  "recent": []
+}
+```
+
+- `total_requests`, `success_requests`, `avg_latency_ms`, `total_tokens` are the 24-hour aggregate (`usagelog.Store.Summary`); `avg_latency_ms` is rounded to the nearest integer and `0` when there are no rows; `total_tokens` sums `prompt_tokens + completion_tokens` with NULL counted as 0.
+- `success_requests` counts `status = 200 AND error_code = ''` (a 200 mid-stream SSE error carries an `error_code` and is a failure).
+- `recent` is the 10 newest `request_log` rows (same shape as O8 `rows`); paging uses `GET /admin/api/logs?limit=N&cursor=...`.
+- Errors use the one envelope: `unauthorized_admin` 401, `forbidden_admin` 403, `validation_failed` 422, `internal_error` 500.
 
 ## Commands
 

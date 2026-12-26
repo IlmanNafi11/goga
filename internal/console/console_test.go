@@ -332,6 +332,63 @@ func TestUnknownAdminRoute(t *testing.T) {
 	}
 }
 
+// Dashboard metrics: 24h aggregate plus the newest requests for the table.
+func TestDashboardMetrics(t *testing.T) {
+	e := newEnv(t)
+	u := e.mkUser("a@example.com")
+	key, err := e.access.IssueAPIKey(context.Background(), u.ID, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now().Add(-10 * time.Minute).UTC()
+	for i := range 3 {
+		if err := e.logs.Submit(usagelog.LogEvent{
+			RequestID: "req_D" + string(rune('0'+i)), UserID: u.ID, APIKeyID: key.ID,
+			Endpoint: "/v1/chat/completions", Model: "m", Status: 200, Attempts: 1,
+			PromptTokens: 10, CompletionTokens: 5, LatencyMS: 100,
+			StartedAt: base.Add(time.Duration(i) * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.logs.Submit(usagelog.LogEvent{
+		RequestID: "req_DERR", UserID: u.ID, APIKeyID: key.ID,
+		Endpoint: "/v1/chat/completions", Model: "m", Status: 502, ErrorCode: "provider_unavailable",
+		Attempts: 1, PromptTokens: -1, CompletionTokens: -1, LatencyMS: 300,
+		StartedAt: base.Add(4 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.logs.Flush()
+
+	resp, v := e.do(http.MethodGet, "/admin/api/dashboard", "", "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("dashboard = %d %v", resp.StatusCode, v)
+	}
+	if v["total_requests"] != float64(4) || v["success_requests"] != float64(3) {
+		t.Fatalf("dashboard counts = %v, want total 4 success 3", v)
+	}
+	if v["total_tokens"] != float64(45) {
+		t.Fatalf("total_tokens = %v, want 45", v["total_tokens"])
+	}
+	if v["avg_latency_ms"] != float64(150) {
+		t.Fatalf("avg_latency_ms = %v, want 150", v["avg_latency_ms"])
+	}
+	rows, _ := v["recent"].([]any)
+	if len(rows) != 4 {
+		t.Fatalf("recent = %d rows, want 4", len(rows))
+	}
+	first, _ := rows[0].(map[string]any)
+	if first["request_id"] != "req_DERR" {
+		t.Fatalf("recent[0] = %v, want newest req_DERR", first)
+	}
+	// Unauthenticated is refused like every other admin route.
+	resp, v = e.do(http.MethodGet, "/admin/api/dashboard", "", "")
+	if resp.StatusCode != 401 || errorCode(t, v) != "unauthorized_admin" {
+		t.Fatalf("dashboard without session = %d %v", resp.StatusCode, v)
+	}
+}
+
 func itoa(id int64) string { return json.Number(jsonInt(id)).String() }
 
 func jsonInt(id int64) string {

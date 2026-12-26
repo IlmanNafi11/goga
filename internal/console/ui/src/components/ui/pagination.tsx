@@ -5,7 +5,10 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 export interface PaginationProps {
   page: number
   pageSize: number
+  /** Total rows when the API reports it; null when only next/prev is known. */
   total: number | null
+  /** When total is null: whether another page exists after this one. */
+  hasNext?: boolean
   onPageChange: (page: number) => void
   onPageSizeChange?: (size: number) => void
   loading?: boolean
@@ -17,6 +20,7 @@ export function Pagination({
   page,
   pageSize,
   total,
+  hasNext = false,
   onPageChange,
   onPageSizeChange,
   loading = false,
@@ -27,12 +31,12 @@ export function Pagination({
   const end = total === null ? null : Math.min(page * pageSize, total)
   const range =
     total === null
-      ? `${start}–…`
+      ? start.toLocaleString("en-US")
       : total === 0
         ? "0 of 0"
         : `${start.toLocaleString("en-US")}–${end!.toLocaleString("en-US")} of ${total.toLocaleString("en-US")}`
   const prevDisabled = loading || page <= 1
-  const nextDisabled = loading || pages === null || page >= pages
+  const nextDisabled = loading || (pages !== null ? page >= pages : !hasNext)
   return (
     <nav
       aria-label="Pagination"

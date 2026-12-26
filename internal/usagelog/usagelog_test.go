@@ -227,3 +227,65 @@ func TestQueryFiltersAndCursor(t *testing.T) {
 		t.Fatalf("bad cursor: %v, want ErrValidation", err)
 	}
 }
+
+// Summary aggregates the last 24 hours for the Dashboard stat cards:
+// Total requests, Success rate, Avg latency, Total tokens. A row counts as a
+// success when status = 200 and error_code is empty (a 200 mid-stream SSE
+// error is a failure). Only rows inside the window, starting at from, are counted.
+func TestSummaryLast24h(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	// Inside the window: 2 successes (one with tokens), 1 failure.
+	ok1 := s.event("req_S1", 200, "")
+	ok1.StartedAt = now.Add(-1 * time.Hour)
+	ok1.PromptTokens, ok1.CompletionTokens = 8, 2
+	ok1.LatencyMS = 400
+	ok2 := s.event("req_S2", 200, "")
+	ok2.StartedAt = now.Add(-2 * time.Hour)
+	ok2.LatencyMS = 600
+	bad := s.event("req_S3", 502, "provider_unavailable")
+	bad.StartedAt = now.Add(-3 * time.Hour)
+	bad.LatencyMS = 1000
+	sse := s.event("req_S4", 200, "provider_unavailable") // mid-stream error = failure
+	sse.StartedAt = now.Add(-4 * time.Hour)
+	sse.LatencyMS = 0
+	// Outside the window: must not count.
+	old := s.event("req_S5", 200, "")
+	old.StartedAt = now.Add(-25 * time.Hour)
+	old.PromptTokens, old.CompletionTokens = 100, 50
+	old.LatencyMS = 5000
+	for _, e := range []LogEvent{ok1, ok2, bad, sse, old} {
+		if err := s.Submit(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Flush()
+
+	sum, err := s.Summary(ctx, now.Add(-24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.TotalRequests != 4 {
+		t.Errorf("total = %d, want 4", sum.TotalRequests)
+	}
+	if sum.SuccessRequests != 2 {
+		t.Errorf("success = %d, want 2", sum.SuccessRequests)
+	}
+	if sum.TotalTokens != 10 {
+		t.Errorf("tokens = %d, want 10", sum.TotalTokens)
+	}
+	// avg latency over the 4 in-window rows: (400+600+1000+0)/4 = 500
+	if sum.AvgLatencyMS != 500 {
+		t.Errorf("avg latency = %d, want 500", sum.AvgLatencyMS)
+	}
+
+	empty, err := s.Summary(ctx, now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty.TotalRequests != 0 || empty.AvgLatencyMS != 0 || empty.TotalTokens != 0 {
+		t.Errorf("empty summary = %+v, want zeros", empty)
+	}
+}
