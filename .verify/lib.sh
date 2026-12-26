@@ -21,9 +21,6 @@ V_GOOGLE_PORT="${V_GOOGLE_PORT:-}"
 V_GOOGLE_TOKEN_URL="${V_GOOGLE_TOKEN_URL:-}"
 V_GOOGLE_JWKS_URL="${V_GOOGLE_JWKS_URL:-}"
 V_JAR="${V_RUN}/cookies.txt"
-# A user API key (for /v1) travels between drives via a file, like the jar.
-V_USER_KEY="${V_USER_KEY:-}"
-if [ -z "$V_USER_KEY" ] && [ -f "${V_RUN}/user-key" ]; then V_USER_KEY="$(cat "${V_RUN}/user-key")"; fi
 V_SECRET="000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" # fixed test key
 
 # V_FAILS counts failed checks across a drive; v_finish exits on it.
@@ -244,6 +241,24 @@ v_api() {
       -H 'Content-Type: application/json' -d "$data"
   else
     curl -s -b "$V_JAR" -c "$V_JAR" -X "$method" "${V_URL}/admin/api${path}"
+  fi
+}
+
+# v_api_code <method> <path> [json] <outfile>: console call with the admin
+# cookie; body written to outfile, prints the HTTP status. With 3 arguments
+# the third is the outfile (no request body).
+v_api_code() {
+  local method="$1" path="$2" data="" out
+  if [ "$#" -ge 4 ]; then
+    data="$3"; out="$4"
+  else
+    out="$3"
+  fi
+  if [ -n "$data" ]; then
+    curl -s -b "$V_JAR" -c "$V_JAR" -o "$out" -w '%{http_code}' -X "$method" "${V_URL}/admin/api${path}" \
+      -H 'Content-Type: application/json' -d "$data"
+  else
+    curl -s -b "$V_JAR" -c "$V_JAR" -o "$out" -w '%{http_code}' -X "$method" "${V_URL}/admin/api${path}"
   fi
 }
 

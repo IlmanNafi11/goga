@@ -2,42 +2,69 @@
 
 Seeing what the gateway did with each request.
 
+Source: `internal/console/handlers.go` (`handleLogs`),
+`internal/usagelog/usagelog.go`, `internal/console/ui/src/pages/Logs.tsx`,
+`docs/architecture/contracts.md` O8.
+
 ## Sub-features
 
-- Every authenticated proxy request (success or failure) writes one row:
-  `request_id`, `user_id`, `api_key_id`, `provider_id`, `connection_id`,
-  `endpoint`, `model`, `status`, `error_code`, `attempts`, prompt/completion
-  tokens, `latency_ms`, `user_agent`, `started_at`. Auth failures write none.
+- Every request that passes proxy auth (success or failure, including 400 and
+  503) writes one row: `request_id`, `user_id`, `api_key_id`, `provider_id`,
+  `connection_id`, `endpoint`, `model`, `status`, `error_code`, `attempts`,
+  prompt/completion tokens, `latency_ms`, `user_agent`, `started_at`. Auth
+  failures write none.
 - Written asynchronously (batched, flush within ~250 ms); a full queue falls
   back to a synchronous insert in the request path. The last unwritten batch
   can be lost on a crash (`kill -9`); flushed rows survive.
 - Retained 1 day, purged every minute in batches (a row can outlive the mark
   by up to the purge interval).
 - `GET /admin/api/logs` (O8): filters `user_id`, `model`, `status`,
-  `error_code`, `from`, `to`, `limit` (1-200, default 50), and cursor
-  pagination (`next_cursor`). Newest first. `user_id=0`/`status=0` mean "no
-  filter" (zero value); a bad value is 422 `validation_failed`.
+  `status_group` (`success` = status 200 and empty `error_code`; `error` =
+  everything else, including a 200 mid-stream error; any other value → 422),
+  `error_code`, `from`, `to` (RFC3339), `limit` (1-200, default 50), and
+  cursor pagination (`next_cursor`). Newest first. Exact `status` takes
+  precedence over `status_group` when both are given. `user_id=0`/`status=0`
+  mean "no filter"; a bad value is 422 `validation_failed`.
+- Console Logs screen (`/admin/logs`) stores its filters in the URL query
+  (`?status=all|success|error&range=1h|24h|7d|30d|custom`), calls `/logs`
+  with `limit`, `from`/`to`, `status_group` and `cursor`, and opens a
+  per-request detail sheet on row click.
 
 ## How to get to it (user POV)
 
-After making requests through the proxy, an admin opens the log (the console
-page or the API) and sees one row per request, and can filter by model or
-status.
+After making requests through the proxy, an admin opens the **Logs** screen
+(`/admin/logs`) and sees one row per request, filters by Status (All / Success
+/ Error) or Time range, and clicks a row to see the detail sheet; the same data
+is at `GET /admin/api/logs`.
 
 ## Driving it with the harness
 
 `.verify/drives/f5-logs.sh` (after F3 made requests; `jar` is F1's cookie jar):
 
 ```sh
-curl -b jar 'http://127.0.0.1:<port>/admin/api/logs?limit=50'
-curl -b jar 'http://127.0.0.1:<port>/admin/api/logs?status=200&model=m'
-curl -b jar 'http://127.0.0.1:<port>/admin/api/logs?limit=500'   # 422
+curl -s -b jar "$U/admin/api/logs?limit=50"
+curl -s -b jar "$U/admin/api/logs?status=400&model=m"
+curl -s -b jar "$U/admin/api/logs?status_group=success"
+curl -s -b jar "$U/admin/api/logs?status_group=error"
+curl -s -b jar "$U/admin/api/logs?from=2000-01-01T00:00:00Z&to=2000-01-02T00:00:00Z"
+curl -s -b jar "$U/admin/api/logs?limit=500"          # 422
+curl -s "$U/admin/api/logs"                          # 401 without session
 ```
 
-Checks: rows exist; a success row has status 200, the model, a `req_` id; the
-filter returns only status 200; a non-matching model gives no rows; a
-`limit=1` page's `next_cursor` returns a different row; `limit` out of range is
-422 `validation_failed`.
+Checked by the drive: rows exist and the last F3 request was flushed; a success
+row has status 200, model `m`, a `req_` id; the caller-supplied
+`X-Request-Id` from F3 is persisted with its prompt tokens 8; at least one of
+the two failover requests from F3 is logged with `attempts >= 2`; the 400 row
+from F3 is logged with `error_code=invalid_request` and empty `model`;
+`status=200&model=m` keeps only status 200; a non-matching model gives no rows;
+`status_group=success` has only clean 200 rows; `status_group=error` has no
+clean 200 rows and includes the 400 row; `status_group=bogus` → 422
+`validation_failed`; exact `status=400&status_group=success` returns only the
+400 row (status wins); `error_code=invalid_request` and `user_id=<id>` filters
+return only matching rows; a past `from`/`to` window has no rows; bad `from` →
+422; `from > to` → 422; a `limit=1` page's `next_cursor` returns a different
+row; `limit=200` returns `next_cursor: null`; `limit=500` and `limit=0` → 422;
+`cursor=junk` → 422; without a session → 401 `unauthorized_admin`.
 
 ## Gotchas
 
@@ -45,4 +72,16 @@ filter returns only status 200; a non-matching model gives no rows; a
   after the request.
 - Unauthenticated requests are not logged (no user row exists for them).
 - A mid-stream SSE error is logged as status 200 with an `error_code`: filter
-  on `error_code`, not status, to find it.
+  on `error_code` or `status_group=error`, not on status alone.
+- The console UI's "Custom range…" option currently sets no `from`/`to`, so it
+  returns unfiltered rows (product gap; no date pickers exist in
+  `internal/console/ui/src/pages/Logs.tsx`).
+- `user_agent` exists on the row shape but the proxy never fills it
+  (`internal/proxy/handler.go` `submitLog` has no `UserAgent` assignment), so
+  real rows show `null` and the UI detail sheet renders `-`.
+- The proxy logs authenticated requests that fail validation (400, no model
+  recorded) and no-provider (503), but never auth failures (401) and never
+  wrong path/method. A mid-stream SSE error is logged as status 200 with
+  `error_code=provider_unavailable` and `latency_ms: 0` (unit-tested in
+  `internal/proxy/stream_test.go`; the stub provider cannot emit an upstream
+  failure).

@@ -2,9 +2,10 @@
 # Harness smoke: the real binary, driven like a user, evidence kept.
 # Called by scripts/verify.sh (stage "smoke") and runnable alone.
 # Drives in order, on one instance (later drives need earlier state):
-#   F0 page -> F1 admin auth -> F2 providers -> F3 chat -> F5 logs -> F4 keys
-# F1 leaves the admin cookie jar that F2-F5 use; F4 runs last because it
-# revokes the user key it issued.
+#   F0 page -> F1 admin auth -> F2 providers -> F3 chat -> F5 logs
+#   -> F6 dashboard -> F4 keys
+# F1 leaves the admin cookie jar that F2-F6 use; F3 leaves chat request log
+# rows for F5/F6; F4 runs last because it revokes the user key it issued.
 # Evidence: .verify/evidence/smoke/<feature>/ survives teardown.
 set -u
 RUN_ID="${RUN_ID:-smoke}"
@@ -48,6 +49,7 @@ drive f1-admin-auth
 drive f2-providers
 drive f3-chat
 drive f5-logs
+drive f6-dashboard
 drive f4-keys
 
 if [ "$fail" -ne 0 ]; then
