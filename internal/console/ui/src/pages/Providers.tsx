@@ -15,6 +15,7 @@ import { toast } from "sonner"
 import { api, ApiError, isAbort } from "@/lib/api"
 import type { ProviderView, ConnectionView, ModelView, ModelsPage, ProbeResult } from "@/lib/types"
 import { formatProbeLatency, formatModelCost, formatContext } from "@/lib/format"
+import { probeReason } from "@/lib/probe"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -80,20 +81,6 @@ function InlineError({ message }: { message: string }) {
       {message}
     </div>
   )
-}
-
-/** Maps a probe response (or timeout) to the reason copy from specs/providers.md. */
-function probeReason(res: ProbeResult | null): string {
-  if (!res) return "No response within 30s"
-  if (res.http_status === 401 || res.error_code === "invalid_api_key") return "API key rejected"
-  if (res.http_status === 404 || res.error_code === "not_found") return "Model not found at this provider"
-  if (res.http_status === 429 || res.error_code === "rate_limited") return "Rate limited by provider"
-  if (res.error_code === "no_provider_configured") return "No enabled connection on this provider"
-  if (res.http_status >= 500) return `Upstream error ${res.http_status}`
-  if (res.http_status === 0) {
-    return /30s|timeout|timed out/i.test(res.message) ? "No response within 30s" : res.message || "No response within 30s"
-  }
-  return res.message || "Probe failed"
 }
 
 export interface ProviderPutBody {

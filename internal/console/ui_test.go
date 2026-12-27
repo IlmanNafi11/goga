@@ -110,6 +110,12 @@ func TestUIPageServed(t *testing.T) {
 		"Status", "Time range", "Reset filters", "Request details",
 		"No routing rules yet.", "Create rule", "Create virtual key",
 		"Store this key now. It will not be shown again.", "Allowed IPs",
+		// Routing rules list (Y6, ADR-9 / O19-O24)
+		"Rule identifier", "Target", "Fallbacks", "Created at", "Update",
+		"Probe rule ", "Open actions for ", "Could not load routing rules.",
+		"clients call the rule identifier instead of a model id",
+		"Delete rule ", "will get a \"model not found\" error until they",
+		"Probing rule ", "Probe passed via fallback — ",
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("built JS missing %q", want)
@@ -229,6 +235,9 @@ func TestUIProvidersCapabilities(t *testing.T) {
 		"Adding models is not available yet.",
 		"Probe is available once the model table exists.",
 		"The backend has no model table yet",
+		// Routing rules placeholder shell is gone now that O19-O24 are live.
+		"Routing rules are coming from the backend.",
+		"The backend has no routing-rule endpoint yet.",
 	} {
 		if strings.Contains(js, gone) {
 			t.Errorf("built JS still contains old mock text %q", gone)
