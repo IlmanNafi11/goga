@@ -27,27 +27,38 @@ func count(t *testing.T, db *DB, q string, args ...any) int {
 	return n
 }
 
-// Fresh DB gets the full v4 schema (7 domain tables + schema_migrations)
+// Fresh DB gets the full v5 schema (9 domain tables + schema_migrations)
 // and the pragmas the data design depends on.
 func TestOpenAppliesSchemaV3(t *testing.T) {
 	db := open(t, filepath.Join(t.TempDir(), "goga.db"))
 	defer db.Close()
 
 	tables := count(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`)
-	if tables != 8 {
-		t.Fatalf("tables = %d, want 8", tables)
+	if tables != 10 {
+		t.Fatalf("tables = %d, want 10", tables)
 	}
-	for _, name := range []string{"users", "admins", "api_keys", "providers", "connections", "provider_models", "request_log", "schema_migrations"} {
+	for _, name := range []string{"users", "admins", "api_keys", "providers", "connections", "provider_models", "routing_rules", "routing_rule_hops", "request_log", "schema_migrations"} {
 		if n := count(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, name); n != 1 {
 			t.Errorf("missing table %s", name)
 		}
 	}
-	if v := count(t, db, `SELECT COUNT(*) FROM schema_migrations WHERE version IN (1,2,3,4) AND name != '' AND applied_at LIKE '%Z'`); v != 4 {
-		t.Errorf("schema_migrations v1+v2+v3+v4 rows = %d, want 4", v)
+	if v := count(t, db, `SELECT COUNT(*) FROM schema_migrations WHERE version IN (1,2,3,4,5) AND name != '' AND applied_at LIKE '%Z'`); v != 5 {
+		t.Errorf("schema_migrations v1..v5 rows = %d, want 5", v)
 	}
 	// ADR-8: connections.weight defaults to 10; provider_models exists.
 	if n := count(t, db, `SELECT COUNT(*) FROM pragma_table_info('connections') WHERE name = 'weight'`); n != 1 {
 		t.Errorf("connections.weight missing (ADR-8)")
+	}
+	// ADR-9: routing tables exist and request_log carries the rule columns.
+	for _, name := range []string{"routing_rules", "routing_rule_hops"} {
+		if n := count(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, name); n != 1 {
+			t.Errorf("missing table %s (ADR-9)", name)
+		}
+	}
+	for _, col := range []string{"routing_rule_id", "resolved_model"} {
+		if n := count(t, db, `SELECT COUNT(*) FROM pragma_table_info('request_log') WHERE name = ?`, col); n != 1 {
+			t.Errorf("request_log.%s missing (ADR-9)", col)
+		}
 	}
 	// ADR-6: users carry no IdP identity.
 	if hasSub := count(t, db, `SELECT COUNT(*) FROM pragma_table_info('users') WHERE name = 'auth0_sub'`); hasSub != 0 {
@@ -115,11 +126,11 @@ func TestOpenIdempotent(t *testing.T) {
 
 	db := open(t, path)
 	defer db.Close()
-	if n := count(t, db, `SELECT COUNT(*) FROM schema_migrations`); n != 4 {
-		t.Fatalf("migration rows = %d, want 4 (v1+v2+v3+v4)", n)
+	if n := count(t, db, `SELECT COUNT(*) FROM schema_migrations`); n != 5 {
+		t.Fatalf("migration rows = %d, want 5 (v1..v5)", n)
 	}
-	if n := count(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`); n != 8 {
-		t.Fatalf("tables = %d, want 8", n)
+	if n := count(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`); n != 10 {
+		t.Fatalf("tables = %d, want 10", n)
 	}
 }
 
@@ -130,7 +141,7 @@ func TestBackupBeforeMigrationAndRestore(t *testing.T) {
 	path := filepath.Join(dir, "goga.db")
 	open(t, path).Close()
 
-	// Seed a row and make v4 look pending again (as a v3 database would see it).
+	// Seed a row and make v5 look pending again (as a v4 database would see it).
 	raw, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
@@ -139,7 +150,7 @@ func TestBackupBeforeMigrationAndRestore(t *testing.T) {
 	if _, err := raw.Exec(`INSERT INTO admins(email, created_at, updated_at) VALUES('a@example.com',?,?)`, ts, ts); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := raw.Exec(`DELETE FROM schema_migrations WHERE version = 4`); err != nil {
+	if _, err := raw.Exec(`DELETE FROM schema_migrations WHERE version = 5`); err != nil {
 		t.Fatal(err)
 	}
 	raw.Close()
@@ -147,7 +158,7 @@ func TestBackupBeforeMigrationAndRestore(t *testing.T) {
 	db := open(t, path) // pending schema over existing data -> backup, then idempotent apply
 	db.Close()
 
-	bak := path + ".bak-4"
+	bak := path + ".bak-5"
 	if _, err := os.Stat(bak); err != nil {
 		t.Fatalf("backup file missing: %v", err)
 	}
@@ -253,14 +264,15 @@ func TestMigrateV2toV3(t *testing.T) {
 	if n := count(t, db, `SELECT COUNT(*) FROM users WHERE email = 'dev@example.com'`); n != 1 {
 		t.Errorf("users rows after migration = %d, want 1", n)
 	}
-	if _, err := os.Stat(path + ".bak-4"); err != nil {
-		t.Fatalf("backup .bak-4 missing: %v", err)
+	if _, err := os.Stat(path + ".bak-5"); err != nil {
+		t.Fatalf("backup .bak-5 missing: %v", err)
 	}
 }
 
 // A v3 database (connections without weight, no provider_models) migrates to
-// v4: weight is added with default 10, provider_models is created, and a
-// .bak-4 backup of the pre-migration file is written (ADR-8).
+// v5: weight is added with default 10, provider_models and the routing tables
+// are created, request_log gains the rule columns, and a .bak-5 backup of the
+// pre-migration file is written (ADR-8, ADR-9).
 func TestMigrateV3toV4(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "goga.db")
@@ -303,8 +315,71 @@ func TestMigrateV3toV4(t *testing.T) {
 	if n := count(t, db, `SELECT COUNT(*) FROM connections WHERE api_key_prefix = 'sk-or-v1-RED'`); n != 1 {
 		t.Fatalf("existing connection lost during migration")
 	}
-	if _, err := os.Stat(path + ".bak-4"); err != nil {
-		t.Fatalf("backup .bak-4 missing: %v", err)
+	if _, err := os.Stat(path + ".bak-5"); err != nil {
+		t.Fatalf("backup .bak-5 missing: %v", err)
+	}
+	if n := count(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('routing_rules','routing_rule_hops')`); n != 2 {
+		t.Fatalf("routing tables after migration = %d, want 2", n)
+	}
+	if n := count(t, db, `SELECT COUNT(*) FROM pragma_table_info('request_log') WHERE name IN ('routing_rule_id','resolved_model')`); n != 2 {
+		t.Fatalf("request_log routing columns after migration = %d, want 2", n)
+	}
+}
+
+// A v4 database (8 tables, no routing tables, request_log without routing
+// columns) migrates to v5: routing tables are created, request_log gains its
+// two nullable columns, existing rows keep their values, and a .bak-5 backup
+// is written (ADR-9).
+func TestMigrateV4toV5(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "goga.db")
+
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmts := []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`,
+		`CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE CHECK (email = lower(email)), name TEXT, is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		`CREATE TABLE admins (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE CHECK (email = lower(email)), google_sub TEXT UNIQUE, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		`CREATE TABLE api_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, key_hash TEXT NOT NULL UNIQUE, key_prefix TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked')), expires_at TEXT NOT NULL, revoked_at TEXT, created_at TEXT NOT NULL, CHECK ((status = 'active') = (revoked_at IS NULL)))`,
+		`CREATE TABLE providers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE, base_url TEXT NOT NULL CHECK (base_url LIKE 'https://%' OR base_url LIKE 'http://localhost:%'), enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		`CREATE TABLE connections (id INTEGER PRIMARY KEY AUTOINCREMENT, provider_id INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE, secret_enc BLOB NOT NULL, secret_fingerprint TEXT NOT NULL, api_key_prefix TEXT NOT NULL CHECK (length(api_key_prefix) <= 16), enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)), weight INTEGER NOT NULL DEFAULT 10 CHECK (weight BETWEEN 1 AND 100), created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (provider_id, secret_fingerprint))`,
+		`CREATE TABLE provider_models (id INTEGER PRIMARY KEY AUTOINCREMENT, provider_id INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE, model TEXT NOT NULL COLLATE NOCASE CHECK (length(model) BETWEEN 1 AND 200), context_tokens INTEGER, input_cost_usd INTEGER, output_cost_usd INTEGER, cache_read_usd INTEGER, cache_write_usd INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (provider_id, model))`,
+		`CREATE TABLE request_log (request_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, api_key_id INTEGER NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE, provider_id INTEGER, connection_id INTEGER, endpoint TEXT NOT NULL, model TEXT NOT NULL, status INTEGER NOT NULL CHECK (status BETWEEN 200 AND 599), error_code TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 1 CHECK (attempts BETWEEN 1 AND 3), prompt_tokens INTEGER, completion_tokens INTEGER, latency_ms INTEGER NOT NULL CHECK (latency_ms >= 0), user_agent TEXT, started_at TEXT NOT NULL, CHECK (status = 200 OR error_code <> ''), CHECK (connection_id IS NULL OR provider_id IS NOT NULL))`,
+		`INSERT INTO schema_migrations(version,name,applied_at) VALUES (1,'v1-initial','2026-12-21T00:00:00Z'), (2,'v2-admin-local-auth','2026-12-21T00:00:00Z'), (3,'v3-google-signin','2026-12-26T00:00:00Z'), (4,'v4-provider-models-weight','2026-12-26T00:00:00Z')`,
+		`INSERT INTO users(email,name,is_active,created_at,updated_at) VALUES ('dev@example.com','Dev',1,'2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`,
+		`INSERT INTO api_keys(user_id,key_hash,key_prefix,status,expires_at,revoked_at,created_at) VALUES (1,'` + strings.Repeat("a", 64) + `','sk-goga-7Qm2','active','2027-12-31T00:00:00Z',NULL,'2026-12-21T00:00:00Z')`,
+		`INSERT INTO request_log(request_id,user_id,api_key_id,provider_id,connection_id,endpoint,model,status,error_code,attempts,prompt_tokens,completion_tokens,latency_ms,user_agent,started_at) VALUES ('req_OLD',1,1,1,1,'/v1/chat/completions','gpt-4o',200,'',1,8,2,412,NULL,'2026-12-21T09:00:00.000Z')`,
+	}
+	for _, s := range stmts {
+		if _, err := raw.Exec(s); err != nil {
+			t.Fatalf("build v4 db: %v", err)
+		}
+	}
+	raw.Close()
+
+	db := open(t, path)
+	defer db.Close()
+
+	if n := count(t, db, `SELECT COUNT(*) FROM schema_migrations WHERE version = 5`); n != 1 {
+		t.Fatalf("schema_migrations v5 = %d, want 1", n)
+	}
+	for _, name := range []string{"routing_rules", "routing_rule_hops"} {
+		if n := count(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name = ?`, name); n != 1 {
+			t.Errorf("table %s missing after v4->v5 migration", name)
+		}
+	}
+	for _, col := range []string{"routing_rule_id", "resolved_model"} {
+		if n := count(t, db, `SELECT COUNT(*) FROM pragma_table_info('request_log') WHERE name = ?`, col); n != 1 {
+			t.Errorf("request_log.%s missing after v4->v5 migration", col)
+		}
+	}
+	if n := count(t, db, `SELECT COUNT(*) FROM request_log WHERE request_id = 'req_OLD' AND routing_rule_id IS NULL AND resolved_model IS NULL`); n != 1 {
+		t.Errorf("existing request_log row not preserved with NULL routing columns")
+	}
+	if _, err := os.Stat(path + ".bak-5"); err != nil {
+		t.Fatalf("backup .bak-5 missing: %v", err)
 	}
 }
 

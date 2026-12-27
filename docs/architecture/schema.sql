@@ -1,7 +1,8 @@
--- Goga schema v4 — 2026-12-26 (ADR-8: provider_models, connections.weight; tambahan dari v3 ADR-7).
+-- Goga schema v5 — 2026-12-27 (ADR-9: routing_rules, routing_rule_hops; tambahan dari v4 ADR-8).
 -- Sumber kebenaran bentuk: docs/architecture/data.md.
--- Owner: Access = users, api_keys, admins; Provider Registry = providers, connections, provider_models;
--- Usage Log = request_log. platform membaca tabel schema_migrations; tidak ada yang lain menulisnya.
+-- Owner: Access = users, api_keys, admins; Provider Registry = providers, connections, provider_models,
+-- routing_rules, routing_rule_hops; Usage Log = request_log. platform membaca tabel
+-- schema_migrations; tidak ada yang lain menulisnya.
 -- Semua timestamp TEXT RFC3339 UTC berakhiran 'Z' (millisecond untuk started_at).
 -- platform memasang: journal_mode=WAL, busy_timeout=5000, foreign_keys=ON, synchronous=NORMAL.
 
@@ -83,6 +84,28 @@ CREATE TABLE IF NOT EXISTS provider_models (
   UNIQUE (provider_id, model)
 );
 
+-- Routing rule (ADR-9): alias client-facing `identifier` yang dipakai client di field model.
+-- Target = hop position 0, fallback = hop position 1..N berurutan. Diisi manual oleh admin.
+CREATE TABLE IF NOT EXISTS routing_rules (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  identifier TEXT    NOT NULL UNIQUE COLLATE NOCASE CHECK (length(identifier) BETWEEN 1 AND 48 AND identifier = lower(identifier)), -- regex [a-z0-9][a-z0-9.-]{0,47} ditegakkan di Go (ErrValidation)
+  created_at TEXT    NOT NULL,
+  updated_at TEXT    NOT NULL
+);
+
+-- Hop milik satu routing rule (ADR-9). provider_id sengaja TANPA FK ke providers: menghapus
+-- provider tidak boleh menghapus target/fallback rule; hop dengan provider/model hilang dianggap
+-- gagal saat resolusi dan proxy lanjut ke hop berikutnya. Validasi provider+model ada di Go saat tulis.
+CREATE TABLE IF NOT EXISTS routing_rule_hops (
+  rule_id    INTEGER NOT NULL REFERENCES routing_rules(id) ON DELETE CASCADE,
+  position   INTEGER NOT NULL CHECK (position >= 0), -- 0 = target, 1..N = fallback urut
+  provider_id INTEGER NOT NULL,
+  model      TEXT    NOT NULL COLLATE NOCASE CHECK (length(model) BETWEEN 1 AND 200),
+  created_at TEXT    NOT NULL,
+  updated_at TEXT    NOT NULL,
+  PRIMARY KEY (rule_id, position)
+);
+
 CREATE TABLE IF NOT EXISTS request_log (
   request_id        TEXT PRIMARY KEY,           -- 'req_' + ULID; idempotensi UsageLog.Submit
   user_id            INTEGER NOT NULL REFERENCES users(id)    ON DELETE CASCADE, -- purge data pribadi
@@ -99,6 +122,8 @@ CREATE TABLE IF NOT EXISTS request_log (
   latency_ms        INTEGER NOT NULL CHECK (latency_ms >= 0),
   user_agent        TEXT,                       -- NULL: client tidak mengirim User-Agent
   started_at        TEXT    NOT NULL,
+  routing_rule_id   INTEGER,                    -- NULL: tanpa routing rule; terisi saat model cocok dengan routing_rules.identifier (ADR-9)
+  resolved_model    TEXT,                       -- NULL: tidak ada hop yang menjawab; selain itu model provider konkret yang menjawab (ADR-9)
   CHECK (status = 200 OR error_code <> ''),  -- non-200 wajib punya error_code; 200 boleh ber-error_code hanya untuk error mid-stream SSE
   CHECK (connection_id IS NULL OR provider_id IS NOT NULL)
 );
