@@ -227,3 +227,12 @@ export function formatExpiry(iso: string | null | undefined, now: number = Date.
   const hours = Math.max(1, Math.floor(diff / 3_600_000))
   return { text: dateText, caption: `In ${hours}h`, expired: false }
 }
+
+/** Hostname of a base URL, or the raw string when it cannot be parsed. */
+export function hostOf(baseURL: string): string {
+  try {
+    return new URL(baseURL).host
+  } catch {
+    return baseURL
+  }
+}

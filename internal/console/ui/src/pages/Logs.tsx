@@ -13,6 +13,8 @@ import {
   type LogRange,
 } from "@/lib/format"
 import type { LogRow, LogsSummary } from "@/lib/types"
+import { rowTokens, type LogsPage } from "@/lib/logs"
+import { PAGE_SIZE } from "@/lib/constants"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -41,11 +43,6 @@ import { Pagination } from "@/components/ui/pagination"
 
 type StatusChoice = "all" | "success" | "error"
 
-interface LogsPage {
-  rows: LogRow[]
-  next_cursor: string | null
-}
-
 const RANGE_OPTIONS: { value: LogRange; label: string }[] = [
   { value: "1h", label: "Last hour" },
   { value: "24h", label: "Last 24 hours" },
@@ -65,11 +62,6 @@ const TABLE_GRID =
   "grid-cols-[116px_116px_minmax(200px,1.4fr)_80px_80px_120px_104px]"
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
-
-function rowTokens(r: LogRow): number | null {
-  if (r.prompt_tokens === null && r.completion_tokens === null) return null
-  return (r.prompt_tokens ?? 0) + (r.completion_tokens ?? 0)
-}
 
 function rowKey(r: LogRow): string {
   if (r.virtual_key_name) return r.virtual_key_name
@@ -219,7 +211,7 @@ export function Logs() {
   const [loading, setLoading] = React.useState(true)
   const [error, setError] = React.useState(false)
   const [page, setPage] = React.useState(1)
-  const [pageSize, setPageSize] = React.useState(10)
+  const [pageSize, setPageSize] = React.useState(PAGE_SIZE)
   const [hasNext, setHasNext] = React.useState(false)
   const [pageLoading, setPageLoading] = React.useState(false)
   const [detail, setDetail] = React.useState<LogRow | null>(null)
@@ -255,9 +247,15 @@ export function Logs() {
     setCustomTo("")
   }
 
+  // Compute the selected time window once per render/filter change instead
+  // of recomputing `new Date()` on every cursor or summary request.
+  const win = React.useMemo(
+    () => queryWindow(rangeParam, fromParam, toParam),
+    [rangeParam, fromParam, toParam],
+  )
+
   const buildQuery = React.useCallback(
     (cursor: string | null, size: number): URLSearchParams | null => {
-      const win = queryWindow(rangeParam, fromParam, toParam)
       if (!win) return null
       const qs = new URLSearchParams({
         limit: String(size),
@@ -270,17 +268,16 @@ export function Logs() {
       if (cursor) qs.set("cursor", cursor)
       return qs
     },
-    [rangeParam, fromParam, toParam, statusParam],
+    [win, statusParam],
   )
 
   const summaryQuery = React.useCallback((): URLSearchParams | null => {
-    const win = queryWindow(rangeParam, fromParam, toParam)
     if (!win) return null
     return new URLSearchParams({
       from: win.from.toISOString(),
       to: win.to.toISOString(),
     })
-  }, [rangeParam, fromParam, toParam])
+  }, [win])
 
   const loadSummary = React.useCallback(async () => {
     const qs = summaryQuery()

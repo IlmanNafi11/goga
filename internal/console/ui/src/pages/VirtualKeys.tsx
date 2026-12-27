@@ -13,6 +13,8 @@ import type {
 } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
+import { InlineError } from "@/components/ui/inline-error"
+import { PAGE_SIZE } from "@/lib/constants"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
@@ -49,7 +51,6 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 
-const PAGE_SIZE = 10
 
 const TABLE_GRID =
   "grid-cols-[minmax(180px,1.1fr)_130px_130px_minmax(220px,1.4fr)_minmax(200px,1.2fr)_110px_72px]"
@@ -63,18 +64,6 @@ function scopeTitle(v: VirtualKeyView): string {
   if (providers.length > 0) parts.push(`Providers: ${providers.join("; ")}`)
   if (rules.length > 0) parts.push(`Rules: ${rules.join(", ")}`)
   return parts.join(" · ")
-}
-
-function InlineError({ message }: { message: string }) {
-  if (!message) return null
-  return (
-    <div
-      role="alert"
-      className="rounded-[var(--radius-md)] bg-[var(--color-destructive-muted)] px-3 py-2 text-sm text-[var(--color-destructive-muted-foreground)]"
-    >
-      {message}
-    </div>
-  )
 }
 
 /** One-time secret block shown right after a virtual key is created. */

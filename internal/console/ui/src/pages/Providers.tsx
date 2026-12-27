@@ -12,12 +12,14 @@ import {
   CheckCircle2,
 } from "lucide-react"
 import { toast } from "sonner"
-import { api, ApiError, isAbort } from "@/lib/api"
+import { api, ApiError } from "@/lib/api"
 import type { ProviderView, ConnectionView, ModelView, ModelsPage, ProbeResult } from "@/lib/types"
-import { formatProbeLatency, formatModelCost, formatContext } from "@/lib/format"
-import { probeReason } from "@/lib/probe"
+import { formatProbeLatency, formatModelCost, formatContext, hostOf } from "@/lib/format"
+import { probeReason, useProbe } from "@/lib/probe"
+import { PAGE_SIZE } from "@/lib/constants"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
+import { InlineError } from "@/components/ui/inline-error"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Switch } from "@/components/ui/switch"
@@ -51,16 +53,7 @@ import {
 } from "@/components/ui/dropdown-menu"
 
 const WEIGHT_ERROR = "Weight must be a whole number from 1 to 100."
-const PAGE_SIZE = 10
 const PROVIDER_DISABLED_HINT = "Provider disabled — all keys are skipped."
-
-function hostOf(baseURL: string): string {
-  try {
-    return new URL(baseURL).host
-  } catch {
-    return baseURL
-  }
-}
 
 /** Validates a weight input: whole number 1..100. Returns null when invalid. */
 function parseWeight(raw: string): number | null {
@@ -69,18 +62,6 @@ function parseWeight(raw: string): number | null {
   const n = Number(t)
   if (!Number.isInteger(n) || n < 1 || n > 100) return null
   return n
-}
-
-function InlineError({ message }: { message: string }) {
-  if (!message) return null
-  return (
-    <div
-      role="alert"
-      className="rounded-[var(--radius-md)] bg-[var(--color-destructive-muted)] px-3 py-2 text-sm text-[var(--color-destructive-muted-foreground)]"
-    >
-      {message}
-    </div>
-  )
 }
 
 export interface ProviderPutBody {
@@ -132,7 +113,7 @@ export function Providers() {
   const [editingModel, setEditingModel] = React.useState<ModelView | null>(null)
   const [deleteModelTarget, setDeleteModelTarget] = React.useState<ModelView | null>(null)
 
-  const [probing, setProbing] = React.useState<Record<string, boolean>>({})
+  const { probing, runProbe: runProbeRequest } = useProbe()
 
   const load = React.useCallback(async () => {
     setLoading(true)
@@ -283,58 +264,32 @@ export function Providers() {
     }
   }
 
-  const runProbe = async (p: ProviderView, m: ModelView) => {
-    const key = `${p.id}:${m.id}`
-    if (probing[key]) return
-    setProbing((s) => ({ ...s, [key]: true }))
-    const ctrl = new AbortController()
-    const timer = window.setTimeout(() => ctrl.abort(), 30_000)
-    const loadingTimer = window.setTimeout(() => {
-      toast.loading(`Probing ${m.model}…`, {
-        id: `probe-${key}`,
-        description: "Waiting for the first token (max 30 s)",
-      })
-    }, 600)
-    try {
-      const res = await api<ProbeResult>(`/providers/${p.id}/probe`, {
-        method: "POST",
-        body: { model: m.model },
-        signal: ctrl.signal,
-      })
-      window.clearTimeout(loadingTimer)
-      toast.dismiss(`probe-${key}`)
-      if (res.ok) {
-        toast.success(`Probe passed — ${m.model}`, {
-          description: `TTFT ${Math.round(res.ttft_ms)} ms · Latency ${formatProbeLatency(res.latency_ms)} · OK`,
-          duration: 4000,
-        })
-      } else {
-        toast.error(`Probe failed — ${m.model}`, {
-          description: `${probeReason(res)}. Check the base URL and retry.`,
-          duration: 8000,
-        })
-      }
-    } catch (e) {
-      window.clearTimeout(loadingTimer)
-      toast.dismiss(`probe-${key}`)
-      const reason = isAbort(e)
-        ? "No response within 30s"
-        : e instanceof ApiError
-          ? e.message
-          : "No response within 30s"
-      toast.error(`Probe failed — ${m.model}`, {
-        description: `${reason}. Check the base URL and retry.`,
-        duration: 8000,
-      })
-    } finally {
-      window.clearTimeout(timer)
-      setProbing((s) => {
-        const next = { ...s }
-        delete next[key]
-        return next
-      })
-    }
-  }
+  const runProbe = (p: ProviderView, m: ModelView) =>
+    runProbeRequest<ProbeResult>({
+      key: `${p.id}:${m.id}`,
+      loadingTitle: `Probing ${m.model}…`,
+      loadingDescription: "Waiting for the first token (max 30 s)",
+      timeoutMs: 30_000,
+      request: (signal) =>
+        api<ProbeResult>(`/providers/${p.id}/probe`, {
+          method: "POST",
+          body: { model: m.model },
+          signal,
+        }),
+      onResult: (res) =>
+        res.ok
+          ? {
+              title: `Probe passed — ${m.model}`,
+              description: `TTFT ${Math.round(res.ttft_ms)} ms · Latency ${formatProbeLatency(res.latency_ms)} · OK`,
+            }
+          : {
+              kind: "error",
+              title: `Probe failed — ${m.model}`,
+              description: `${probeReason(res)}. Check the base URL and retry.`,
+            },
+      errorTitle: `Probe failed — ${m.model}`,
+      errorDescription: (reason) => `${reason}. Check the base URL and retry.`,
+    })
 
   const filteredProviders = React.useMemo(() => {
     const q = filter.trim().toLowerCase()

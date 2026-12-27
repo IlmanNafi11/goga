@@ -21,16 +21,8 @@ import { Pagination } from "@/components/ui/pagination"
 import { StatCard } from "@/components/ui/stat-card"
 import { EmptyState } from "@/components/ui/empty-state"
 import type { DashboardMetrics, LogRow, LogsSummary } from "@/lib/types"
-
-interface LogsPage {
-  rows: LogRow[]
-  next_cursor: string | null
-}
-
-function rowTokens(r: LogRow): number | null {
-  if (r.prompt_tokens === null && r.completion_tokens === null) return null
-  return (r.prompt_tokens ?? 0) + (r.completion_tokens ?? 0)
-}
+import { rowTokens, type LogsPage } from "@/lib/logs"
+import { PAGE_SIZE } from "@/lib/constants"
 
 const TABLE_GRID =
   "grid-cols-[116px_124px_minmax(180px,1fr)_76px_72px_116px_132px_minmax(120px,1fr)]"
@@ -189,7 +181,7 @@ export function Dashboard() {
   const [tableLoading, setTableLoading] = React.useState(true)
   const [tableError, setTableError] = React.useState(false)
   const [page, setPage] = React.useState(1)
-  const [pageSize, setPageSize] = React.useState(10)
+  const [pageSize, setPageSize] = React.useState(PAGE_SIZE)
   const [pageLoading, setPageLoading] = React.useState(false)
   const [total, setTotal] = React.useState<number | null>(null)
   const [hasNext, setHasNext] = React.useState(false)

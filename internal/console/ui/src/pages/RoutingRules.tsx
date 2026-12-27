@@ -10,10 +10,12 @@ import type {
   RoutingRulesPage,
   RuleProbeResult,
 } from "@/lib/types"
-import { formatProbeLatency, formatTime } from "@/lib/format"
-import { hopProbeReason, probeReason, ruleProbeToastCopy } from "@/lib/probe"
+import { formatProbeLatency, formatTime, hostOf } from "@/lib/format"
+import { probeReason, ruleProbeToastCopy, useProbe } from "@/lib/probe"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
+import { InlineError } from "@/components/ui/inline-error"
+import { PAGE_SIZE } from "@/lib/constants"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -45,7 +47,6 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
 
-const PAGE_SIZE = 10
 
 /** "provider / model" label with a missing provider shown as "-". */
 function hopLabel(hop: { provider_name: string; provider_id: number; provider_missing?: boolean; model: string }): string {
@@ -88,7 +89,7 @@ export function RoutingRules() {
   const [deleteTarget, setDeleteTarget] = React.useState<RoutingRuleView | null>(null)
   const [deleting, setDeleting] = React.useState(false)
   const [deleteError, setDeleteError] = React.useState("")
-  const [probing, setProbing] = React.useState<Record<number, boolean>>({})
+  const { probing, runProbe: runProbeRequest } = useProbe()
 
   const load = React.useCallback(async (wantPage: number, wantSize: number) => {
     setLoading(true)
@@ -122,55 +123,37 @@ export function RoutingRules() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page, pageSize])
 
-  const runProbe = async (rule: RoutingRuleView) => {
-    if (probing[rule.id]) return
-    setProbing((s) => ({ ...s, [rule.id]: true }))
-    const toastId = `rule-probe-${rule.id}`
-    const ctrl = new AbortController()
+  const runProbe = (rule: RoutingRuleView) => {
     // 30 s per hop (1 target + fallbacks).
     const hopCount = 1 + (rule.fallbacks?.length ?? 0)
-    const timer = window.setTimeout(() => ctrl.abort(), 30_000 * hopCount)
-    const loadingTimer = window.setTimeout(() => {
-      toast.loading(`Probing rule ${rule.identifier}…`, {
-        id: toastId,
-        description: "Waiting for the first token (max 30 s per hop)",
-      })
-    }, 600)
-    try {
-      const res = await api<RuleProbeResult>(`/routing-rules/${rule.id}/probe`, {
-        method: "POST",
-        signal: ctrl.signal,
-      })
-      window.clearTimeout(loadingTimer)
-      toast.dismiss(toastId)
-      const copy = ruleProbeToastCopy(res)
-      if (copy.kind === "success") {
-        toast.success(copy.title, { description: copy.description, duration: 4000 })
-      } else if (copy.kind === "warning") {
-        toast.warning(copy.title, { description: copy.description, duration: 6000 })
-      } else {
-        toast.error(copy.title, { description: copy.description, duration: 8000 })
-      }
-    } catch (e) {
-      window.clearTimeout(loadingTimer)
-      toast.dismiss(toastId)
-      const reason = isAbort(e)
-        ? "No response within 30s"
-        : e instanceof ApiError
-          ? hopProbeReason({ http_status: e.status, error_code: e.code, message: e.message })
-          : "No response within 30s"
-      toast.error(`Probe failed — ${rule.identifier}`, {
-        description: `${reason}. Check the rule and retry.`,
-        duration: 8000,
-      })
-    } finally {
-      window.clearTimeout(timer)
-      setProbing((s) => {
-        const next = { ...s }
-        delete next[rule.id]
-        return next
-      })
-    }
+    return runProbeRequest<RuleProbeResult>({
+      key: String(rule.id),
+      toastId: `rule-probe-${rule.id}`,
+      loadingTitle: `Probing rule ${rule.identifier}…`,
+      loadingDescription: "Waiting for the first token (max 30 s per hop)",
+      timeoutMs: 30_000 * hopCount,
+      request: (signal) =>
+        api<RuleProbeResult>(`/routing-rules/${rule.id}/probe`, {
+          method: "POST",
+          signal,
+        }),
+      onResult: (res) => {
+        const copy = ruleProbeToastCopy(res)
+        return {
+          kind: copy.kind,
+          title: copy.title,
+          description: copy.description,
+        }
+      },
+      errorTitle: `Probe failed — ${rule.identifier}`,
+      errorDescription: (reason) => `${reason}. Check the rule and retry.`,
+      reasonFromError: (e) =>
+        isAbort(e)
+          ? "No response within 30s"
+          : e instanceof ApiError
+            ? probeReason({ http_status: e.status, error_code: e.code, message: e.message })
+            : "No response within 30s",
+    })
   }
 
   const deleteRule = async (rule: RoutingRuleView) => {
@@ -507,11 +490,8 @@ export function RoutingRules() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           {deleteError && (
-            <div
-              role="alert"
-              className="mx-6 rounded-[var(--radius-md)] bg-[var(--color-destructive-muted)] px-3 py-2 text-sm text-[var(--color-destructive-muted-foreground)]"
-            >
-              {deleteError}
+            <div className="px-6">
+              <InlineError message={deleteError} />
             </div>
           )}
           <AlertDialogFooter>
@@ -549,14 +529,6 @@ function providerLabel(p: ProviderView): string {
   return p.name
 }
 
-function providerHint(p: ProviderView): string {
-  try {
-    return new URL(p.base_url).host
-  } catch {
-    return p.base_url
-  }
-}
-
 /**
  * Create / Edit routing rule dialog (R2/R3, ADR-9): identifier + single
  * target + ordered fallbacks, provider/model comboboxes (O7/O14), per-hop
@@ -589,7 +561,7 @@ function RoutingRuleDialog({
   const [targetModelError, setTargetModelError] = React.useState("")
   const [bannerError, setBannerError] = React.useState("")
   const [saving, setSaving] = React.useState(false)
-  const [probing, setProbing] = React.useState<Record<string, boolean>>({})
+  const { probing, runProbe: runProbeRequest } = useProbe()
   const [dragging, setDragging] = React.useState<number | null>(null)
   const [announcement, setAnnouncement] = React.useState("")
 
@@ -641,7 +613,6 @@ function RoutingRuleDialog({
     setFallbackErrors({})
     setAnnouncement("")
     setSaving(false)
-    setProbing({})
   }, [open, rule])
 
   // Ensure model lists for every provider referenced by the form are loaded.
@@ -660,7 +631,7 @@ function RoutingRuleDialog({
   }, [open, target.providerId, fallbacks, modelsByProvider, modelsLoading, loadModelsFor])
 
   const providerOptions = React.useMemo(
-    () => providers.map((p) => ({ value: String(p.id), label: providerLabel(p), hint: providerHint(p) })),
+    () => providers.map((p) => ({ value: String(p.id), label: providerLabel(p), hint: hostOf(p.base_url) })),
     [providers],
   )
 
@@ -762,57 +733,34 @@ function RoutingRuleDialog({
   }, [target, fallbacks])
 
   // Single-hop probe via O18 (used by target and each fallback row).
-  const probeHop = async (hop: HopDraft, key: string, label: string) => {
-    if (!hop.providerId || !hop.model || probing[key]) return
-    setProbing((s) => ({ ...s, [key]: true }))
-    const toastId = `hop-probe-${key}`
-    const ctrl = new AbortController()
-    const timer = window.setTimeout(() => ctrl.abort(), 30_000)
-    const loadingTimer = window.setTimeout(() => {
-      toast.loading(`Probing ${label}…`, {
-        id: toastId,
-        description: "Waiting for the first token (max 30 s)",
-      })
-    }, 600)
-    try {
-      const res = await api<ProbeResult>(`/providers/${hop.providerId}/probe`, {
-        method: "POST",
-        body: { model: hop.model },
-        signal: ctrl.signal,
-      })
-      window.clearTimeout(loadingTimer)
-      toast.dismiss(toastId)
-      if (res.ok) {
-        toast.success(`Probe passed — ${hop.model}`, {
-          description: `TTFT ${Math.round(res.ttft_ms)} ms · Latency ${formatProbeLatency(res.latency_ms)} · OK`,
-          duration: 4000,
-        })
-      } else {
-        toast.error(`Probe failed — ${hop.model}`, {
-          description: `${probeReason(res)}. Check the provider and model.`,
-          duration: 8000,
-        })
-      }
-    } catch (e) {
-      window.clearTimeout(loadingTimer)
-      toast.dismiss(toastId)
-      const reason = isAbort(e)
-        ? "No response within 30s"
-        : e instanceof ApiError
-          ? e.message
-          : "No response within 30s"
-      toast.error(`Probe failed — ${hop.model}`, {
-        description: `${reason}. Check the provider and model.`,
-        duration: 8000,
-      })
-    } finally {
-      window.clearTimeout(timer)
-      setProbing((s) => {
-        const next = { ...s }
-        delete next[key]
-        return next
-      })
-    }
+  const probeHop = (hop: HopDraft, key: string, label: string) => {
+    if (!hop.providerId || !hop.model) return
+    return runProbeRequest<ProbeResult>({
+      key,
+      toastId: `hop-probe-${key}`,
+      loadingTitle: `Probing ${label}…`,
+      loadingDescription: "Waiting for the first token (max 30 s)",
+      timeoutMs: 30_000,
+      request: (signal) =>
+        api<ProbeResult>(`/providers/${hop.providerId}/probe`, {
+          method: "POST",
+          body: { model: hop.model },
+          signal,
+        }),
+      onResult: (res) =>
+        res.ok
+          ? {
+              title: `Probe passed — ${hop.model}`,
+              description: `TTFT ${Math.round(res.ttft_ms)} ms · Latency ${formatProbeLatency(res.latency_ms)} · OK`,
+            }
+          : {
+              kind: "error",
+              title: `Probe failed — ${hop.model}`,
+              description: `${probeReason(res)}. Check the provider and model.`,
+            },
+      errorTitle: `Probe failed — ${hop.model}`,
+      errorDescription: (reason) => `${reason}. Check the provider and model.`,
+    })
   }
 
   const validate = (): boolean => {
