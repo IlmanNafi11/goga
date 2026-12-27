@@ -99,13 +99,13 @@ Checklist dari [plan.md §Routing v6](plan.md) dan ADR-10. Unit maju hanya bila 
 
 Checklist dari [plan.md §Routing v7](plan.md) dan ADR-11. Unit maju hanya bila proof command exit 0; satu unit = satu commit.
 
-- [ ] D-V7-0 ADR-11 + schema v7 + contracts O4/O8/O12/O32 + data-check + domain/building-blocks/fitness + flow-log-read-path.svg + ui-system Dashboard & Logs (design)
-- [ ] DA1 — schema v7 + migrasi v6→v7 (`request_log.client_ip`, `request_log.ttft_ms`) (M, none)
-- [ ] DA2 — Usage Log enrichment columns + SummaryWindow (p95, split) + Count (M, DA1)
-- [ ] DA3 — Proxy client IP + TTFT + user agent di LogEvent (M, DA2)
-- [ ] DA4 — Console enrichment nama saat baca + O12 field baru + O32 `/admin/api/logs/summary` (M, DA2)
-- [ ] DA5 — UI shared components (StatCard, StatusBadge, EmptyState) + format helpers + types (M, DA4)
-- [ ] DA6 — UI Dashboard rebuild sesuai Straye (L, DA5)
-- [ ] DA7 — UI Logs rebuild sesuai Straye (L, DA5)
-- [ ] DA8 — e2e + harness + docs final (M, DA4, DA6, DA7)
-- [ ] **CP-DA** — final gate: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`
+- [x] D-V7-0 ADR-11 + schema v7 + contracts O4/O8/O12/O32 + data-check + domain/building-blocks/fitness + flow-log-read-path.svg + ui-system Dashboard & Logs (design)
+- [x] DA1 — schema v7 + migrasi v6→v7 (`request_log.client_ip`, `request_log.ttft_ms`) (M, none)
+- [x] DA2 — Usage Log enrichment columns + SummaryWindow (p95, split) + Count (M, DA1)
+- [x] DA3 — Proxy client IP + TTFT + user agent di LogEvent (M, DA2)
+- [x] DA4 — Console enrichment nama saat baca + O12 field baru + O32 `/admin/api/logs/summary` (M, DA2)
+- [x] DA5 — UI shared components (StatCard, StatusBadge, EmptyState) + format helpers + types (M, DA4)
+- [x] DA6 — UI Dashboard rebuild sesuai Straye (L, DA5)
+- [x] DA7 — UI Logs rebuild sesuai Straye (L, DA5)
+- [x] DA8 — e2e + harness + docs final (M, DA4, DA6, DA7)
+- [x] **CP-DA** — final gate: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`

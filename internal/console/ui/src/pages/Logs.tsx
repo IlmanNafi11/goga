@@ -331,14 +331,11 @@ export function Logs() {
   }, [fetchPage, loadSummary, pageSize])
 
   React.useEffect(() => {
+    // Any filter change (which re-runs loadFirst) closes an open detail sheet:
+    // its row may no longer be in the result set.
+    setDetail(null)
     void loadFirst()
-    setDetail(null)
   }, [loadFirst])
-
-  // A filter change while a detail sheet is open closes it (its row may be gone).
-  React.useEffect(() => {
-    setDetail(null)
-  }, [statusParam, rangeParam, fromParam, toParam])
 
   const goToPage = async (next: number) => {
     if (next < 1) return

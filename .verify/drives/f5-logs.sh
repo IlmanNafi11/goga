@@ -102,4 +102,31 @@ code="$(curl -s -o "$EV/no-session.json" -w '%{http_code}' "${V_URL}/admin/api/l
 v_check "logs without session -> 401" 401 "$code"
 v_check "logs no-session code" unauthorized_admin "$(jq -r .error.code "$EV/no-session.json")"
 
+# Enrichment (ADR-11): the F3 success row carries the peer client IP, a
+# non-negative TTFT, and display names resolved at read time.
+v_api GET '/logs?limit=50' >"$EV/enriched.json"
+v_check "success row has client_ip" 127.0.0.1 "$(printf '%s' "$okrow" | jq -r .client_ip)"
+v_check "success row has provider_name" stub "$(jq -r '[.rows[] | select(.request_id == "harness-failover-2")][0].provider_name' "$EV/enriched.json")"
+v_check "success row has virtual_key_name" key "$(jq -r '[.rows[] | select(.request_id == "harness-failover-2")][0].virtual_key_name' "$EV/enriched.json")"
+v_check "success row has rule_identifier key" true "$(jq '[.rows[] | select(.request_id == "harness-failover-2")][0] | has("rule_identifier")' "$EV/enriched.json")"
+v_check "success row ttft_ms is a non-negative number" true "$(jq '[.rows[] | select(.request_id == "harness-failover-2")][0].ttft_ms | (type == "number" and . >= 0)' "$EV/enriched.json")"
+v_check "success row user_agent recorded" true "$(jq '[.rows[] | select(.request_id == "harness-failover-2")][0].user_agent | (type == "string" and length > 0)' "$EV/enriched.json")"
+
+# O32 log summary: default window, a narrow window, bad timestamps and 401.
+code="$(v_api_code GET '/logs/summary' "$EV/summary-default.json")"
+v_check "O32 default -> 200" 200 "$code"
+v_check "O32 default counts the F3 rows" true "$(jq '.total_requests >= 1' "$EV/summary-default.json")"
+code="$(v_api_code GET '/logs/summary?from=2000-01-01T00:00:00Z&to=2000-01-02T00:00:00Z' "$EV/summary-past.json")"
+v_check "O32 narrow past window -> 200" 200 "$code"
+v_check "O32 narrow past window is empty" 0 "$(jq -r '.total_requests' "$EV/summary-past.json")"
+code="$(v_api_code GET '/logs/summary?from=yesterday' "$EV/summary-bad.json")"
+v_check "O32 bad from -> 422" 422 "$code"
+v_check "O32 bad from code" validation_failed "$(jq -r .error.code "$EV/summary-bad.json")"
+code="$(v_api_code GET '/logs/summary?from=2030-01-01T00:00:00Z&to=2020-01-01T00:00:00Z' "$EV/summary-inverted.json")"
+v_check "O32 from after to -> 422" 422 "$code"
+v_check "O32 from after to code" validation_failed "$(jq -r .error.code "$EV/summary-inverted.json")"
+code="$(curl -s -o "$EV/summary-no-session.json" -w '%{http_code}' "${V_URL}/admin/api/logs/summary")"
+v_check "O32 without session -> 401" 401 "$code"
+v_check "O32 no-session code" unauthorized_admin "$(jq -r .error.code "$EV/summary-no-session.json")"
+
 v_finish
