@@ -717,3 +717,268 @@ Aturan urutan: satu unit maju hanya bila check-nya hijau; check merah menghentik
 | DA6 Dashboard rebuild | L | DA5 | `go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
 | DA7 Logs rebuild | L | DA5 | `go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
 | DA8 e2e + harness + docs final | M | DA4, DA6, DA7 | `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` |
+
+## Routing v8 (2026-12-27) — Remediasi seluruh temuan audit codebase
+
+Restated request: seluruh temuan audit (kritis, tinggi, sedang, ringan) ditutup dengan perubahan yang dibuktikan check otomatis, dan repo tetap hijau di setiap unit. Nomor temuan merujuk laporan audit sesi (bagian 1.1–6).
+
+Primary skill: `se-test-first` (setiap unit dimulai dari check yang merah tanpa perubahan), lalu `se-implement-in-slices`. Tidak ada perubahan kontrak publik `/v1` atau skema DB, sehingga `se-write-spec`/`se-deprecate-and-migrate` tidak terpicu. Perubahan pesan error console tidak mengubah bentuk amplop (`code`, `type`, `status` tetap), hanya isi `message`.
+
+Pendekatan: urutkan risiko lebih dulu — database/keamanan data → kebenaran proxy → kebocoran memori → N+1 → dead code → DRY/refactor UI → docs/gate final. Setiap unit = satu commit; check merah menghentikan urutan (tidak dicatat lalu dilewati). Checkpoint menjalankan `scripts/verify.sh` penuh termasuk smoke.
+
+### Asumsi dan pertanyaan terbuka (minta persetujuan sebelum A5/A16)
+
+| # | Asumsi / pertanyaan | Dampak bila salah |
+|---|---|---|
+| P1 | A5 memilih opsi (a): tambah `GET /admin/api/me` untuk mengisi email di menu akun (sesuai `docs/design/ia.md`: account menu menampilkan email). Perlu persetujuan karena menambah satu operasi admin. | Bila owner menolak operasi baru: hapus `rememberAdminEmail`/`SESSION_KEY` dan tampilkan "Admin" secara eksplisit; update `ui-system.md`. |
+| P2 | A16 mempertahankan tipe Published Language di `pkg/openaiapi/types.go` (`Completion`, `Chunk`, `Choice`, `Message`) karena `pkg/openaiapi` adalah kontrak publik yang didokumentasikan di contracts.md (dipakai test round-trip). Hanya `ErrQueueFull`, `FormatID`, `Dropped`, `Summary`, `LastReloadError`, `WithCooldown`, `var _ = http.MethodGet` yang dihapus. | Bila owner ingin `pkg/openaiapi` dipangkas, hapus juga tipe tersebut dan test-nya. |
+| P3 | A16 mempertahankan `registryError.Unwrap` dan `CostUSD.UnmarshalJSON`? Tidak: keduanya dihapus bila tidak ada pemanggil (controller mengubah test yang relevan). | Bila ada kebutuhan JSON round-trip `ModelView` di masa depan, kembalikan `UnmarshalJSON`. |
+| P4 | A8 menambah eviction cache `access.Store.policies` bila >1024 entri (LRU sederhana) — bukan TTL berbasis waktu agar tidak mengubah semantik invalidation yang sudah diuji. | Bila tidak diinginkan, cukup dokumentasikan batasnya di `docs/architecture/data.md`. |
+
+### Dependency graph
+
+```mermaid
+flowchart TD
+  A1[A1 pragma per koneksi] --> CP1[CP-A1]
+  A2[A2 stream non-200 relay] --> CP1
+  A3[A3 hapus ModelPairs mati] --> CP1
+  A4[A4 pesan error console] --> CP1
+  A5[A5 email admin menu akun]
+  A6[A6 rate limiter eviction]
+  A7[A7 failover/probe weights prune]
+  A8[A8 idle timer + UI cursors]
+  A9[A9 ListProviders 1 query] --> A10[A10 listVirtualKeys lookup 1x]
+  A10 --> A11[A11 ListUsers/ListRules 1 query]
+  A11 --> A12[A12 lookup model + batch nama key]
+  A12 --> A13[A13 ProviderModelRefs sekali/cache]
+  A13 --> A14[A14 RoutingSnapshot sekali]
+  A14 --> CP2[CP-A2]
+  A6 --> A15[A15 proxy request helper]
+  A7 --> A15
+  A15 --> A16[A16 dead code + simplify backend]
+  A8 --> A17[A17 dead code frontend]
+  A16 --> A18[A18 console handler helpers]
+  A18 --> A19[A19 platform/registry helpers]
+  A17 --> A20[A20 UI shared helpers + DRY]
+  A20 --> A21[A21 pecah halaman besar]
+  A19 --> CP3[CP-A3]
+  A21 --> CP3
+  CP3 --> A22[A22 docs + bundle + gate final]
+  A22 --> CP4[CP-A4 final]
+```
+
+Paralel aman: A5, A6, A7, A8 (state proxy/UI), A17 (dead code UI). Harus berurutan: A1 → semua yang menyentuh `platform.DB`; A9 → A10 → A12 → A13 → A14 (jalur baca registry/console/proxy); A16 → A18 → A19 (refactor backend).
+
+### Checkpoints
+
+| CP | Setelah | Isi |
+|---|---|---|
+| CP-A1 | A4 | `make verify` + `go test -race ./...` |
+| CP-A2 | A14 | `make verify && ./scripts/verify.sh` |
+| CP-A3 | A21 | `(cd internal/console/ui && bun run build) && make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` |
+| CP-A4 | A22 | `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...` |
+
+### Units
+
+### A1: Platform — pragma SQLite berlaku di setiap koneksi pool (temuan 1.1, KRITIS)
+
+- Does: `internal/platform/platform.go` `Open` membuka SQLite lewat DSN modernc.org/sqlite ber-`_pragma` (`busy_timeout(5000)`, `foreign_keys(1)`, `journal_mode(WAL)`, `synchronous(NORMAL)`) sehingga setiap koneksi baru pool menerapkannya; path di-encode sebagai URI `file:` (`url.URL{Scheme:"file", Path:...}`) agar path relatif/berspasi tetap benar. `prepare()` dipertahankan hanya untuk hal yang memang database-wide atau digantikan DSN.
+- Done when: test baru `TestPragmasApplyToEveryPoolConnection` membuka 4 `db.Conn` paralel (memaksa 4 koneksi), keempatnya melaporkan `PRAGMA foreign_keys = 1` dan `PRAGMA busy_timeout = 5000`; test lama (`TestPragmasV2`, `TestOpenAppliesSchemaV3`, `TestOpenIdempotent`, semua `TestMigrate*`, `TestSchemaMatchesDesign`) hijau; `./scripts/data-check.sh` hijau.
+- Proof: `go test ./internal/platform/ && go test -race ./internal/platform/ && ./scripts/data-check.sh`
+- Touches: `internal/platform/platform.go`, `internal/platform/platform_test.go`
+- Depends on: none. Size: S.
+
+### A2: Proxy — stream non-retryable non-200 di-relay apa adanya (temuan 1.2, TINGGI)
+
+- Does: `internal/proxy/stream.go` `forwardStream`/`openStream` tidak membuka `SendStreamWriter` untuk upstream non-200; body upstream dibaca (dibatasi `maxBodyBytes`), status, `Content-Type` dan body diteruskan seperti jalur non-stream, `st.status`/`st.errCode` diisi dari status (`codeForStatus`), `submitLog` dipanggil sekali. Failover pre-first-byte untuk 401/429/5xx/transport error tidak berubah.
+- Done when: test baru `TestSSENonRetryable400Relayed` (upstream stream menjawab 400 + body JSON error) melihat client menerima status 400 dan body upstream, serta log row `status=400`, `error_code=invalid_request`; test baru `TestSSETarget400RelayedWithoutFallback` melihat fallback tidak dipanggil; semua test `internal/proxy/` hijau.
+- Proof: `go test ./internal/proxy/ -run 'SSE|Routing' && go test ./internal/proxy/`
+- Touches: `internal/proxy/stream.go`, `internal/proxy/stream_test.go`, `internal/proxy/routing_test.go`
+- Depends on: none. Size: S.
+
+### A3: Proxy/Access — hapus jalur scope `ModelPairs` yang tidak pernah diisi (temuan 1.3)
+
+- Does: `internal/access/virtual_keys.go` menghapus `ModelPairs` dari `VirtualKeyScope`, `loadVirtualKeyPolicy`, `clonePolicy`; `internal/proxy/virtual_keys.go` `scopeDecision` hanya menilai grant lewat `grantedProviderModels`; pindahkan/pertahankan `ModelPair` hanya di paket yang benar-benar memakainya. Perilaku scope tidak berubah.
+- Done when: `go test ./internal/access/ ./internal/proxy/` hijau; `grep -rn "ModelPairs" internal` = 0 hasil; `TestVirtualKeyScopeChat`, `TestVirtualKeyScopeRestrictsProviders`, `TestVirtualKeyScopedModelsEndpoint` tetap lulus.
+- Proof: `go test ./internal/access/ ./internal/proxy/ && ! grep -rn "ModelPairs" internal --include='*.go'`
+- Touches: `internal/access/virtual_keys.go`, `internal/proxy/virtual_keys.go`
+- Depends on: none. Size: S.
+
+### A4: Console — pesan error validasi tanpa prefix sentinel internal (temuan 1.4)
+
+- Does: `internal/console/handlers.go` `failAccess`/`failRegistry`/`failUsage` membuang prefix sentinel (`access: validation failed: `, `registry: validation failed: `, `usagelog: validation failed: `) lewat helper `cleanErrMessage(err)` sehingga `error.message` hanya berisi pesan pengguna; `ErrConflict` Registry tidak lagi memberi pesan "nama provider atau connection secret sudah ada" untuk konflik routing rule/model (pesan per resource atau pesan umum). Kode dan status HTTP tidak berubah.
+- Done when: test baru `TestConsoleErrorMessagesClean`: `POST /admin/api/virtual-keys` body invalid → 422 `validation_failed`, `message` tidak mengandung `"validation failed:"`; `POST /admin/api/routing-rules` identifier duplikat → 409 `conflict`, `message` tidak mengandung `"provider"`/`"connection secret"`; semua test `internal/console/` dan `test/e2e/` hijau.
+- Proof: `go test ./internal/console/ ./test/e2e/`
+- Touches: `internal/console/handlers.go`, `internal/console/console_test.go`
+- Depends on: none. Size: S.
+
+### A5: UI/Console — email admin tampil di menu akun (temuan 1.5)
+
+- Does (default P1-a): tambah `GET /admin/api/me` di `internal/console` yang mengembalikan `{"id": int64, "email": string}` untuk sesi admin valid (401 `unauthorized_admin` tanpa sesi); `internal/console/ui/src/lib/auth.tsx` memanggil `/me` di `refresh()` dan menghapus `SESSION_KEY`/`rememberAdminEmail`/`clearAdminEmail`; `AppShell.AccountMenu` menampilkan email dari response. Bila opsi (b) dipilih: hapus jalur `sessionStorage` dan tampilkan "Admin" secara eksplisit, update `docs/architecture/ui-system.md`.
+- Done when: `go test ./internal/console/ -run 'TestMeEndpoint'` hijau (200 + email dengan sesi, 401 tanpa sesi); `cd internal/console/ui && bun run build` sukses; `go test ./internal/console/ -run UI` hijau.
+- Proof: `go test ./internal/console/ && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI`
+- Touches: `internal/console/console.go`, `internal/console/handlers.go`, `internal/console/console_test.go`, `internal/console/ui/src/lib/auth.tsx`, `internal/console/static/` (build)
+- Depends on: none. Size: S.
+
+### A6: Proxy — rate limiter tidak menahan state per key selamanya (temuan 2.1)
+
+- Does: `internal/proxy/virtual_keys.go` `rateLimiter` menyimpan `lastUsed time.Time` per key; `take`/`addTokens` memperbaruinya; entri yang tidak aktif lebih dari jendela terpanjang (`30d`) dihapus. Tidak mengubah semantik fixed window yang sudah diuji.
+- Done when: test baru `TestRateLimiterEvictsIdleKeys` (dengan `rl.now` palsu: pakai key 1..3, majukan 31 hari, panggil `take` untuk key 4, `len(rl.windows)` tidak memuat key 1..3); `TestVirtualKeyRateLimitRequests`, `TestVirtualKeyRateLimitIPs`, `TestVirtualKeyRateLimitTokens`, `TestVirtualKeyRateLimitWindowReset` hijau.
+- Proof: `go test ./internal/proxy/ -run 'RateLimit'`
+- Touches: `internal/proxy/virtual_keys.go`, `internal/proxy/virtual_keys_test.go`
+- Depends on: none. Size: S.
+
+### A7: Proxy/Registry — `failover.weights` dan `probeWeights` tidak tumbuh permanen (temuan 2.2)
+
+- Does: `internal/proxy/failover.go` `order` memangkas `f.weights` untuk id yang tidak ada di `conns` saat `len(f.weights) > len(conns)`; `internal/registry/probe.go` `pickWeighted` memangkas `s.probeWeights` id yang tidak ada di `conns` (dan `Invalidate` tidak perlu menyentuh state proxy). Distribusi weighted round-robin tidak berubah.
+- Done when: test baru `TestFailoverPrunesWeightsForRemovedConnections` (order dengan connection 1,2 lalu 1,3 → id 2 tidak ada di `f.weights`, distribusi weight tetap benar) dan `TestProbeWeightsPruned`; `TestWeightedSelection`, `TestRoundRobin`, `TestCooldownSkipsFailedConnection`, `TestProbeModelWeightedPick` hijau.
+- Proof: `go test ./internal/proxy/ ./internal/registry/`
+- Touches: `internal/proxy/failover.go`, `internal/proxy/proxy_test.go`, `internal/registry/probe.go`, `internal/registry/registry_test.go`
+- Depends on: none. Size: S.
+
+### A8: Proxy/UI — timer idle stream hanya untuk stream aktif; cursor UI dibatasi; cache policy dibatasi (temuan 2.3, 2.4, 2.5)
+
+- Does: `internal/proxy/stream.go`: `time.AfterFunc` idle dibuat di dalam `SendStreamWriter` setelah `resp` didapat dengan `defer timer.Stop()` (bukan sebelum `openStream`). `internal/console/ui/src/pages/Dashboard.tsx` dan `Logs.tsx`: `cursors.current.length = next + 1` saat navigasi mundur, reset saat filter/pageSize/refresh berubah. `internal/access/virtual_keys.go`: cache `policies` dibatasi 1024 entri dengan eviction entri tertua (aturan P4).
+- Done when: `go test ./internal/proxy/ -run SSE` hijau; test baru `TestVirtualKeyPolicyCacheBounded` (1025 key → `len(policies) <= 1024`); `(cd internal/console/ui && bun run build)` sukses; `go test ./internal/console/ -run UI` hijau.
+- Proof: `go test ./internal/proxy/ -run SSE && go test ./internal/access/ && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI`
+- Touches: `internal/proxy/stream.go`, `internal/proxy/stream_test.go`, `internal/access/virtual_keys.go`, `internal/access/access_test.go`, `internal/console/ui/src/pages/Dashboard.tsx`, `internal/console/ui/src/pages/Logs.tsx`, `internal/console/static/` (build)
+- Depends on: none. Size: M.
+
+### A9: Registry — `ListProviders` satu query JOIN (temuan 3.1 bagian registry)
+
+- Does: `internal/registry/registry.go` `ListProviders` mengganti `SELECT id` + N×`GetProvider` (1+2N query) dengan 2 query: `SELECT id, name, base_url, enabled FROM providers ORDER BY id` dan `SELECT id, provider_id, api_key_prefix, enabled, weight FROM connections ORDER BY provider_id, id`, lalu group per provider.
+- Done when: test baru `TestListProvidersMatchesGetProvider` (≥2 provider, masing-masing beberapa connection, urutan stabil, `Connections` tidak nil) hijau; test lama `internal/registry/` hijau; `s.GetProvider(ctx, id)` tidak lagi muncul di dalam body `ListProviders`.
+- Proof: `go test ./internal/registry/`
+- Touches: `internal/registry/registry.go`, `internal/registry/registry_test.go`
+- Depends on: none. Size: S.
+
+### A10: Console — `listVirtualKeys` memuat data referensi sekali per request (temuan 3.1 bagian console)
+
+- Does: `internal/console/virtual_keys.go` mengekstrak `newVirtualKeyLookup(ctx)` yang memuat `providerNames`, `refByID`, `ruleNames` sekali; `buildVirtualKeyView` menerima lookup tersebut (bukan memanggil `Registry.ListProviders`/`ProviderModelRefs`/`RoutingSnapshot` per baris); `listVirtualKeys` dan `getVirtualKey` membuat lookup sekali per request.
+- Done when: test baru `TestListVirtualKeysResolvesNames` (≥2 key dengan provider/model/rule berbeda) melihat semua nama ter-resolve; `go test ./internal/console/ -run VirtualKey` hijau; grep di `buildVirtualKeyView` menemukan 0 pemanggilan `ListProviders`/`ProviderModelRefs`/`RoutingSnapshot`.
+- Proof: `go test ./internal/console/ -run 'VirtualKey' && ! grep -nE 'Registry\.(ListProviders|ProviderModelRefs|RoutingSnapshot)' internal/console/virtual_keys.go`
+- Touches: `internal/console/virtual_keys.go`, `internal/console/virtual_keys_test.go`
+- Depends on: A9. Size: S.
+
+### A11: Access/Registry — `ListUsers` dan `ListRules` satu query (temuan 3.2, 3.3)
+
+- Does: `internal/access/access.go` `ListUsers` → satu `SELECT ... FROM users ORDER BY id`; `internal/registry/routing.go` `ListRules` → satu query halaman `routing_rules` + satu query `routing_rule_hops` untuk id halaman, dikelompokkan di Go dengan helper yang sama dengan `GetRule`.
+- Done when: test baru `TestListUsersMatchesGetUser` dan `TestListRulesMatchesGetRule` hijau; semua test `internal/access/` dan `internal/registry/` hijau; tidak ada `GetUser` di dalam loop `ListUsers` dan tidak ada `GetRule` di dalam loop `ListRules`.
+- Proof: `go test ./internal/access/ ./internal/registry/`
+- Touches: `internal/access/access.go`, `internal/access/access_test.go`, `internal/registry/routing.go`, `internal/registry/routing_test.go`
+- Depends on: A9. Size: S.
+
+### A12: Console/Access/Registry — lookup model langsung dan batch nama virtual key (temuan 3.4, 3.7)
+
+- Does: `internal/registry/models.go` menambah `FindModelID(ctx, providerID, model) (int64, error)` (`SELECT id FROM provider_models WHERE provider_id = ? AND model = ? COLLATE NOCASE`, `ErrModelNotFound` bila tidak ada); `internal/console/virtual_keys.go` `findProviderModelID` memakainya (bukan loop `ListModels` per halaman 100); `internal/access/virtual_keys.go` menambah `VirtualKeyNames(ctx, ids []int64) (map[int64]string, error)` (satu query `WHERE id IN (...)`); `internal/console/logs.go` `newLogNameResolver` memakainya (bukan `GetVirtualKey` per key).
+- Done when: test baru `TestVirtualKeyCreateModelBeyondFirst100` (provider dengan 105 model, grant model ke-105 → 201) dan `TestVirtualKeyNamesBatch` (id valid atau missing → map benar, id hilang diabaikan); `TestLogEnrichmentAndDashboardMetrics` dan semua test `internal/console/` hijau; `go test ./internal/access/ ./internal/registry/` hijau.
+- Proof: `go test ./internal/access/ ./internal/registry/ ./internal/console/`
+- Touches: `internal/registry/models.go`, `internal/access/virtual_keys.go`, `internal/console/virtual_keys.go`, `internal/console/logs.go`, test terkait
+- Depends on: A11. Size: M.
+
+### A13: Proxy/Registry — `ProviderModelRefs` sekali per request dan/atau cache generation (temuan 3.5)
+
+- Does: `internal/proxy/virtual_keys.go`: `grantedProviderModels` menerima `refs []registry.ModelRef` yang diambil sekali per request di `Handler`/`ModelsHandler` (diteruskan ke `scopeDecision` dan `scopedModelIDs`), sehingga satu request chat tidak memicu query `provider_models` penuh berulang. Opsional: cache `ModelRefsSnapshot` di registry dengan invalidasi di `Invalidate()` (generation yang sama).
+- Done when: `go test ./internal/proxy/ ./internal/registry/` hijau; grep menunjukkan `ProviderModelRefs()` dipanggil di handler maksimal 1× per request; test `TestModelsEndpoint*` dan semua `TestVirtualKeyScope*` hijau.
+- Proof: `go test ./internal/proxy/ ./internal/registry/`
+- Touches: `internal/proxy/handler.go`, `internal/proxy/virtual_keys.go`, `internal/proxy/models_test.go`, `internal/proxy/virtual_keys_test.go`, `internal/registry/models.go` (bila cache)
+- Depends on: A12. Size: M.
+
+### A14: Proxy/Registry — `RoutingSnapshot` dibaca sekali per request (temuan 3.6)
+
+- Does: `internal/proxy/handler.go` `Handler` mengambil `rules, _ := p.registry.RoutingSnapshot()` sekali dan meneruskannya ke `candidates` dan `scopeDecision`; `internal/proxy/virtual_keys.go` `scopeDecision`/`scopedModelIDs` tidak memanggil `RoutingSnapshot()` lagi. Signature internal berubah, publik tidak.
+- Done when: `go test ./internal/proxy/` hijau (termasuk semua `TestRouting*`); `grep -n "RoutingSnapshot()" internal/proxy/virtual_keys.go` = 0 hasil.
+- Proof: `go test ./internal/proxy/ ./internal/registry/ && ! grep -n "RoutingSnapshot()" internal/proxy/virtual_keys.go`
+- Touches: `internal/proxy/handler.go`, `internal/proxy/virtual_keys.go`
+- Depends on: A13. Size: S.
+
+### A15: Proxy — helper request upstream bersama dan simplifikasi auth (temuan 4.5, 5.5)
+
+- Does: ekstrak `buildUpstreamRequest(ctx, st, body, cand, stream bool)` di `internal/proxy` yang dipakai `attempt` (`handler.go:386`) dan `streamAttempt` (`stream.go:158`) untuk URL `/chat/completions`, `rewriteModel`, header `Authorization`/`Content-Type`/`User-Agent`/`X-Request-Id` dan `Accept` khusus stream; hapus wrapper `Proxy.authenticate` (`handler.go:331-334`) dan kembalikan `authenticateFor` menjadi `(access.Principal, bool)` karena status tidak pernah dipakai pemanggil.
+- Done when: `go vet ./...` hijau; `go test ./internal/proxy/` hijau; blok set header upstream hanya ada di satu fungsi (grep `Authorization", "Bearer "` satu lokasi di paket proxy non-test).
+- Proof: `go vet ./... && go test ./internal/proxy/`
+- Touches: `internal/proxy/handler.go`, `internal/proxy/stream.go`
+- Depends on: A7. Size: S.
+
+### A16: Backend — hapus dead code dan simplify (temuan 5.4, 5.5, 5.6, 5.7, 6)
+
+- Does: hapus `usagelog.ErrQueueFull`, `usagelog.FormatID`, `usagelog.Store.Dropped`, `usagelog.Store.Summary` (ubah test `internal/usagelog/usagelog_test.go` ke `SummaryWindow`), `registry.Store.LastReloadError` (ubah test `internal/registry/registry_test.go` untuk assert error reload lewat `lastErr`? atau pertahankan dengan alasan; keputusan: hapus dan test memverifikasi snapshot tetap memakai data lama tanpa helper), `CostUSD.UnmarshalJSON`, `registryError.Unwrap`, `var _ = http.MethodGet` + import `net/http` di `internal/console/virtual_keys.go`, `WithCooldown` (`internal/proxy/handler.go:54-60`), `type UI struct{}`/`ui()` di `internal/console/pages.go` → fungsi langsung; hapus `onClick` mati pada tombol `Refresh models` yang `disabled` di `Providers.tsx:838-846` (atau buat tombol aktif dengan toast info — pilih: hapus `onClick` agar tidak ada cabang mati). Tipe `pkg/openaiapi` dipertahankan sesuai P2.
+- Done when: `go vet ./...` hijau; `go test ./...` hijau; grep simbol terhapus = 0 hasil; `(cd internal/console/ui && bun run build)` sukses; `go test ./internal/console/ -run UI` hijau.
+- Proof: `go vet ./... && go test ./... && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI`
+- Touches: `internal/usagelog/usagelog.go`, `internal/usagelog/usagelog_test.go`, `internal/registry/registry.go`, `internal/registry/registry_test.go`, `internal/registry/models.go`, `internal/console/virtual_keys.go`, `internal/proxy/handler.go`, `internal/console/pages.go`, `internal/console/ui/src/pages/Providers.tsx`, `internal/console/static/` (build)
+- Depends on: A15. Size: M.
+
+### A17: Frontend — hapus dead code (temuan 6)
+
+- Does: hapus `MoreIcon` (`AppShell.tsx:273`), `formatResetPeriod` (`format.ts:147`), tipe `UserRow`, `APIKeyView`, `IssuedAPIKey`, `VirtualKeyScopeInput`, `VirtualKeyLimitsInput` (`types.ts`), komponen `card.tsx`, `table.tsx`, `separator.tsx` (0 import), `Tooltip`/`TooltipTrigger`/`TooltipContent` dan `TooltipProvider` di `App.tsx` bila tidak dipakai, `AlertDialogTrigger`/`DialogTrigger` export bila tidak dipakai, varian `Badge` `warning`/`outline` dan `Button` size `lg` yang 0 pemakaian. Perbarui `docs/architecture/ui-system.md` tabel komponen shadcn agar sesuai kenyataan. `rememberAdminEmail` ditangani A5.
+- Done when: `(cd internal/console/ui && bun run build)` sukses (tsconfig `noUnusedLocals`); grep simbol terhapus = 0; `go test ./internal/console/ -run UI` hijau; `./scripts/ui-parity-check.sh` hijau.
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/layouts/AppShell.tsx`, `internal/console/ui/src/lib/format.ts`, `internal/console/ui/src/lib/types.ts`, `internal/console/ui/src/App.tsx`, `internal/console/ui/src/components/ui/{card,table,separator,tooltip,alert-dialog,dialog,badge,button}.tsx`, `internal/console/static/` (build)
+- Depends on: A8. Size: M.
+
+### A18: Console backend — helper routing bersama (temuan 4.1, 5.2)
+
+- Does: tambah helper di `internal/console` (mis. `helpers.go`): `parsePageQuery(c)` (default `page=1`, `page_size=10`, validasi 1..100 dengan pesan sama), `parseIDParam(raw, label)` (`sum` 422 `"id ... tidak valid"`), `decodeBodyOrFail`, `notFound(c)`; refactor `handleRoutingRules` (`handlers.go:247-345`), `handleProviderModels` (`handlers.go:471-546`) dan `listVirtualKeys` (`virtual_keys.go:129-159`) memakainya. Perilaku dan kode error tidak berubah.
+- Done when: test baru `TestParsePageQuery` (tabel valid/invalid: `page=0`, `page_size=0`, `page_size=101`, `page=abc`) hijau; semua test `internal/console/` hijau; tiga handler tidak lagi mendefinisikan parsing page/page_size sendiri (grep `c.Query("page_size")` = 1 lokasi di produksi).
+- Proof: `go test ./internal/console/`
+- Touches: `internal/console/helpers.go` (baru), `internal/console/handlers.go`, `internal/console/virtual_keys.go`, `internal/console/console_test.go`
+- Depends on: A16. Size: M.
+
+### A19: Platform/Access/Registry — helper bersama `IsUniqueViolation`, `TSLayout`, `SaveProvider` terpecah (temuan 4.6, 4.7, 5.1)
+
+- Does: pindahkan deteksi unique ke `internal/platform` `IsUniqueViolation(err)` (dipakai `internal/access` dan `internal/registry`, hapus `isUnique`/`isUniqueViolation` lokal); ekspor `platform.TSLayout`, `platform.FormatTS(t)`, `platform.ParseTS(s)` dan pakai di `access`, `registry`, `usagelog` (hapus `tsLayout`/`nowTS`/`formatTS` duplikat); pecah `registry.SaveProvider` (`internal/registry/registry.go:212-390`) dengan helper `applyConnections(tx, providerID, conns, ts)` dan persatukan cabang update connection (tanpa mengubah perilaku, `secret_enc` tetap di-set setelah id didapat).
+- Done when: test baru `TestIsUniqueViolation` dan `TestFormatParseTSRoundTrip` hijau; test lama `internal/access/`, `internal/registry/`, `internal/usagelog/`, `internal/platform/` hijau; `SaveProvider` memakai helper dan jumlah baris fungsi turun (catat angka di commit).
+- Proof: `go test ./internal/platform/ ./internal/access/ ./internal/registry/ ./internal/usagelog/`
+- Touches: `internal/platform/platform.go`, `internal/platform/platform_test.go`, `internal/access/access.go`, `internal/registry/registry.go`, `internal/usagelog/usagelog.go`
+- Depends on: A18. Size: M.
+
+### A20: UI — shared helpers dan DRY (temuan 4.2, 4.3, 4.4, 4.5, 4.8, 4.9, 4.10, 4.12)
+
+- Does: (a) `components/ui/inline-error.tsx` menggantikan `InlineError` di `Providers.tsx:74` dan `VirtualKeys.tsx:68` serta blok error inline serupa di `RoutingRules.tsx`; (b) `lib/logs.ts` berisi `rowTokens` dan `interface LogsPage` (dipakai `Dashboard.tsx` dan `Logs.tsx`); (c) hook `useProbe` di `lib/probe.ts` untuk `Providers.runProbe`, `RoutingRules.runProbe`, `RoutingRules.probeHop`; (d) gabungkan `probeReason`/`hopProbeReason` menjadi satu fungsi (input `{http_status,error_code,message}`); (e) `hostOf`/`providerHint` → satu helper di `lib/format.ts`; (f) `PAGE_SIZE = 10` di `lib/constants.ts` (dipakai 3 halaman); (g) `queryWindow` di `Logs.tsx` dihitung sekali per render (`useMemo`); (h) hapus import unused / `eslint-disable` dari `ScopeSelection` bila ada.
+- Done when: `(cd internal/console/ui && bun run build)` sukses; `go test ./internal/console/ -run UI` hijau; `./scripts/ui-parity-check.sh` hijau; `grep -c "function InlineError" internal/console/ui/src` = 1 (hanya di komponen baru), `grep -c "function rowTokens" ...` = 1, `grep -c "function hostOf\|function providerHint" ...` = 1.
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/components/ui/inline-error.tsx` (baru), `internal/console/ui/src/lib/logs.ts` (baru), `internal/console/ui/src/lib/probe.ts`, `internal/console/ui/src/lib/format.ts`, `internal/console/ui/src/lib/constants.ts` (baru), `internal/console/ui/src/pages/{Providers,RoutingRules,VirtualKeys,Dashboard,Logs}.tsx`, `internal/console/static/` (build)
+- Depends on: A17. Size: M.
+
+### A21: UI — pecah halaman besar menjadi komponen (temuan 5.3)
+
+- Does: pecah `internal/console/ui/src/pages/Providers.tsx` (1718 baris) menjadi `ProviderDialog.tsx`, `KeyDialog.tsx`, `ModelDialog.tsx` dan section bila perlu; `RoutingRules.tsx` (1228 baris) → `RuleDialog.tsx`; `VirtualKeys.tsx` (1063 baris) → `VirtualKeyDialog.tsx` + `SecretBlock.tsx`. Tidak mengubah copy, label, `aria-label`, struktur visual, atau perilaku (semua string yang dicek `ui_test.go` dan `ui-parity-check.sh` tetap ada di file yang dicari script atau script diperbarui).
+- Done when: `(cd internal/console/ui && bun run build)` sukses; `go test ./internal/console/ -run UI` hijau; `./scripts/ui-parity-check.sh` hijau; `wc -l` tiap file baru ≤ 700 baris (catat angka di commit).
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/pages/Providers.tsx`, `RoutingRules.tsx`, `VirtualKeys.tsx`, `internal/console/ui/src/pages/dialogs/*` (baru), `internal/console/static/` (build)
+- Depends on: A20. Size: M.
+
+### A22: Docs, bundle sinkron, dan gate final (temuan 1.5, 2.5, 4.12, 6)
+
+- Does: perbarui `docs/architecture/ui-system.md` (daftar komponen shadcn sesuai pemakaian, halaman hasil pecahan), `docs/architecture/data.md`/`architecture.md` bila ada perubahan perilaku (batas cache policy), `tasks/todo.md`; jalankan `bun run build` terakhir agar `internal/console/static/` sinkron dengan `src`; jalankan semua gate.
+- Done when: `make verify` exit 0, `./scripts/verify.sh` exit 0 (termasuk smoke F0–F8), `./scripts/ui-parity-check.sh` exit 0, `go test -race ./...` exit 0; tidak ada file terubah di luar daftar sentuh (`git status --short`).
+- Proof: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...`
+- Touches: `docs/architecture/ui-system.md`, `docs/architecture/architecture.md`, `docs/architecture/data.md`, `tasks/plan.md`, `tasks/todo.md`, `internal/console/static/` (build)
+- Depends on: A19, A21. Size: M.
+
+**Checkpoint CP-A4 (final)** — setelah A22: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh` + `go test -race ./...`; update `tasks/todo.md`.
+
+| Unit | Size | Depends on | Proof |
+|---|---|---|---|
+| A1 pragma per koneksi | S | none | `go test ./internal/platform/ && go test -race ./internal/platform/ && ./scripts/data-check.sh` |
+| A2 stream non-200 relay | S | none | `go test ./internal/proxy/ -run 'SSE|Routing' && go test ./internal/proxy/` |
+| A3 hapus ModelPairs mati | S | none | `go test ./internal/access/ ./internal/proxy/ && ! grep -rn "ModelPairs" internal --include='*.go'` |
+| A4 pesan error console bersih | S | none | `go test ./internal/console/ ./test/e2e/` |
+| A5 email admin di menu akun | S | none | `go test ./internal/console/ && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI` |
+| A6 rate limiter eviction | S | none | `go test ./internal/proxy/ -run 'RateLimit'` |
+| A7 failover/probe weights prune | S | none | `go test ./internal/proxy/ ./internal/registry/` |
+| A8 idle timer + cursors + policy cache | M | none | `go test ./internal/proxy/ -run SSE && go test ./internal/access/ && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI` |
+| A9 ListProviders 1 query | S | none | `go test ./internal/registry/` |
+| A10 listVirtualKeys lookup sekali | S | A9 | `go test ./internal/console/ -run 'VirtualKey'` |
+| A11 ListUsers/ListRules 1 query | S | A9 | `go test ./internal/access/ ./internal/registry/` |
+| A12 lookup model langsung + batch nama key | M | A11 | `go test ./internal/access/ ./internal/registry/ ./internal/console/` |
+| A13 ProviderModelRefs sekali/cache | M | A12 | `go test ./internal/proxy/ ./internal/registry/` |
+| A14 RoutingSnapshot sekali | S | A13 | `go test ./internal/proxy/ ./internal/registry/` |
+| A15 proxy request helper + auth | S | A7 | `go vet ./... && go test ./internal/proxy/` |
+| A16 dead code + simplify backend | M | A15 | `go vet ./... && go test ./... && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI` |
+| A17 dead code frontend | M | A8 | `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
+| A18 console handler helpers | M | A16 | `go test ./internal/console/` |
+| A19 platform/registry helpers + SaveProvider | M | A18 | `go test ./internal/platform/ ./internal/access/ ./internal/registry/ ./internal/usagelog/` |
+| A20 shared helpers + DRY UI | M | A17 | `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
+| A21 pecah halaman besar | M | A20 | `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
+| A22 docs + bundle + gate final | M | A19, A21 | `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...` |

@@ -89,7 +89,8 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 ## Consistency
 
 - **Strong, satu transaksi** untuk `api_keys`, `providers`, `connections`, `users`, `admins`: tulis via console harus langsung terlihat (terbitkan key lalu langsung dipakai; ubah connection lalu Snapshot baru). Konsekuensi user-visible: setelah PUT provider sukses, request berikutnya memakai connection baru — tidak ada jeda.
-- **Read-your-writes untuk cache Registry**: generation bump saat `Invalidate()`; reload single-flight; bila reload gagal, proxy memakai snapshot sebelumnya. Staleness terburuk = 1 request, dan nilainya adalah snapshot valid terakhir, bukan data kosong.
+- **Read-your-writes untuk cache Registry**: generation bump saat `Invalidate()`; reload single-flight; bila reload gagal, proxy memakai snapshot sebelumnya. Staleness terburuk = 1 request, dan nilainya adalah snapshot valid terakhir, bukan data kosong. `ProviderModelRefs` di-cache per generation yang sama (invalidasi di `Invalidate()`).
+- **Cache policy Virtual Key di Access**: `VirtualKeyPolicy` di-cache in-memory, dibuang seluruhnya oleh `InvalidatePolicies()` pada setiap write key/grant, dan dibatasi 1024 entri dengan eviction LRU (entri paling lama tidak dipakai keluar lebih dulu) agar jumlah key unik tidak menumbuhkan memori tanpa batas.
 - **Eventual, stated lag ≤ 250 ms** untuk `request_log`: antrean batch flush tiap 250 ms; konsekuensi user-visible: log permintaan yang baru selesai bisa belum terlihat di console maksimal 250 ms; crash dapat kehilangan baris log beberapa ratus ms terakhir (diterima di quality-attributes rank 2; response client tidak pernah ikut hilang).
 - Lag punya bound dan reconciler: flush timer + fallback insert sinkron saat antrean penuh; tidak ada jalur "eventual tanpa batas".
 

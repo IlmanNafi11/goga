@@ -31,7 +31,7 @@ Kode v2 yang dihapus bersama password flow: `invalid_credentials`, `password_req
 | O2 `Access.ValidateAPIKey` | Gateway Proxy | Access | Tidak ada (internal, satu caller) | `arch-check.sh` R3: hanya `internal/proxy`/`internal/console` yang boleh import Access |
 | O3 `Registry.Snapshot` | Gateway Proxy | Provider Registry | Admin Console (via CRUD, bukan Snapshot) | sama — R3 |
 | O4 `UsageLog.Submit` | Gateway Proxy | Usage Log | Tidak ada (internal, satu caller) | sama — R3 |
-| O5–O24, O26–O32 `/admin/api/*` | Admin Console (UI) | Access / Provider Registry / Usage Log | Tidak ada (single binary, tidak ada API publik admin) | R3 + binding hanya di `internal/console` |
+| O5–O24, O26–O33 `/admin/api/*` | Admin Console (UI) | Access / Provider Registry / Usage Log | Tidak ada (single binary, tidak ada API publik admin) | R3 + binding hanya di `internal/console` |
 | O25 `GET /v1/models` | Client coding eksternal (opencode, claude code, codex) | Gateway Proxy | Unknown (client publik) — sama dengan O1 | `request_log` menyimpan user-agent; discovery = query distinct user-agent sebelum perubahan breaking apa pun |
 
 Belum ada konsumen produksi (greenfield, repo kosong). `request_log` retensi 1 hari membatasi discovery window; untuk perubahan breaking `/v1` yang dipertanyakan, discovery dilakukan dengan query log sebelum perubahan, dan default-nya perubahan breaking ditolak — tambah operasi baru alih-alih mengubah yang lama.
@@ -1451,11 +1451,33 @@ Contoh response (200):
 }
 ```
 
+### O33 — `GET /admin/api/me` (Admin Console → Access)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Memberi tahu UI identitas admin yang sedang login (id + email) untuk menu akun, menggantikan cache `sessionStorage` yang tidak pernah terisi (audit 1.5) |
+| **Input** | Sesi admin (`goga_session` cookie); tanpa body |
+| **Output** | 200: `{"id": int64, "email": string}` — admin yang cocok dengan cookie sesi |
+| **Failures** | `unauthorized_admin` 401 tanpa sesi / sesi kedaluwarsa; `forbidden_admin` 403 bila sesi tidak berhak |
+| **Idempotency** | Aman di-retry (read-only) |
+| **Timeout & retry** | p95 ≤ 20 ms (satu lookup `admins` dari sesi); aman retry |
+| **Volume** | ≤ 2 rps; respons < 1 KB |
+
+Contoh response (200):
+
+```json
+{
+  "id": 1,
+  "email": "admin@example.com"
+}
+```
+
 ## Aturan perubahan (breaking change)
 
 - **Additive only, tanpa nomor versi** untuk `/v1` dan `/admin/api`: producer menambah field hanya sebagai opsional; consumer JSON mengabaikan field tak dikenal (Go: jangan pakai `DisallowUnknownFields`); producer tidak pernah memakai ulang nama field dengan makna baru.
 - **Daftar kode error tetap tertutup**: ADR-8 tidak menambah kode baru; probe memakai kode yang sudah ada (`invalid_api_key`, `not_found`, `rate_limited`, `provider_unavailable`, `no_provider_configured`) di dalam body 200 `ok:false`, dan kegagalan request memakai amplop biasa.
 - **Breaking** = caller yang benar berhenti bekerja: rename/hapus field response, field opsional jadi wajib, mempersempit tipe/bound, menambah kode error baru untuk caller yang switch ekshaustif, mengubah makna nilai, mengubah urutan/default. Untuk operasi internal Go: menambah method pada interface atau mengubah signature/arti sentinel error = breaking.
+  - **Remediasi audit v8 (2026-12-27)**: menambah operasi baru O33 `GET /admin/api/me` (`{"id", "email"}`) untuk menu akun; pesan `error.message` console dibersihkan dari prefix sentinel internal (`access: validation failed: ` dst) tanpa mengubah kode/status/bentuk amplop. Klasifikasi: **non-breaking** (operasi baru, tanpa kode error baru; pesan error hanya lebih jelas).
   - **ADR-11 (2026-12-27)**: menambah dua kolom nullable di `request_log` (`client_ip`, `ttft_ms`, schema v7), menambah field additive pada baris O8/O12 (`client_ip`, `ttft_ms`, `provider_name`, `virtual_key_name`, `rule_identifier`), menambah field additive pada O12 (`errors`, `p95_latency_ms`, `prompt_tokens`, `completion_tokens`, `previous_total_requests`, `previous_success_requests`, `previous_avg_latency_ms`, `previous_total_tokens`) dan menambah operasi baru O32 `GET /admin/api/logs/summary`. Klasifikasi: **non-breaking** (field tambahan nullable/opsional; bentuk dan makna field lama tidak berubah; tanpa kode error baru — O32 memakai `validation_failed`/`unauthorized_admin` yang sudah ada). Tidak ada consumer yang berhenti bekerja — sesuai [ADR-4](decisions/ADR-4-additive-contract-evolution.md).
 - **Deprecation path**: karena single binary, internal Go tidak butuh versi (kedua sisi deploy bersamaan); external `/v1` tidak pernah menghapus field — bila perlu perubahan besar, buka path `/v2` dan `/v1` tetap hidup minimal 90 hari sejak diumumkan, dengan sinyal pemakaian dari `request_log` (distinct user-agent; retensi 1 hari, jadi query dijalankan sebelum keputusan pencabutan).
 - **Perubahan yang sudah terjadi (diklasifikasikan dengan aturan ini, 2026-12-21, sebelum rilis — belum ada consumer produksi)**:
