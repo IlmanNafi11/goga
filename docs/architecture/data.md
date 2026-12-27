@@ -1,6 +1,8 @@
 # Data — Goga
 
-Skema: [schema.sql](schema.sql) (v6, 2026-12-27 — [ADR-10](decisions/ADR-10-virtual-keys.md), di atas v5 [ADR-9](decisions/ADR-9-routing-rules.md), v4 [ADR-8](decisions/ADR-8-provider-models-weight-probe.md) dan v3 [ADR-7](decisions/ADR-7-google-signin-only.md)). Kontrak bentuk: [contracts.md](contracts.md). Semua keputusan di file ini mengikuti constraint stack (SQLite tunggal, tanpa service lain).
+Skema: [schema.sql](schema.sql) (v7, 2026-12-27 — [ADR-11](decisions/ADR-11-log-enrichment-dashboard-logs.md), di atas v6 [ADR-10](decisions/ADR-10-virtual-keys.md), v5 [ADR-9](decisions/ADR-9-routing-rules.md), v4 [ADR-8](decisions/ADR-8-provider-models-weight-probe.md) dan v3 [ADR-7](decisions/ADR-7-google-signin-only.md)). Kontrak bentuk: [contracts.md](contracts.md). Semua keputusan di file ini mengikuti constraint stack (SQLite tunggal, tanpa service lain).
+
+Perubahan v6 → v7 (ADR-11): `request_log` mendapat dua kolom nullable baru — `client_ip TEXT` (NULL = tidak diketahui; selain itu IP peer socket `c.IP()`, bukan `X-Forwarded-For`) dan `ttft_ms INTEGER CHECK (ttft_ms IS NULL OR ttft_ms >= 0)` (NULL = tidak ada jawaban / gagal sebelum first byte; selain itu ms dari awal request ke byte pertama dari provider). Tidak ada tabel lain yang berubah; nama tampilan (`provider_name`, `virtual_key_name`, `rule_identifier`) tidak disimpan — di-resolve saat baca oleh Admin Console dari `providers.name`, `api_keys.name`, `routing_rules.identifier`.
 
 Perubahan v5 → v6 (ADR-10): `api_keys` mendapat `name` (DEFAULT `'key'`, 1..64), `expires_at` menjadi **nullable** (NULL = `Never`), tiga pasang kolom rate limit (`max_tokens`/`max_tokens_period`, `max_requests`/`max_requests_period`, `max_ips`/`max_ips_period`, periode ∈ 9 nilai, limit > 0, pasangan limit/period harus sama-sama NULL atau terisi), `allowed_ips_json` (NULL = semua IP), dan `updated_at`; dua tabel grant baru `api_key_provider_models(api_key_id → api_keys ON DELETE CASCADE, provider_model_id)` dan `api_key_routing_rules(api_key_id → api_keys ON DELETE CASCADE, rule_id)` tanpa FK ke tabel Registry (sengaja). Tabel lain tidak berubah.
 
@@ -37,7 +39,7 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 | `provider_models` | `provider_id` FK cascade, `model` (unique per provider, NOCASE, 1..200), `context_tokens`, `input_cost_usd`, `output_cost_usd`, `cache_read_usd`, `cache_write_usd` | `context_tokens` NULL = `-` (tidak diketahui); `*_usd` NULL = `-` (tidak diisi); `0` adalah nilai nyata (gratis/mis. cache write gratis). Biaya dalam micro-USD per 1M token (integer; 1 USD = 1.000.000 micro-USD) agar tidak ada float untuk uang |
 | `routing_rules` | `id` PK autoincrement, `identifier` UNIQUE COLLATE NOCASE, lowercase, 1..48 (regex `[a-z0-9][a-z0-9.-]{0,47}` ditegakkan di Go) | — (`identifier`/`created_at`/`updated_at` NOT NULL) |
 | `routing_rule_hops` | `rule_id` FK cascade ke `routing_rules`, `position` (0 = target, 1..N = fallback), `provider_id` tanpa FK, `model` NOCASE 1..200 | — (`provider_id` sengaja tanpa FK: provider boleh terhapus dan hop menjadi unresolvable → proxy lanjut hop berikutnya, ADR-9) |
-| `request_log` | `request_id` PK (`req_`+ULID), `status` (HTTP ke client), `error_code` ('' = sukses), `attempts` 1–3, `routing_rule_id`, `resolved_model` | `provider_id`/`connection_id` NULL = ditolak sebelum connection dipilih; `prompt_tokens`/`completion_tokens` NULL = provider tidak melaporkan usage; `user_agent` NULL = client tidak mengirim UA; `routing_rule_id` NULL = tidak memakai routing rule; `resolved_model` NULL = tidak ada hop yang menjawab (ADR-9) |
+| `request_log` | `request_id` PK (`req_`+ULID), `status` (HTTP ke client), `error_code` ('' = sukses), `attempts` 1–3, `routing_rule_id`, `resolved_model`, `client_ip`, `ttft_ms` | `provider_id`/`connection_id` NULL = ditolak sebelum connection dipilih; `prompt_tokens`/`completion_tokens` NULL = provider tidak melaporkan usage; `user_agent` NULL = client tidak mengirim UA; `routing_rule_id` NULL = tidak memakai routing rule; `resolved_model` NULL = tidak ada hop yang menjawab (ADR-9); `client_ip` NULL = tidak diketahui (baris lama sebelum v7 / tidak diisi) (ADR-11); `ttft_ms` NULL = tidak ada jawaban atau gagal sebelum first byte (ADR-11) |
 
 ## Field yang wajib punya aturan
 
@@ -45,7 +47,7 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 |---|---|---|
 | Time | semua timestamp | TEXT RFC3339 UTC berakhiran `Z`; `started_at` presisi milidetik. Tidak pernah waktu lokal tanpa zona |
 | Identity | semua `id` | INTEGER AUTOINCREMENT, dibuat SQLite; id yang terhapus tidak dipakai ulang; `request_id` dibuat proxy, `req_`+ULID, unik global |
-| Personal data | `users.email`, `request_log.user_id` (+ UA, model), `admins.email` | retensi `request_log` 1 hari (purge batch per menit, LIMIT 500); `users` dihapus admin → `ON DELETE CASCADE` membersihkan api_key + log; pembaca data pribadi hanya console (sesi admin Google) |
+| Personal data | `users.email`, `request_log.user_id` (+ UA, model, `client_ip`), `admins.email` | retensi `request_log` 1 hari (purge batch per menit, LIMIT 500); `users` dihapus admin → `ON DELETE CASCADE` membersihkan api_key + log; pembaca data pribadi hanya console (sesi admin Google) |
 | Money | `provider_models.input_cost_usd`, `output_cost_usd`, `cache_read_usd`, `cache_write_usd` | integer micro-USD per 1M token (USD per 1M × 1.000.000), selalu integer di DB; currency USD tetap. Konversi ke number di JSON kontrak (O14–O16), maks 6 desimal; `0` ≠ NULL |
 | Soft delete | `users.is_active`, `api_keys.status`, `providers.enabled`, `connections.enabled` | nilai `0`/`'revoked'` = ditolak runtime tapi baris + riwayat log tetap; setiap query auth/runtime harus memfilternya (divalidasi test Access/Registry) |
 | Status | `api_keys.status` | transisi satu arah `active → revoked`; tidak ada kembali ke active (cabut = terbitkan key baru) |
@@ -81,6 +83,8 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 | `connection_id` tanpa `provider_id` tidak mungkin | DB (CHECK) | constraint SQLite |
 | Tepat satu log row per request selesai | kode (UsageLog penulis tunggal, antrean 1 event/request) | integration test hitung baris; PK request_id |
 | Purge harian tak pernah menghapus log < 24 jam | kode (kalkulasi cutoff) | data-check (retensi assert) |
+| `request_log.client_ip` adalah IP peer socket (`c.IP()`), tidak pernah `X-Forwarded-For`; `request_log.ttft_ms` kosong atau ≥ 0 | kode Proxy (`requestState.clientIP`, `requestState.ttftMS`) + DB (CHECK `ttft_ms IS NULL OR ttft_ms >= 0`) | test proxy `TestLogRecordsClientIPTTFTUserAgent` (XFF palsu diabaikan) + data-check negatif `ttft_ms = -1` ditolak |
+| Nama tampilan di baris log (`provider_name`, `virtual_key_name`, `rule_identifier`) tidak disimpan, di-resolve saat baca; target yang sudah dihapus menghasilkan `""` (UI `-`) | kode Admin Console (`enrichLogRows`, `internal/console/logs.go`) | test console `TestLogEnrichmentAndDashboardMetrics` |
 
 ## Consistency
 
@@ -88,6 +92,18 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 - **Read-your-writes untuk cache Registry**: generation bump saat `Invalidate()`; reload single-flight; bila reload gagal, proxy memakai snapshot sebelumnya. Staleness terburuk = 1 request, dan nilainya adalah snapshot valid terakhir, bukan data kosong.
 - **Eventual, stated lag ≤ 250 ms** untuk `request_log`: antrean batch flush tiap 250 ms; konsekuensi user-visible: log permintaan yang baru selesai bisa belum terlihat di console maksimal 250 ms; crash dapat kehilangan baris log beberapa ratus ms terakhir (diterima di quality-attributes rank 2; response client tidak pernah ikut hilang).
 - Lag punya bound dan reconciler: flush timer + fallback insert sinkron saat antrean penuh; tidak ada jalur "eventual tanpa batas".
+
+## Migration v6 → v7 (ADR-11)
+
+Perubahan additive: dua kolom nullable baru di `request_log`. `platform.Open` menyalin DB ke `goga.db.bak-7` sebelum langkah pertama bila versi 7 belum tercatat, lalu menjalankan langkah ini (idempoten):
+
+| Step | Ships alone | What it does | Verified by | Rollback |
+|---|---|---|---|---|
+| 1 expand `request_log.client_ip` | ya | `ALTER TABLE request_log ADD COLUMN client_ip TEXT` — semua baris lama otomatis NULL | `PRAGMA table_info(request_log)` punya kolom `client_ip`; baris lama terbaca NULL | `ALTER TABLE request_log DROP COLUMN client_ip` (SQLite ≥ 3.35) atau restore `.bak-7` |
+| 2 expand `request_log.ttft_ms` | ya | `ALTER TABLE request_log ADD COLUMN ttft_ms INTEGER CHECK (ttft_ms IS NULL OR ttft_ms >= 0)` — semua baris lama NULL | kolom ada; insert `ttft_ms = -1` ditolak CHECK | `ALTER TABLE request_log DROP COLUMN ttft_ms` atau restore `.bak-7` |
+| 3 record | ya | `schema_migrations` versi 7 dicatat (`v7-log-enrichment`) | `SELECT COUNT(*) FROM schema_migrations WHERE version = 7` = 1 | hapus row versi 7 (lalu ulangi) atau restore `.bak-7` |
+
+Karena kedua langkah hanya menambah kolom nullable, tidak ada backfill dan tidak ada dual write. Rehearsal: `scripts/data-check.sh` membangun DB v6, menambahkan kedua kolom, membuktikan baris lama terbaca NULL, `ttft_ms = -1` ditolak, nilai `client_ip`/`ttft_ms` tersimpan, dan restore `.bak-6` mengembalikan baris v6. `internal/platform/platform_test.go` `TestMigrateV6toV7` mengulang jalur yang sama lewat `platform.Open` + backup `.bak-7`.
 
 ## Migration v5 → v6 (ADR-10)
 

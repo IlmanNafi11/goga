@@ -1,4 +1,4 @@
--- Goga schema v6 — 2026-12-27 (ADR-10: virtual keys = api_keys diperluas + grant scope; tambahan dari v5 ADR-9).
+-- Goga schema v7 — 2026-12-27 (ADR-11: request_log + client_ip, ttft_ms; tambahan dari v6 ADR-10).
 -- Sumber kebenaran bentuk: docs/architecture/data.md.
 -- Owner: Access = users, api_keys, api_key_provider_models, api_key_routing_rules, admins;
 -- Provider Registry = providers, connections, provider_models, routing_rules, routing_rule_hops;
@@ -155,6 +155,8 @@ CREATE TABLE IF NOT EXISTS request_log (
   started_at        TEXT    NOT NULL,
   routing_rule_id   INTEGER,                    -- NULL: tanpa routing rule; terisi saat model cocok dengan routing_rules.identifier (ADR-9)
   resolved_model    TEXT,                       -- NULL: tidak ada hop yang menjawab; selain itu model provider konkret yang menjawab (ADR-9)
+  client_ip         TEXT,                       -- NULL: IP tidak diketahui (baris lama / sebelum v7); selain itu IP peer socket (c.IP(), bukan X-Forwarded-For) (ADR-11)
+  ttft_ms           INTEGER CHECK (ttft_ms IS NULL OR ttft_ms >= 0), -- NULL: tidak ada jawaban / sebelum first byte; selain itu ms dari awal request ke byte pertama provider (ADR-11)
   CHECK (status = 200 OR error_code <> ''),  -- non-200 wajib punya error_code; 200 boleh ber-error_code hanya untuk error mid-stream SSE
   CHECK (connection_id IS NULL OR provider_id IS NOT NULL)
 );

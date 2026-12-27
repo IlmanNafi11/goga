@@ -26,7 +26,7 @@ var schemaSQL string
 // Keep internal/platform/schema.sql byte-identical to docs/architecture/schema.sql
 // (TestSchemaMatchesDesign); a change there bumps this constant and ships as a
 // new migration step, never as an edit of an applied one.
-const schemaVersion = 6
+const schemaVersion = 7
 
 // SeedAdmin is called once after Open by the composition root: it seeds the
 // admin allowlist row from GOGA_BOOTSTRAP_ADMIN (email only, google_sub NULL).
@@ -151,6 +151,7 @@ func (d *DB) migrate() error {
 		{4, "v4-provider-models-weight", d.migrateV3toV4},
 		{5, "v5-routing-rules", d.migrateV4toV5},
 		{6, "v6-virtual-keys", d.migrateV5toV6},
+		{7, "v7-log-enrichment", d.migrateV6toV7},
 	}
 	if !hasData {
 		// Empty file: schema.sql already is the current shape; record every
@@ -433,6 +434,36 @@ CREATE TABLE IF NOT EXISTS api_key_routing_rules (
 		if _, err := d.Exec(s); err != nil {
 			_, _ = d.Exec(`ROLLBACK`)
 			_, _ = d.Exec(`PRAGMA foreign_keys=ON`)
+			return err
+		}
+	}
+	return nil
+}
+
+// migrateV6toV7 is ADR-11: request_log gains two nullable columns filled by
+// the proxy — client_ip (peer socket IP, never X-Forwarded-For) and ttft_ms
+// (ms from request start to the provider's first byte; NULL when no upstream
+// answered). Additive expand only; old rows read NULL. Idempotent: a table
+// already shaped v7 is left untouched.
+func (d *DB) migrateV6toV7() error {
+	cols := []struct {
+		name string
+		sql  string
+	}{
+		{"client_ip", `ALTER TABLE request_log ADD COLUMN client_ip TEXT`},
+		{"ttft_ms", `ALTER TABLE request_log ADD COLUMN ttft_ms INTEGER CHECK (ttft_ms IS NULL OR ttft_ms >= 0)`},
+	}
+	for _, col := range cols {
+		var n int
+		if err := d.QueryRow(
+			`SELECT COUNT(*) FROM pragma_table_info('request_log') WHERE name = ?`, col.name,
+		).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			continue
+		}
+		if _, err := d.Exec(col.sql); err != nil {
 			return err
 		}
 	}

@@ -79,6 +79,15 @@ func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, cands 
 					finalErr = werr
 					break
 				}
+				if !firstByteSent {
+					// TTFT: ms from request start to the first flushed SSE chunk
+					// (same measure as the provider/rule probe's first byte).
+					ttft := int(time.Since(st.started).Milliseconds())
+					if ttft < 0 {
+						ttft = 0
+					}
+					st.ttftMS = ttft
+				}
 				firstByteSent = true
 			}
 			if err != nil {

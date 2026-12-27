@@ -373,11 +373,18 @@ func (k *Console) putProvider(c fiber.Ctx, id int64) error {
 	return c.JSON(view)
 }
 
-// handleDashboard serves the Dashboard's 24-hour aggregate plus the newest
-// requests (10 rows) in one call. Metrics come from usagelog.Summary; a
-// failure is the single error envelope, never partial fake numbers.
+// handleDashboard is O12: the Dashboard's 24-hour aggregate plus the newest
+// requests (10 rows) in one call. Metrics come from usagelog.SummaryWindow
+// over [now-24h, now) plus the previous 24 h window for the comparison line
+// (ADR-11); recents are enriched with display names at read time. A failure
+// is the single error envelope, never partial fake numbers.
 func (k *Console) handleDashboard(c fiber.Ctx) error {
-	sum, err := k.deps.UsageLog.Summary(c.Context(), time.Now().UTC().Add(-24*time.Hour))
+	now := time.Now().UTC()
+	sum, err := k.deps.UsageLog.SummaryWindow(c.Context(), now.Add(-24*time.Hour), now)
+	if err != nil {
+		return k.failUsage(c, err)
+	}
+	prev, err := k.deps.UsageLog.SummaryWindow(c.Context(), now.Add(-48*time.Hour), now.Add(-24*time.Hour))
 	if err != nil {
 		return k.failUsage(c, err)
 	}
@@ -385,12 +392,21 @@ func (k *Console) handleDashboard(c fiber.Ctx) error {
 	if err != nil {
 		return k.failUsage(c, err)
 	}
+	k.enrichLogRows(c.Context(), page.Rows)
 	return c.JSON(fiber.Map{
-		"total_requests":   sum.TotalRequests,
-		"success_requests": sum.SuccessRequests,
-		"avg_latency_ms":   sum.AvgLatencyMS,
-		"total_tokens":     sum.TotalTokens,
-		"recent":           page.Rows,
+		"total_requests":            sum.TotalRequests,
+		"success_requests":          sum.SuccessRequests,
+		"errors":                    sum.TotalRequests - sum.SuccessRequests,
+		"avg_latency_ms":            sum.AvgLatencyMS,
+		"p95_latency_ms":            sum.P95LatencyMS,
+		"total_tokens":              sum.TotalTokens,
+		"prompt_tokens":             sum.PromptTokens,
+		"completion_tokens":         sum.CompletionTokens,
+		"previous_total_requests":   prev.TotalRequests,
+		"previous_success_requests": prev.SuccessRequests,
+		"previous_avg_latency_ms":   prev.AvgLatencyMS,
+		"previous_total_tokens":     prev.TotalTokens,
+		"recent":                    page.Rows,
 	})
 }
 
@@ -447,6 +463,7 @@ func (k *Console) handleLogs(c fiber.Ctx) error {
 	if err != nil {
 		return k.failUsage(c, err)
 	}
+	k.enrichLogRows(c.Context(), page.Rows)
 	return c.JSON(page)
 }
 

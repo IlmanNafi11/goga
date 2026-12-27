@@ -633,3 +633,87 @@ Aturan urutan: satu unit maju hanya bila check-nya hijau; check merah menghentik
 | Z7 UI dialog + scope + rate limits + secret | L | Z6 | `go test ./internal/console/ -run UI` |
 | Z8 docs + harness + todos | M | Z4, Z7 | `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` |
 
+## Routing v7 (2026-12-27) — Dashboard & Logs: halaman lengkap + enrichment log + UI System parity (ADR-11)
+
+Restated request: halaman Dashboard dan Logs console Goga punya semua kemampuan desain Straye (Dashboard: caption `Last 24 hours · updated HH.MM.SS`, Refresh, 4 stat card ber-icon dengan konteks nyata dari O12, card Recent requests dengan `View all logs`, tabel 8 kolom + stacked cards phone, pagination 52px; Logs: caption jumlah request, filter Status/Time range + Reset, tabel 44px + stacked cards phone, detail sheet lengkap termasuk TTFT) dan backend Go menyediakan data yang ditampilkan (IP client, TTFT, nama provider/virtual key/rule, count, p95, error count, split input/output, perbandingan 24 jam sebelumnya) tanpa mengubah file Straye.
+
+Rincian lengkap + asumsi A1–A7: `docs/architecture/plan.md` §Routing v7. Keputusan: [ADR-11](../docs/architecture/decisions/ADR-11-log-enrichment-dashboard-logs.md). UI blueprint: `docs/architecture/ui-system.md` §"Dashboard page — Straye parity & backend design" dan §"Logs page — Straye parity & backend design".
+
+Aturan urutan: satu unit maju hanya bila check-nya hijau; check merah menghentikan urutan. Satu unit = satu commit.
+
+### DA1: Schema v7 + migrasi v6→v7 (request_log.client_ip, request_log.ttft_ms)
+
+- Does: `internal/platform/platform.go`: `schemaVersion = 7`, `migrateV6toV7()` (idempoten: cek `pragma_table_info('request_log')` untuk `client_ip` dan `ttft_ms`, `ALTER TABLE request_log ADD COLUMN client_ip TEXT`, `ALTER TABLE request_log ADD COLUMN ttft_ms INTEGER CHECK (ttft_ms IS NULL OR ttft_ms >= 0)`); `docs/architecture/schema.sql` = `internal/platform/schema.sql` byte-identik v7; backup `goga.db.bak-7`.
+- Done when: `go test ./internal/platform/` hijau: `TestOpenAppliesSchemaV3` punya kolom baru nullable, `TestMigrateV6toV7` (baris lama NULL, `ttft_ms = -1` ditolak CHECK, `.bak-7`), `TestSchemaMatchesDesign`; `./scripts/data-check.sh` exit 0 dengan rehearsal v6→v7.
+- Proof: `go test ./internal/platform/ && cmp -s docs/architecture/schema.sql internal/platform/schema.sql && ./scripts/data-check.sh`
+- Touches: `internal/platform/platform.go`, `internal/platform/platform_test.go`, `internal/platform/schema.sql`, `docs/architecture/schema.sql`, `scripts/data-check.sh`
+- Depends on: none. Size: M.
+
+### DA2: Usage Log — LogEvent/LogRow enrichment columns, SummaryWindow (p95, split), Count (O32 data source)
+
+- Does: `internal/usagelog/usagelog.go`: `LogEvent` + `ClientIP string`, `TTFTMS int`; `LogRow` + `ClientIP *string`, `TTFTMS *int`, `ProviderName string`, `VirtualKeyName string`, `RuleIdentifier string`; `insertBatch`/`Query` include `client_ip`, `ttft_ms`; `Summary` delegates to `SummaryWindow(ctx, from, to)` which returns `P95LatencyMS` (nearest-rank), `PromptTokens`, `CompletionTokens`; `Count(ctx, from, to) (int64, error)`; invalid window → `ErrValidation`.
+- Done when: `go test ./internal/usagelog/` hijau: `TestQueryEnrichmentColumns` (client IP/TTFT/UA tersimpan dan NULL saat kosong), `TestSummaryWindowP95SplitAndCount` (p95 10 nilai = 1000, split 55/20, count 10, from > to → ErrValidation), test lama tetap hijau.
+- Proof: `go test ./internal/usagelog/`
+- Touches: `internal/usagelog/usagelog.go`, `internal/usagelog/usagelog_test.go`
+- Depends on: DA1. Size: M.
+
+### DA3: Proxy — client IP, TTFT, user agent di LogEvent
+
+- Does: `internal/proxy/handler.go`: `requestState` + `clientIP`, `ttftMS` (default -1), `userAgent`; `st.clientIP = c.IP()` dan `st.userAgent = c.Get("User-Agent")` setelah auth; `attempt` mengukur byte pertama body upstream (first byte timestamp, dikembalikan lewat `upstreamResult.ttftMS`) dan `forwardNonStream` menyalin `last.ttftMS`; `internal/proxy/stream.go` `forwardStream` mencatat TTFT saat chunk SSE pertama di-flush; `submitLog` mengisi `ClientIP`, `TTFTMS`, `UserAgent`.
+- Done when: `go test ./internal/proxy/` hijau termasuk `TestLogRecordsClientIPTTFTUserAgent`: `client_ip = 203.0.113.24` (socket peer) dengan `X-Forwarded-For: 198.51.100.7` palsu diabaikan, `user_agent = opencode/1.0`, `ttft_ms >= 0` dan `<= latency_ms`; test lama tetap hijau.
+- Proof: `go test ./internal/proxy/`
+- Touches: `internal/proxy/handler.go`, `internal/proxy/stream.go`, `internal/proxy/enrichment_test.go` (baru)
+- Depends on: DA2. Size: M.
+
+### DA4: Console — enrichment nama saat baca (O8/O12) + O32 log summary
+
+- Does: `internal/console/logs.go` (baru): `logNameResolver` (providers via `Registry.ListProviders`, rules via `RoutingSnapshot`, virtual key names via `Access.GetVirtualKey`), `enrichLogRows(ctx, rows)`; route `GET /admin/api/logs/summary` → `handleLogsSummary` (O32, `from`/`to` opsional RFC3339, default 24 jam, 422 untuk format salah / from > to); `handleLogs` memanggil `enrichLogRows`; `handleDashboard` (O12) memakai `SummaryWindow` untuk jendela sekarang dan sebelumnya dan mengembalikan `errors`, `p95_latency_ms`, `prompt_tokens`, `completion_tokens`, `previous_total_requests`, `previous_success_requests`, `previous_avg_latency_ms`, `previous_total_tokens` + `recent` ter-enrich.
+- Done when: `go test ./internal/console/ -run 'LogEnrichment'` hijau: O8 rows memuat `provider_name`, `virtual_key_name`, `rule_identifier`, `client_ip`, `ttft_ms`; O12 memuat field baru; O32 menghitung 2 baris default, 1 baris jendela sempit, 422 untuk format salah / from > to, 401 tanpa sesi; `go test ./internal/console/` tetap hijau.
+- Proof: `go test ./internal/console/`
+- Touches: `internal/console/handlers.go`, `internal/console/console.go`, `internal/console/logs.go` (baru), `internal/console/logs_test.go` (baru)
+- Depends on: DA2. Size: M.
+
+### DA5: UI — shared components (StatCard, StatusBadge, EmptyState), format helpers, types
+
+- Does: `internal/console/ui/src/lib/types.ts` (LogRow + `client_ip`, `ttft_ms`, `provider_name`, `virtual_key_name`, `rule_identifier`; `DashboardMetrics` + field baru; `LogsSummary`); `lib/format.ts` (`formatPctDelta`, `formatClock`, `rangeLabel`, `formatTtft`); `components/ui/stat-card.tsx`, `components/ui/status-badge.tsx`, `components/ui/empty-state.tsx` (baru).
+- Done when: `cd internal/console/ui && bun run build` sukses (tsc + vite).
+- Proof: `cd internal/console/ui && bun run build`
+- Touches: `internal/console/ui/src/lib/types.ts`, `internal/console/ui/src/lib/format.ts`, `internal/console/ui/src/components/ui/stat-card.tsx` (baru), `internal/console/ui/src/components/ui/status-badge.tsx` (baru), `internal/console/ui/src/components/ui/empty-state.tsx` (baru)
+- Depends on: DA4. Size: M.
+
+### DA6: UI — Dashboard rebuild sesuai Straye
+
+- Does: `Dashboard.tsx`: header `Dashboard` + caption `Last 24 hours · updated HH.MM.SS` + Refresh (desktop text button, phone 40×40 icon); 4 `StatCard` ber-icon dengan konteks nyata (`+N% vs yesterday`/`−N% vs yesterday`/`No data for yesterday`, `N errors`, `p95 <latency>`, `input X · output Y`); card Recent requests: header `Recent requests` + `Newest first · 10 per page` + `View all logs` link ke `/logs`; tabel grid 8 kolom (`Time`, `Type`, `Model`+provider name, `Latency`, `Tokens`, `IP`, `Virtual key`, `Rule`) 44px rows; stacked cards phone; O32 total untuk `Page X of Y`; empty `No requests yet` / `Send a request with a virtual key and it will appear here.`; error `Could not load recent requests.` + Retry; skeleton 104px cards + 5 rows; pagination footer 52px.
+- Done when: `bun run build` sukses; `go test ./internal/console/ -run UI` hijau (label `Last 24 hours · updated`, `View all logs`, `Newest first · 10 per page`, `No data for yesterday` ada di bundle); `./scripts/ui-parity-check.sh` exit 0.
+- Proof: `cd internal/console/ui && bun run build && cd - && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/pages/Dashboard.tsx`, `internal/console/ui_test.go`, `scripts/ui-parity-check.sh`
+- Depends on: DA5. Size: L.
+
+### DA7: UI — Logs rebuild sesuai Straye
+
+- Does: `Logs.tsx`: header `Logs` + caption `N requests · <range>` (O32) + phone top bar 56px + Refresh; filter bar Straye (`All statuses`, Time range dengan Calendar icon, custom range `From`/`To` + Apply + validasi, `Reset` ghost dengan X); tabel grid 7 kolom (`Time`, `Type`, `Model`+provider name, `Latency`, `Tokens`, `IP`, `Status`) 44px rows; stacked cards phone; detail sheet 420px kanan (bottom sheet phone) dengan `Request at <time>`, Status, Type, Model, Provider (nama), Routing rule, Latency (`1.2 s (TTFT N ms)`), Tokens + `(input · output)`, IP, Virtual key (nama), Error code, Attempts, User agent, Started at, Request id + Copy; empty states (`No requests in this time range.` / `No requests yet.`), error `Could not load logs.` + Retry; pagination 52px dengan O32 total.
+- Done when: `bun run build` sukses; `go test ./internal/console/ -run UI` hijau (label `All statuses`, `Choose a start date on or before the end date.`, `Copied`, `TTFT` ada di bundle); `./scripts/ui-parity-check.sh` exit 0.
+- Proof: `cd internal/console/ui && bun run build && cd - && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/pages/Logs.tsx`, `internal/console/ui_test.go`, `scripts/ui-parity-check.sh`
+- Depends on: DA5. Size: L.
+
+### DA8: e2e + harness + docs final
+
+- Does: `test/e2e/e2e_test.go` (assert log row memuat `client_ip`, `ttft_ms`, `provider_name`; O12 field baru; O32); `.verify/drives/f5-logs.sh` (assert `client_ip`/`ttft_ms`/`provider_name`/`virtual_key_name`/`rule_identifier` ada pada row F3, O32 default/window/422); `.verify/drives/f6-dashboard.sh` (assert O12 field baru + label bundle baru); `.verify/features/f5-logs.md` dan `f6-dashboard.md` diperbarui (hapus gotcha `user_agent`, catat stream flag gap); `.verify/drives/f0-page.sh` label Dashboard/Logs baru.
+- Done when: semua command proof exit 0 dan output tercatat di commit message.
+- Proof: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh`
+- Touches: `test/e2e/e2e_test.go`, `.verify/drives/f5-logs.sh`, `.verify/drives/f6-dashboard.sh`, `.verify/drives/f0-page.sh`, `.verify/features/f5-logs.md`, `.verify/features/f6-dashboard.md`, `docs/architecture/ui-system.md`, `tasks/todo.md`
+- Depends on: DA4, DA6, DA7. Size: M.
+
+**Checkpoint CP-DA (final)** — setelah DA8: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`; update `tasks/todo.md`.
+
+| Unit | Size | Depends on | Proof |
+|---|---|---|---|
+| DA1 schema v7 + migrasi v6→v7 | M | none | `go test ./internal/platform/ && ./scripts/data-check.sh` |
+| DA2 Usage Log enrichment + SummaryWindow + Count | M | DA1 | `go test ./internal/usagelog/` |
+| DA3 Proxy client IP + TTFT + user agent | M | DA2 | `go test ./internal/proxy/` |
+| DA4 Console enrichment + O12 + O32 | M | DA2 | `go test ./internal/console/` |
+| DA5 UI shared components + format + types | M | DA4 | `cd internal/console/ui && bun run build` |
+| DA6 Dashboard rebuild | L | DA5 | `go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
+| DA7 Logs rebuild | L | DA5 | `go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
+| DA8 e2e + harness + docs final | M | DA4, DA6, DA7 | `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` |

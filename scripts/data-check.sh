@@ -431,6 +431,53 @@ check("v4 rollback restore removes provider_models",
       m4.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='provider_models'").fetchone()[0] == 0)
 m4.close()
 
+# --- v6 -> v7 migration rehearsal (request_log gains client_ip + ttft_ms, ADR-11) ---
+v7db = os.path.join(tmp, "migrate-v7.db")
+v7 = sqlite3.connect(v7db)
+v7.execute("PRAGMA foreign_keys=ON")
+v7.executescript(schema)
+# Simulate a v6 database: drop the v7 additions and the version record,
+# keeping a pristine v6 request_log row.
+v7.execute("ALTER TABLE request_log DROP COLUMN ttft_ms")
+v7.execute("ALTER TABLE request_log DROP COLUMN client_ip")
+v7.execute("DELETE FROM schema_migrations WHERE version = 7")
+v7.execute("INSERT INTO users (email,name,is_active,created_at,updated_at) VALUES (?,?,?,?,?)",
+            ("v6@example.com", None, 1, now, now))
+v7.execute("INSERT INTO api_keys (user_id,key_hash,key_prefix,status,expires_at,revoked_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+            (1, "9" * 64, "sk-goga-V6xx", "active", None, None, now, now))
+v7.execute("INSERT INTO request_log (request_id,user_id,api_key_id,provider_id,connection_id,endpoint,model,status,error_code,attempts,prompt_tokens,completion_tokens,latency_ms,user_agent,started_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("req_V6OLD", 1, 1, 1, 1, "/v1/chat/completions", "gpt-4o", 200, "", 1, 8, 2, 412, "opencode/1.0", "2025-12-21T09:00:00.000Z"))
+v7.commit()
+v7.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+v7.close()
+shutil.copy2(v7db, v7db + ".bak-6")
+m7 = sqlite3.connect(v7db)
+m7.execute("PRAGMA foreign_keys=ON")
+m7.execute("ALTER TABLE request_log ADD COLUMN client_ip TEXT")
+m7.execute("ALTER TABLE request_log ADD COLUMN ttft_ms INTEGER CHECK (ttft_ms IS NULL OR ttft_ms >= 0)")
+m7.commit()
+m7_cols = [r[1] for r in m7.execute("PRAGMA table_info(request_log)")]
+m7_row = m7.execute("SELECT client_ip, ttft_ms, latency_ms FROM request_log WHERE request_id='req_V6OLD'").fetchone()
+check("v6->v7 migration adds request_log.client_ip and ttft_ms",
+      "client_ip" in m7_cols and "ttft_ms" in m7_cols, str(m7_cols))
+check("v6->v7 migration keeps old rows with NULL enrichment columns",
+      m7_row == (None, None, 412), str(m7_row))
+expect_integrity(m7,
+    "INSERT INTO request_log (request_id,user_id,api_key_id,provider_id,connection_id,endpoint,model,status,error_code,attempts,latency_ms,started_at,ttft_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+    ("req_BADTTFT", 1, 1, 1, 1, "/v1/chat/completions", "m", 200, "", 1, 1, "2025-12-21T09:00:00.000Z", -1),
+    "negative request_log.ttft_ms rejected by CHECK (ADR-11)")
+m7.execute("INSERT INTO request_log (request_id,user_id,api_key_id,provider_id,connection_id,endpoint,model,status,error_code,attempts,latency_ms,started_at,client_ip,ttft_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("req_V7OK", 1, 1, 1, 1, "/v1/chat/completions", "m", 200, "", 1, 500, "2025-12-21T09:01:00.000Z", "203.0.113.24", 120))
+m7.commit()
+check("v7 client_ip/ttft_ms accepted",
+      m7.execute("SELECT client_ip, ttft_ms FROM request_log WHERE request_id='req_V7OK'").fetchone() == ("203.0.113.24", 120))
+m7.close()
+shutil.copy2(v7db + ".bak-6", v7db)
+mc7 = sqlite3.connect(v7db)
+check("v7 rollback restore keeps v6 request_log row",
+      mc7.execute("SELECT latency_ms FROM request_log WHERE request_id='req_V6OLD'").fetchone()[0] == 412)
+mc7.close()
+
 shutil.rmtree(tmp)
 print("data-check:", "OK" if not failures else "%d failure(s)" % len(failures))
 sys.exit(1 if failures else 0)

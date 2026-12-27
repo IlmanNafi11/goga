@@ -106,6 +106,9 @@ type requestState struct {
 	hasUsage      bool
 	routingRuleID int64  // 0 = no routing rule matched (NULL)
 	resolvedModel string // "" = no hop answered (NULL)
+	clientIP      string // peer socket IP (c.IP(), never X-Forwarded-For); "" = unknown
+	ttftMS        int    // ms to provider first byte; -1 = not measured (no answer / pre-first-byte failure)
+	userAgent     string // client User-Agent; "" = NULL
 	// latencyOverride pins LatencyMS to the sentinel 0 (mid-stream SSE error:
 	// first byte was sent, so wall time is not the request latency).
 	latencyOverride bool
@@ -119,7 +122,7 @@ type requestState struct {
 // Handler serves the completions endpoint. Anything else is unsupported.
 func (p *Proxy) Handler() fiber.Handler {
 	return func(c fiber.Ctx) error {
-		st := &requestState{id: requestID(c), started: time.Now()}
+		st := &requestState{id: requestID(c), started: time.Now(), ttftMS: -1}
 		c.Set("X-Request-Id", st.id)
 
 		if c.Path() != Endpoint {
@@ -135,6 +138,8 @@ func (p *Proxy) Handler() fiber.Handler {
 			return nil // response already written; nothing to log (no user row exists for it)
 		}
 		st.principal = principal
+		st.clientIP = c.IP()
+		st.userAgent = c.Get("User-Agent")
 
 		body := c.Body()
 		if len(body) == 0 || len(body) > maxBodyBytes {
@@ -359,6 +364,7 @@ type upstreamResult struct {
 	status int
 	header http.Header
 	body   []byte
+	ttftMS int // ms from request start to first upstream body byte; -1 = unmeasured
 	err    error
 }
 
@@ -400,17 +406,52 @@ func (p *Proxy) attempt(c fiber.Ctx, st *requestState, body []byte, cand candida
 		return upstreamResult{conn: conn, err: err}
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
-	if err != nil {
-		p.fo.fail(conn.ID)
-		return upstreamResult{conn: conn, status: resp.StatusCode, err: err}
+	// First byte of the upstream body marks TTFT for the non-stream path too
+	// (the whole body is buffered below). Measured from the request start.
+	firstByteAt := time.Time{}
+	buf := make([]byte, 0, 4096)
+	tmp := make([]byte, 4096)
+	limited := io.LimitReader(resp.Body, maxBodyBytes)
+	for {
+		n, rerr := limited.Read(tmp)
+		if n > 0 {
+			if firstByteAt.IsZero() {
+				firstByteAt = time.Now()
+			}
+			buf = append(buf, tmp[:n]...)
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			p.fo.fail(conn.ID)
+			return upstreamResult{conn: conn, status: resp.StatusCode, err: rerr}
+		}
+		if int64(len(buf)) >= maxBodyBytes {
+			break
+		}
+	}
+	if !firstByteAt.IsZero() {
+		ttft := int(firstByteAt.Sub(st.started).Milliseconds())
+		if ttft < 0 {
+			ttft = 0
+		}
+		// Recorded on the result so failover keeps only the final attempt's value.
+		res := upstreamResult{conn: conn, status: resp.StatusCode, header: resp.Header.Clone(), body: buf}
+		res.ttftMS = ttft
+		if retryable(resp.StatusCode, nil) {
+			p.fo.fail(conn.ID)
+		} else {
+			p.fo.succeed(conn.ID)
+		}
+		return res
 	}
 	if retryable(resp.StatusCode, nil) {
 		p.fo.fail(conn.ID)
 	} else {
 		p.fo.succeed(conn.ID)
 	}
-	return upstreamResult{conn: conn, status: resp.StatusCode, header: resp.Header.Clone(), body: data}
+	return upstreamResult{conn: conn, status: resp.StatusCode, header: resp.Header.Clone(), body: buf}
 }
 
 // forwardNonStream relays a buffered completion with failover.
@@ -428,6 +469,9 @@ func (p *Proxy) forwardNonStream(c fiber.Ctx, st *requestState, body []byte, can
 			continue
 		}
 		break
+	}
+	if last.ttftMS >= 0 {
+		st.ttftMS = last.ttftMS
 	}
 
 	if last.err != nil || retryable(last.status, nil) || last.status == 0 {
@@ -514,6 +558,9 @@ func (p *Proxy) submitLog(st *requestState) {
 		CompletionTokens: -1,
 		RoutingRuleID:    st.routingRuleID,
 		ResolvedModel:    st.resolvedModel,
+		ClientIP:         st.clientIP,
+		TTFTMS:           st.ttftMS,
+		UserAgent:        st.userAgent,
 	}
 	if st.hasUsage {
 		ev.PromptTokens, ev.CompletionTokens = st.prompt, st.completion
