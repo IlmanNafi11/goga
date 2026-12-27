@@ -69,6 +69,13 @@ type testEnv struct {
 
 func newEnv(t *testing.T, opts ...Option) *testEnv {
 	t.Helper()
+	return newEnvWithLogConfig(t, usagelog.Config{FlushInterval: 20 * time.Millisecond}, opts...)
+}
+
+// newEnvWithLogConfig is newEnv with an explicit Usage Log config, for tests
+// that need the async writer to hold a batch longer than the default.
+func newEnvWithLogConfig(t *testing.T, logCfg usagelog.Config, opts ...Option) *testEnv {
+	t.Helper()
 	db, err := platform.Open(platform.Config{Path: filepath.Join(t.TempDir(), "goga.db")})
 	if err != nil {
 		t.Fatal(err)
@@ -89,7 +96,7 @@ func newEnv(t *testing.T, opts ...Option) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ul := usagelog.New(db, usagelog.Config{FlushInterval: 20 * time.Millisecond})
+	ul := usagelog.New(db, logCfg)
 	t.Cleanup(ul.Close)
 
 	env := &testEnv{t: t, db: db, access: acc, registry: reg, usagelog: ul, userID: u.ID, rawKey: issued.APIKey}

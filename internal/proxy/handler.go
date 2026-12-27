@@ -139,7 +139,10 @@ func (p *Proxy) Handler() fiber.Handler {
 		}
 		st.principal = principal
 		st.clientIP = c.IP()
-		st.userAgent = c.Get("User-Agent")
+		// c.Get is zero-copy and backed by fasthttp's per-connection request
+		// buffer, which the next request reuses; the log is written
+		// asynchronously, so the value must own its bytes (like requestID).
+		st.userAgent = strings.Clone(c.Get("User-Agent"))
 
 		body := c.Body()
 		if len(body) == 0 || len(body) > maxBodyBytes {
