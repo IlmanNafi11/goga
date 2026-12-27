@@ -39,6 +39,8 @@ func (k *Console) failAccess(c fiber.Ctx, err error) error {
 // failRegistry maps the Registry sentinels onto the contract codes.
 func (k *Console) failRegistry(c fiber.Ctx, err error) error {
 	switch {
+	case errors.Is(err, registry.ErrRuleNotFound):
+		return k.fail(c, 404, openaiapi.CodeNotFound, "routing rule tidak ditemukan")
 	case errors.Is(err, registry.ErrModelNotFound):
 		return k.fail(c, 404, openaiapi.CodeNotFound, "model tidak ditemukan")
 	case errors.Is(err, registry.ErrNotFound):
@@ -236,6 +238,28 @@ func (k *Console) handleProviders(c fiber.Ctx, rest string) error {
 			return k.failRegistry(c, err)
 		}
 		return c.SendStatus(204)
+	}
+	return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+}
+
+// handleRoutingRules serves O19-O24: list/create, get/update/delete and the
+// rule probe under /admin/api/routing-rules.
+func (k *Console) handleRoutingRules(c fiber.Ctx, rest string) error {
+	trimmed := strings.Trim(rest, "/")
+	// POST /routing-rules/{id}/probe (O24).
+	if parts := strings.Split(trimmed, "/"); len(parts) == 2 && parts[1] == "probe" {
+		if c.Method() != fiber.MethodPost {
+			return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+		}
+		id, err := strconv.ParseInt(parts[0], 10, 64)
+		if err != nil {
+			return k.fail(c, 422, openaiapi.CodeValidationFailed, "id routing rule tidak valid")
+		}
+		res, err := k.deps.Registry.ProbeRule(c.Context(), id)
+		if err != nil {
+			return k.failRegistry(c, err)
+		}
+		return c.JSON(res)
 	}
 	return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
 }
