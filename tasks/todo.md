@@ -125,7 +125,7 @@ Checklist dari `plan.md §Routing v8`. Unit maju hanya bila proof command exit 0
 - [x] A9 — Registry: `ListProviders` dua query JOIN (temuan 3.1) (S, none)
 - [x] A10 — Console: lookup referensi `listVirtualKeys` sekali per request (temuan 3.1) (S, A9)
 - [x] A11 — Access/Registry: `ListUsers` dan `ListRules` satu query (temuan 3.2, 3.3) (S, A9)
-- [ ] A12 — Console/Access/Registry: lookup model langsung + batch nama virtual key (temuan 3.4, 3.7) (M, A11)
+- [x] A12 — Console/Access/Registry: lookup model langsung + batch nama virtual key (temuan 3.4, 3.7) (M, A11)
 - [ ] A13 — Proxy/Registry: `ProviderModelRefs` sekali per request atau cache generation (temuan 3.5) (M, A12)
 - [ ] A14 — Proxy: `RoutingSnapshot` sekali per request (temuan 3.6) (S, A13)
 - [ ] A15 — Proxy: helper request upstream bersama + simplifikasi auth (temuan 4.5, 5.5) (S, A7)
