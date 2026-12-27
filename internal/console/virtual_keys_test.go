@@ -457,3 +457,82 @@ func TestConsoleErrorMessagesClean(t *testing.T) {
 		t.Fatalf("routing rule conflict message mentions provider/connection secret: %q", msg)
 	}
 }
+
+// The virtual keys list resolves provider/model/rule names for every row:
+// with multiple keys across different providers, models and rules, each row
+// has its names filled in (the reference lookup is loaded once per request,
+// not per row).
+func TestListVirtualKeysResolvesNames(t *testing.T) {
+	e := newEnv(t)
+	p1, p2 := seedRuleEnv(t, e)
+	resp, v := e.do(http.MethodPost, "/admin/api/routing-rules", ruleBody("rule-one", p1, "gpt-4o", `[]`), "ok")
+	if resp.StatusCode != 201 {
+		t.Fatalf("create rule-one = %d %v", resp.StatusCode, v)
+	}
+	rule1 := toJS(v["id"])
+	resp, v = e.do(http.MethodPost, "/admin/api/routing-rules", ruleBody("rule-two", p2, "gpt-4o-mini", `[]`), "ok")
+	if resp.StatusCode != 201 {
+		t.Fatalf("create rule-two = %d %v", resp.StatusCode, v)
+	}
+	rule2 := toJS(v["id"])
+
+	keys := []struct {
+		name, body string
+		wantProv   string
+		wantModel  string
+		wantRule   string
+	}{
+		{"key-one", vkBody("key-one", "", `[{"provider_id":`+p1+`,"model":"gpt-4o"}]`, `[`+rule1+`]`, "", ""), "openai-prod", "gpt-4o", "rule-one"},
+		{"key-two", vkBody("key-two", "", `[{"provider_id":`+p2+`,"model":"gpt-4o-mini"}]`, `[`+rule2+`]`, "", ""), "azure-east", "gpt-4o-mini", "rule-two"},
+	}
+	for _, k := range keys {
+		resp, v := e.do(http.MethodPost, "/admin/api/virtual-keys", k.body, "ok")
+		if resp.StatusCode != 201 {
+			t.Fatalf("create %s = %d %v", k.name, resp.StatusCode, v)
+		}
+	}
+
+	resp, v = e.do(http.MethodGet, "/admin/api/virtual-keys?page=1&page_size=10", "", "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("list = %d %v", resp.StatusCode, v)
+	}
+	rows, _ := v["virtual_keys"].([]any)
+	if len(rows) != 2 {
+		t.Fatalf("virtual_keys = %d, want 2", len(rows))
+	}
+	for _, item := range rows {
+		row, _ := item.(map[string]any)
+		name, _ := row["name"].(string)
+		var want struct{ prov, model, rule string }
+		if name == "key-one" {
+			want = struct{ prov, model, rule string }{"openai-prod", "gpt-4o", "rule-one"}
+		} else {
+			want = struct{ prov, model, rule string }{"azure-east", "gpt-4o-mini", "rule-two"}
+		}
+		scope, _ := row["scope"].(map[string]any)
+		models, _ := scope["models"].([]any)
+		if len(models) != 1 {
+			t.Fatalf("%s scope.models = %v, want 1", name, models)
+		}
+		m, _ := models[0].(map[string]any)
+		if m["provider_name"] != want.prov || m["model"] != want.model || m["provider_missing"] != false {
+			t.Fatalf("%s model view = %v, want provider=%s model=%s", name, m, want.prov, want.model)
+		}
+		rules, _ := scope["routing_rules"].([]any)
+		if len(rules) != 1 {
+			t.Fatalf("%s scope.routing_rules = %v, want 1", name, rules)
+		}
+		r, _ := rules[0].(map[string]any)
+		if r["identifier"] != want.rule {
+			t.Fatalf("%s rule view = %v, want identifier=%s", name, r, want.rule)
+		}
+		providers, _ := scope["providers"].([]any)
+		if len(providers) != 1 {
+			t.Fatalf("%s scope.providers = %v, want 1", name, providers)
+		}
+		pr, _ := providers[0].(map[string]any)
+		if pr["provider_name"] != want.prov {
+			t.Fatalf("%s provider view = %v, want provider_name=%s", name, pr, want.prov)
+		}
+	}
+}

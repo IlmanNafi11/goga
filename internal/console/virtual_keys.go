@@ -146,9 +146,10 @@ func (k *Console) listVirtualKeys(c fiber.Ctx) error {
 	if err != nil {
 		return k.failAccess(c, err)
 	}
+	lookup := k.newVirtualKeyLookup(c)
 	views := make([]virtualKeyView, 0, len(keys.VirtualKeys))
 	for _, kv := range keys.VirtualKeys {
-		views = append(views, k.buildVirtualKeyView(c, kv))
+		views = append(views, k.buildVirtualKeyView(kv, lookup))
 	}
 	return c.JSON(fiber.Map{
 		"virtual_keys": views,
@@ -209,7 +210,7 @@ func (k *Console) updateVirtualKey(c fiber.Ctx, id int64) error {
 	if err != nil {
 		return k.failAccess(c, err)
 	}
-	return c.JSON(k.buildVirtualKeyView(c, view))
+	return c.JSON(k.buildVirtualKeyView(view, k.newVirtualKeyLookup(c)))
 }
 
 func (k *Console) getVirtualKey(c fiber.Ctx, id int64) (virtualKeyView, error) {
@@ -217,14 +218,19 @@ func (k *Console) getVirtualKey(c fiber.Ctx, id int64) (virtualKeyView, error) {
 	if err != nil {
 		return virtualKeyView{}, err
 	}
-	return k.buildVirtualKeyView(c, kv), nil
+	return k.buildVirtualKeyView(kv, k.newVirtualKeyLookup(c)), nil
 }
 
-// buildVirtualKeyView joins Access grants with Registry provider/model/rule
-// names. A provider_model_id that no longer resolves (provider/model deleted)
-// stays listed with provider_missing: true and is excluded from the grouped
-// providers view; a deleted rule grant is omitted from routing_rules.
-func (k *Console) buildVirtualKeyView(c fiber.Ctx, kv access.VirtualKeyView) virtualKeyView {
+// virtualKeyLookup is the Registry reference data needed to render virtual
+// key views: provider names, provider model refs and routing rule ids. It is
+// loaded once per request rather than per row.
+type virtualKeyLookup struct {
+	providerNames map[int64]string
+	refByID       map[int64]registry.ModelRef
+	ruleNames     map[int64]string
+}
+
+func (k *Console) newVirtualKeyLookup(c fiber.Ctx) virtualKeyLookup {
 	ctx := c.Context()
 	providers, err := k.deps.Registry.ListProviders(ctx)
 	if err != nil {
@@ -244,6 +250,18 @@ func (k *Console) buildVirtualKeyView(c fiber.Ctx, kv access.VirtualKeyView) vir
 	for _, r := range rules {
 		ruleNames[r.ID] = r.Identifier
 	}
+	return virtualKeyLookup{providerNames: providerNames, refByID: refByID, ruleNames: ruleNames}
+}
+
+// buildVirtualKeyView joins Access grants with Registry provider/model/rule
+// names from the request's lookup. A provider_model_id that no longer resolves
+// (provider/model deleted) stays listed with provider_missing: true and is
+// excluded from the grouped providers view; a deleted rule grant is omitted
+// from routing_rules.
+func (k *Console) buildVirtualKeyView(kv access.VirtualKeyView, lookup virtualKeyLookup) virtualKeyView {
+	providerNames := lookup.providerNames
+	refByID := lookup.refByID
+	ruleNames := lookup.ruleNames
 
 	scope := virtualKeyScopeView{
 		Providers:    make([]virtualKeyScopeProviderView, 0),
