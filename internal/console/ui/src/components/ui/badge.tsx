@@ -9,9 +9,7 @@ const badgeVariants = cva(
       variant: {
         success: "bg-[var(--color-success-muted)] text-[var(--color-success-muted-foreground)]",
         destructive: "bg-[var(--color-destructive-muted)] text-[var(--color-destructive-muted-foreground)]",
-        warning: "bg-[var(--color-warning-muted)] text-[var(--color-warning-muted-foreground)]",
         secondary: "bg-[var(--color-muted)] text-[var(--color-muted-foreground)]",
-        outline: "border border-[var(--color-border)] text-[var(--color-foreground)]",
       },
     },
     defaultVariants: { variant: "secondary" },

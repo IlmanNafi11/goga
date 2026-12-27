@@ -143,12 +143,6 @@ export const RESET_PERIODS: { code: string; label: string; short: string }[] = [
   { code: "30d", label: "Monthly", short: "mo" },
 ]
 
-/** Full reset-period label for a period code ("1m" -> "Every minute"). */
-export function formatResetPeriod(code: string | null | undefined): string {
-  if (!code) return "—"
-  return RESET_PERIODS.find((p) => p.code === code)?.label ?? code
-}
-
 function resetPeriodShort(code: string | null | undefined): string {
   if (!code) return ""
   return RESET_PERIODS.find((p) => p.code === code)?.short ?? code

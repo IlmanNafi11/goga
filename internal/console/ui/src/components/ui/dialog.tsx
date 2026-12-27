@@ -7,10 +7,6 @@ function Dialog(props: React.ComponentProps<typeof DialogPrimitive.Root>) {
   return <DialogPrimitive.Root {...props} />
 }
 
-function DialogTrigger(props: React.ComponentProps<typeof DialogPrimitive.Trigger>) {
-  return <DialogPrimitive.Trigger {...props} />
-}
-
 function DialogClose(props: React.ComponentProps<typeof DialogPrimitive.Close>) {
   return <DialogPrimitive.Close {...props} />
 }
@@ -98,7 +94,6 @@ function DialogFooter({ className, ...props }: React.ComponentProps<"div">) {
 
 export {
   Dialog,
-  DialogTrigger,
   DialogClose,
   DialogOverlay,
   DialogContent,

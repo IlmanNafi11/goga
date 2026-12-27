@@ -44,19 +44,22 @@ Defined once in `internal/console/ui/src/styles/globals.css` under `@theme` and 
 | Select | `src/components/ui/select.tsx` | `@radix-ui/react-select` | Logs filters, pagination rows-per-page, dialogs |
 | Checkbox | `src/components/ui/checkbox.tsx` | `@radix-ui/react-checkbox` | Virtual keys scope (W10) |
 | Switch | `src/components/ui/switch.tsx` | `@radix-ui/react-switch` | Providers enabled toggles (W9) |
-| Badge | `src/components/ui/badge.tsx` | CVA | Logs status, chips |
-| Card | `src/components/ui/card.tsx` | — | Dashboard stat cards |
-| Table | `src/components/ui/table.tsx` | — | Dashboard, Logs, Providers, Routing rules, Virtual keys |
+| Badge | `src/components/ui/badge.tsx` | CVA | Logs status, chips (variants: success, destructive, secondary) |
 | Dialog | `src/components/ui/dialog.tsx` | `@radix-ui/react-dialog` | Create/Edit dialogs, Logs detail sheet |
 | AlertDialog | `src/components/ui/alert-dialog.tsx` | `@radix-ui/react-alert-dialog` | destructive confirms |
 | DropdownMenu | `src/components/ui/dropdown-menu.tsx` | `@radix-ui/react-dropdown-menu` | theme menu, account menu, row actions |
-| Tooltip | `src/components/ui/tooltip.tsx` | `@radix-ui/react-tooltip` | icon buttons |
+| TooltipProvider | `src/components/ui/tooltip.tsx` | `@radix-ui/react-tooltip` | app root (`App.tsx`); no Tooltip consumers currently |
 | Popover | `src/components/ui/popover.tsx` | `@radix-ui/react-popover` | filter popovers |
 | Command | `src/components/ui/command.tsx` | `cmdk` | comboboxes (W10) |
+| Combobox | `src/components/ui/combobox.tsx` | Popover + Command | provider/model pickers (Routing rules, Virtual keys) |
 | Sonner (toast) | `src/components/ui/sonner.tsx` | `sonner` | toasts |
 | Skeleton | `src/components/ui/skeleton.tsx` | — | loading states |
-| Separator | `src/components/ui/separator.tsx` | `@radix-ui/react-separator` | layout |
 | Pagination | `src/components/ui/pagination.tsx` | Select + Button | all tables |
+| StatCard | `src/components/ui/stat-card.tsx` | — | Dashboard stat cards (ADR-11) |
+| StatusBadge | `src/components/ui/status-badge.tsx` | Badge | Logs/Dashboard status (ADR-11) |
+| EmptyState | `src/components/ui/empty-state.tsx` | — | empty lists (ADR-11) |
+| ScopeChecklist | `src/components/ui/scope-checklist.tsx` | Checkbox | Virtual keys scope (ADR-10) |
+| RateLimitRow | `src/components/ui/rate-limit-row.tsx` | Input + Select | Virtual keys limits (ADR-10) |
 
 Shell-specific components: `src/layouts/AppShell.tsx` (sidebar 240px ≥1024px, 64px icon rail 768–1023px, 64px bottom nav <768px with 5 fixed destinations, theme menu Light/Dark/System, account menu with email + Sign out), `src/components/brand-mark.tsx`.
 

@@ -54,33 +54,6 @@ export interface LogsSummary {
   to: string
 }
 
-export interface UserRow {
-  id: number
-  email: string
-  name: string | null
-  is_active: boolean
-  created_at: string
-  updated_at: string
-}
-
-export interface APIKeyView {
-  id: number
-  user_id: number
-  api_key_prefix: string
-  status: "active" | "revoked"
-  expires_at: string
-  revoked_at: string | null
-  created_at: string
-}
-
-export interface IssuedAPIKey {
-  id: number
-  user_id: number
-  api_key: string
-  api_key_prefix: string
-  expires_at: string
-}
-
 export interface ConnectionView {
   id: number
   api_key_prefix: string
@@ -239,13 +212,6 @@ export interface VirtualKeysPage {
   page: number
   page_size: number
 }
-
-export interface VirtualKeyScopeInput {
-  provider_models: { provider_id: number; model: string }[]
-  routing_rules: number[]
-}
-
-export type VirtualKeyLimitsInput = VirtualKeyLimitsView
 
 export interface IssuedVirtualKey {
   id: number

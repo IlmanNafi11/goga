@@ -11,7 +11,6 @@ import {
   Sun,
   LogOut,
   Check,
-  MoreHorizontal,
 } from "lucide-react"
 import { api } from "@/lib/api"
 import { useAuth } from "@/lib/auth"
@@ -268,7 +267,3 @@ export function AppShell() {
   )
 }
 
-/** Small helper for the mobile "More" affordance in later screens. */
-export function MoreIcon() {
-  return <MoreHorizontal className="size-4" />
-}
