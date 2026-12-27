@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"goga/internal/platform"
@@ -59,7 +60,7 @@ type APIKeyView struct {
 	UserID       int64      `json:"user_id"`
 	APIKeyPrefix string     `json:"api_key_prefix"`
 	Status       string     `json:"status"`
-	ExpiresAt    time.Time  `json:"expires_at"`
+	ExpiresAt    *time.Time `json:"expires_at"`
 	RevokedAt    *time.Time `json:"revoked_at"`
 	CreatedAt    time.Time  `json:"created_at"`
 }
@@ -76,6 +77,10 @@ type IssuedAPIKey struct {
 // Store is the Access service over the shared database.
 type Store struct {
 	db *platform.DB
+
+	polMu    sync.RWMutex
+	polGen   uint64
+	policies map[int64]VirtualKeyPolicy
 }
 
 // New builds the Access service. The database already carries the schema.
@@ -200,8 +205,8 @@ func (s *Store) IssueAPIKey(ctx context.Context, userID int64, expiresAt time.Ti
 	ts := formatTS(now())
 	exp := formatTS(expiresAt)
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO api_keys(user_id, key_hash, key_prefix, expires_at, created_at) VALUES(?,?,?,?,?)`,
-		userID, hashKey(raw), raw[:prefixLen], exp, ts)
+		`INSERT INTO api_keys(user_id, key_hash, key_prefix, expires_at, created_at, updated_at) VALUES(?,?,?,?,?,?)`,
+		userID, hashKey(raw), raw[:prefixLen], exp, ts, ts)
 	if err != nil {
 		if isUniqueViolation(err) {
 			return IssuedAPIKey{}, fmt.Errorf("%w: key collision, retry", ErrConflict)
@@ -222,7 +227,8 @@ func (s *Store) ValidateAPIKey(ctx context.Context, rawKey string) (Principal, e
 		return Principal{}, ErrInvalidKey
 	}
 	var p Principal
-	var status, expires string
+	var status string
+	var expires *string
 	var revokedAt *string
 	var userActive int
 	err := s.db.QueryRowContext(ctx, `
@@ -242,14 +248,16 @@ func (s *Store) ValidateAPIKey(ctx context.Context, rawKey string) (Principal, e
 	if status != "active" || revokedAt != nil {
 		return Principal{}, ErrKeyRevoked
 	}
-	exp, err := parseTS(expires)
-	if err != nil {
-		return Principal{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	if expires != nil {
+		exp, err := parseTS(*expires)
+		if err != nil {
+			return Principal{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		if !exp.After(now()) {
+			return Principal{}, ErrKeyExpired
+		}
+		p.ExpiresAt = exp
 	}
-	if !exp.After(now()) {
-		return Principal{}, ErrKeyExpired
-	}
-	p.ExpiresAt = exp
 	return p, nil
 }
 
@@ -286,12 +294,17 @@ func (s *Store) ListAPIKeys(ctx context.Context, userID int64) ([]APIKeyView, er
 	var out []APIKeyView
 	for rows.Next() {
 		var k APIKeyView
-		var exp, created string
+		var exp *string
+		var created string
 		var revoked *string
 		if err := rows.Scan(&k.ID, &k.UserID, &k.APIKeyPrefix, &k.Status, &exp, &revoked, &created); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
-		k.ExpiresAt, _ = parseTS(exp)
+		if exp != nil {
+			if t, err := parseTS(*exp); err == nil {
+				k.ExpiresAt = &t
+			}
+		}
 		k.CreatedAt, _ = parseTS(created)
 		if revoked != nil {
 			if t, err := parseTS(*revoked); err == nil {
