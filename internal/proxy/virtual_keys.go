@@ -17,6 +17,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 
 	"goga/internal/access"
+	"goga/internal/registry"
 	"goga/pkg/openaiapi"
 )
 
@@ -223,12 +224,12 @@ type modelPair struct {
 }
 
 // grantedProviderModels resolves the policy's provider_model_id grants through
-// the registry's current provider model list. Dangling grants are dropped.
-func (p *Proxy) grantedProviderModels(policy access.VirtualKeyPolicy) []modelPair {
+// the registry's current provider model list (read once per request by the
+// caller). Dangling grants are dropped.
+func (p *Proxy) grantedProviderModels(policy access.VirtualKeyPolicy, refs []registry.ModelRef) []modelPair {
 	if len(policy.Scope.ProviderModelIDs) == 0 {
 		return nil
 	}
-	refs := p.registry.ProviderModelRefs()
 	byID := make(map[int64]modelPair, len(refs))
 	for _, r := range refs {
 		byID[r.ID] = modelPair{ProviderID: r.ProviderID, Model: r.Model}
@@ -246,7 +247,7 @@ func (p *Proxy) grantedProviderModels(policy access.VirtualKeyPolicy) []modelPai
 // It returns the granted provider ids for a raw model (empty when the request
 // is a granted rule identifier, in which case the rule's hops are used) and
 // whether the request is allowed.
-func (p *Proxy) scopeDecision(policy access.VirtualKeyPolicy, model string) (allowed bool, matchedRule bool, providers map[int64]struct{}) {
+func (p *Proxy) scopeDecision(policy access.VirtualKeyPolicy, model string, refs []registry.ModelRef) (allowed bool, matchedRule bool, providers map[int64]struct{}) {
 	want := strings.ToLower(strings.TrimSpace(model))
 
 	// A granted rule identifier is allowed and uses the rule's hops.
@@ -272,7 +273,7 @@ func (p *Proxy) scopeDecision(policy access.VirtualKeyPolicy, model string) (all
 	}
 
 	providers = make(map[int64]struct{})
-	for _, pair := range p.grantedProviderModels(policy) {
+	for _, pair := range p.grantedProviderModels(policy, refs) {
 		if strings.ToLower(pair.Model) == want {
 			providers[pair.ProviderID] = struct{}{}
 		}
@@ -299,7 +300,7 @@ func (p *Proxy) loadPolicy(ctx context.Context, apiKeyID int64) (access.VirtualK
 // scopedModelIDs filters O25's list for a restricted key: granted rule
 // identifiers (sorted) followed by granted provider model names (sorted,
 // deduplicated). Dangling grants (deleted rule/model) are dropped.
-func (p *Proxy) scopedModelIDs(policy access.VirtualKeyPolicy) []string {
+func (p *Proxy) scopedModelIDs(policy access.VirtualKeyPolicy, refs []registry.ModelRef) []string {
 	seen := make(map[string]struct{})
 	ruleIDs := make(map[int64]struct{}, len(policy.Scope.RuleIDs))
 	for _, id := range policy.Scope.RuleIDs {
@@ -320,7 +321,7 @@ func (p *Proxy) scopedModelIDs(policy access.VirtualKeyPolicy) []string {
 	sort.Strings(ruleNames)
 
 	modelNames := make([]string, 0)
-	for _, pair := range p.grantedProviderModels(policy) {
+	for _, pair := range p.grantedProviderModels(policy, refs) {
 		if _, dup := seen[pair.Model]; dup {
 			continue
 		}

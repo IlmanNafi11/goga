@@ -269,21 +269,49 @@ func (s *Store) FindModelID(ctx context.Context, providerID int64, model string)
 
 // ProviderModelRefs returns every registered provider model identity, for
 // resolving virtual key model grants (ADR-10). Lookup is by id so grants are
-// immune to model renames and treat a deleted model as dangling.
+// immune to model renames and treat a deleted model as dangling. The list is
+// cached per registry generation (loaded once until Invalidate), and callers
+// receive their own copy.
 func (s *Store) ProviderModelRefs() []ModelRef {
-	rows, err := s.db.Query(`SELECT id, provider_id, model FROM provider_models ORDER BY id`)
+	s.mu.RLock()
+	fresh, gen, cached := !s.modelRefsDirty, s.generation, s.modelRefs
+	s.mu.RUnlock()
+	if fresh {
+		return copyModelRefs(cached)
+	}
+	out, err := s.loadModelRefs()
 	if err != nil {
 		return nil
 	}
+	s.mu.Lock()
+	if s.generation == gen {
+		s.modelRefs = out
+		s.modelRefsDirty = false
+	}
+	s.mu.Unlock()
+	return copyModelRefs(out)
+}
+
+func (s *Store) loadModelRefs() ([]ModelRef, error) {
+	rows, err := s.db.Query(`SELECT id, provider_id, model FROM provider_models ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
 	defer rows.Close()
-	var out []ModelRef
+	out := make([]ModelRef, 0)
 	for rows.Next() {
 		var r ModelRef
 		if err := rows.Scan(&r.ID, &r.ProviderID, &r.Model); err != nil {
-			return nil
+			return nil, err
 		}
 		out = append(out, r)
 	}
+	return out, rows.Err()
+}
+
+func copyModelRefs(in []ModelRef) []ModelRef {
+	out := make([]ModelRef, len(in))
+	copy(out, in)
 	return out
 }
 

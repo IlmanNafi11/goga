@@ -73,9 +73,11 @@ type Store struct {
 	mu              sync.RWMutex
 	snapshot        []Connection
 	routingSnapshot []RoutingRule
+	modelRefs       []ModelRef
 	generation      uint64
 	dirty           bool
 	routingDirty    bool
+	modelRefsDirty  bool
 	lastErr         error
 	reloadTimeout   time.Duration
 	reload          sync.Mutex // single-flight: one reload at a time
@@ -92,7 +94,7 @@ func New(db *platform.DB, key []byte) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, aead: a, dirty: true, routingDirty: true, reloadTimeout: defaultReloadTimeout, probeTimeout: defaultProbeTimeout}, nil
+	return &Store{db: db, aead: a, dirty: true, routingDirty: true, modelRefsDirty: true, reloadTimeout: defaultReloadTimeout, probeTimeout: defaultProbeTimeout}, nil
 }
 
 // Invalidate marks the snapshot stale and bumps the generation. Called by the
@@ -102,6 +104,7 @@ func (s *Store) Invalidate() {
 	s.generation++
 	s.dirty = true
 	s.routingDirty = true
+	s.modelRefsDirty = true
 	s.mu.Unlock()
 }
 

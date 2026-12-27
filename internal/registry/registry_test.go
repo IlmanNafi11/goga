@@ -763,3 +763,38 @@ func TestListProvidersMatchesGetProvider(t *testing.T) {
 		}
 	}
 }
+
+// ProviderModelRefs reflects model writes: AddModel invalidates the cached
+// list, DeleteModel too.
+func TestProviderModelRefsCacheInvalidated(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	p := mustProvider(t, s, "models", conn("sk-models-123456789"))
+	if refs := s.ProviderModelRefs(); len(refs) != 0 {
+		t.Fatalf("initial refs = %d, want 0", len(refs))
+	}
+	m1, err := s.AddModel(ctx, p.ID, ModelInput{Model: "gpt-4o"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := s.AddModel(ctx, p.ID, ModelInput{Model: "gpt-4o-mini"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs := s.ProviderModelRefs()
+	if len(refs) != 2 || refs[0].ID != m1.ID || refs[1].ID != m2.ID {
+		t.Fatalf("refs after add = %+v, want ids %d,%d", refs, m1.ID, m2.ID)
+	}
+	if err := s.DeleteModel(ctx, p.ID, m1.ID); err != nil {
+		t.Fatal(err)
+	}
+	refs = s.ProviderModelRefs()
+	if len(refs) != 1 || refs[0].ID != m2.ID {
+		t.Fatalf("refs after delete = %+v, want only %d", refs, m2.ID)
+	}
+	// Mutating the returned slice never corrupts the cache.
+	refs[0].Model = "mutated"
+	if got := s.ProviderModelRefs(); got[0].Model != "gpt-4o-mini" {
+		t.Fatalf("cache corrupted by caller mutation: %+v", got)
+	}
+}

@@ -176,7 +176,8 @@ func (p *Proxy) Handler() fiber.Handler {
 			return writeError(c, st.id, code, msg)
 		}
 		if st.policy.Scope.Restricted {
-			allowed, matchedRule, providers := p.scopeDecision(st.policy, st.model)
+			refs := p.registry.ProviderModelRefs()
+			allowed, matchedRule, providers := p.scopeDecision(st.policy, st.model, refs)
 			if !allowed {
 				st.status, st.errCode = 403, string(openaiapi.CodeModelNotAllowed)
 				p.submitLog(st)
@@ -304,7 +305,7 @@ func (p *Proxy) ModelsHandler() fiber.Handler {
 		}
 		var ids []string
 		if pol.Scope.Restricted {
-			ids = p.scopedModelIDs(pol)
+			ids = p.scopedModelIDs(pol, p.registry.ProviderModelRefs())
 		} else {
 			ids, err = p.registry.ListAvailableModels()
 			if err != nil {
