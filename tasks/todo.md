@@ -138,5 +138,5 @@ Checklist dari `plan.md §Routing v8`. Unit maju hanya bila proof command exit 0
 - [ ] A22 — Docs, bundle sinkron, dan gate final (M, A19, A21)
 - [x] **CP-A1** — `make verify` + `go test -race ./...` (setelah A4)
 - [x] **CP-A2** — `make verify && ./scripts/verify.sh` (setelah A14)
-- [ ] **CP-A3** — `(cd internal/console/ui && bun run build) && make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` (setelah A21)
+- [x] **CP-A3** — `(cd internal/console/ui && bun run build) && make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` (setelah A21)
 - [ ] **CP-A4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...`
