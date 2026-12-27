@@ -83,3 +83,107 @@ export function formatProbeLatency(ms: number): string {
   if (ms < 1000) return `${Math.round(ms)} ms`
   return `${(ms / 1000).toFixed(2)} s`
 }
+
+/** Reset-period codes (contracts O26-O29) in display order. */
+export const RESET_PERIODS: { code: string; label: string; short: string }[] = [
+  { code: "1m", label: "Every minute", short: "min" },
+  { code: "5m", label: "Every 5 minutes", short: "5 min" },
+  { code: "15m", label: "Every 15 minutes", short: "15 min" },
+  { code: "30m", label: "Every 30 minutes", short: "30 min" },
+  { code: "1h", label: "Hourly", short: "hr" },
+  { code: "6h", label: "Every 6 hours", short: "6 hr" },
+  { code: "1d", label: "Daily", short: "day" },
+  { code: "7d", label: "Weekly", short: "wk" },
+  { code: "30d", label: "Monthly", short: "mo" },
+]
+
+/** Full reset-period label for a period code ("1m" -> "Every minute"). */
+export function formatResetPeriod(code: string | null | undefined): string {
+  if (!code) return "—"
+  return RESET_PERIODS.find((p) => p.code === code)?.label ?? code
+}
+
+function resetPeriodShort(code: string | null | undefined): string {
+  if (!code) return ""
+  return RESET_PERIODS.find((p) => p.code === code)?.short ?? code
+}
+
+/** Masked key display: the stored 12-char prefix plus an ellipsis; never the secret. */
+export function maskedKey(prefix: string | null | undefined): string {
+  if (!prefix) return "-"
+  return `${prefix}…`
+}
+
+/** "2 providers · 5 models · 1 rule" style summary from the O26 scope view. */
+export function formatScopeSummary(scope: {
+  providers: { models: string[] }[]
+  models: { model: string }[]
+  routing_rules: { identifier: string }[]
+}): string {
+  const providers = scope.providers.filter((p) => p.models.length > 0).length
+  const models = scope.models.length
+  const rules = scope.routing_rules.length
+  if (providers === 0 && models === 0 && rules === 0) return "-"
+  const parts: string[] = []
+  if (providers > 0) parts.push(`${providers} provider${providers === 1 ? "" : "s"}`)
+  if (models > 0) parts.push(`${models} model${models === 1 ? "" : "s"}`)
+  if (rules > 0) parts.push(`${rules} rule${rules === 1 ? "" : "s"}`)
+  return parts.join(" · ")
+}
+
+function compactCount(n: number, suffix: string): string {
+  if (n >= 1_000_000) {
+    const v = n / 1_000_000
+    return `${Number.isInteger(v) ? v : v.toFixed(1).replace(/\.0$/, "")}M ${suffix}`
+  }
+  if (n >= 1_000) {
+    const v = n / 1_000
+    return `${Number.isInteger(v) ? v : v.toFixed(1).replace(/\.0$/, "")}K ${suffix}`
+  }
+  return `${n} ${suffix}`
+}
+
+/**
+ * "1M tok/min · 120 req/min · 5 IPs/hr" style rate-limit summary, or "-" when
+ * every limit is unlimited (null).
+ */
+export function formatLimitsSummary(limits: {
+  max_tokens: number | null
+  max_tokens_period: string | null
+  max_requests: number | null
+  max_requests_period: string | null
+  max_ips: number | null
+  max_ips_period: string | null
+}): string {
+  const parts: string[] = []
+  if (limits.max_tokens !== null && limits.max_tokens !== undefined) {
+    parts.push(`${compactCount(limits.max_tokens, "tok")}/${resetPeriodShort(limits.max_tokens_period)}`)
+  }
+  if (limits.max_requests !== null && limits.max_requests !== undefined) {
+    parts.push(`${limits.max_requests} req/${resetPeriodShort(limits.max_requests_period)}`)
+  }
+  if (limits.max_ips !== null && limits.max_ips !== undefined) {
+    parts.push(`${limits.max_ips} IP${limits.max_ips === 1 ? "" : "s"}/${resetPeriodShort(limits.max_ips_period)}`)
+  }
+  return parts.length > 0 ? parts.join(" · ") : "-"
+}
+
+export interface ExpiryDisplay {
+  text: string
+  caption: string | null
+  expired: boolean
+}
+
+/** Expiry column display: null -> Never; future -> date + "In Nd"; past -> Expired. */
+export function formatExpiry(iso: string | null | undefined, now: number = Date.now()): ExpiryDisplay {
+  if (!iso) return { text: "Never", caption: null, expired: false }
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return { text: "-", caption: null, expired: false }
+  const dateText = `${MONTHS[d.getMonth()]} ${pad2(d.getDate())}, ${d.getFullYear()}`
+  const diff = d.getTime() - now
+  if (diff <= 0) return { text: dateText, caption: null, expired: true }
+  const days = Math.floor(diff / 86_400_000)
+  if (days >= 1) return { text: dateText, caption: `In ${days}d`, expired: false }
+  const hours = Math.max(1, Math.floor(diff / 3_600_000))
+  return { text: dateText, caption: `In ${hours}h`, expired: false }
+}
