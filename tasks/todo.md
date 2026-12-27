@@ -93,4 +93,4 @@ Checklist dari [plan.md §Routing v6](plan.md) dan ADR-10. Unit maju hanya bila 
 - [x] Z6 — UI list/table/cards/pagination/delete (L, Z3, Z5)
 - [x] Z7 — UI create/edit dialog + scope + rate limits + secret block (L, Z6)
 - [x] Z8 — docs + harness + todos final (M, Z4, Z7)
-- [ ] **CP-Z** — final gate: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`
+- [x] **CP-Z** — final gate: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`
