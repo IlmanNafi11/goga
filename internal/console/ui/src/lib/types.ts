@@ -16,6 +16,42 @@ export interface LogRow {
   latency_ms: number
   user_agent: string | null
   started_at: string
+  /** Present when the request matched a routing rule (ADR-9). */
+  routing_rule_id?: number | null
+  /** Concrete provider model that answered (ADR-9); null when no hop answered. */
+  resolved_model?: string | null
+  /** Peer socket IP; null for rows written before schema v7 (ADR-11). */
+  client_ip: string | null
+  /** ms from request start to the provider's first byte; null when no upstream answered (ADR-11). */
+  ttft_ms: number | null
+  /** Display names resolved at read time; "" when the target was deleted (ADR-11). */
+  provider_name: string
+  virtual_key_name: string
+  rule_identifier: string
+}
+
+/** O12: Dashboard 24-hour aggregate (contracts.md). */
+export interface DashboardMetrics {
+  total_requests: number
+  success_requests: number
+  errors: number
+  avg_latency_ms: number
+  p95_latency_ms: number
+  total_tokens: number
+  prompt_tokens: number
+  completion_tokens: number
+  previous_total_requests: number
+  previous_success_requests: number
+  previous_avg_latency_ms: number
+  previous_total_tokens: number
+  recent: LogRow[]
+}
+
+/** O32: count of request_log rows in one time window. */
+export interface LogsSummary {
+  total_requests: number
+  from: string
+  to: string
 }
 
 export interface UserRow {

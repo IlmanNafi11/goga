@@ -40,6 +40,52 @@ export function formatSuccessRate(success: number, total: number): string | null
   return `${((success / total) * 100).toFixed(1)}%`
 }
 
+/**
+ * Change against yesterday's 24 h window: "+18% vs yesterday",
+ * "−6% vs yesterday" (sign + ASCII digits), or "No data for yesterday" when
+ * the previous window had no requests.
+ */
+export function formatPctDelta(now: number, prev: number): string {
+  if (prev <= 0) return "No data for yesterday"
+  const pct = Math.round(((now - prev) / prev) * 100)
+  if (pct > 0) return `+${pct}% vs yesterday`
+  if (pct < 0) return `−${Math.abs(pct)}% vs yesterday`
+  return "0% vs yesterday"
+}
+
+/** Local clock "HH.MM.SS" (24h with dots), used by the Dashboard "updated" caption. */
+export function formatClock(date: Date): string {
+  return `${pad2(date.getHours())}.${pad2(date.getMinutes())}.${pad2(date.getSeconds())}`
+}
+
+/** TTFT display: "<n> ms" when known, "-" when the row has no first-byte time. */
+export function formatTtft(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined) return "-"
+  return `${Math.round(ms)} ms`
+}
+
+export type LogRange = "1h" | "24h" | "7d" | "30d" | "custom"
+
+/** Human window label for a Logs time-range selection. */
+export function rangeLabel(range: LogRange): string {
+  switch (range) {
+    case "1h":
+      return "last hour"
+    case "24h":
+      return "last 24 hours"
+    case "7d":
+      return "last 7 days"
+    case "30d":
+      return "last 30 days"
+    case "custom":
+      return "custom range"
+    default: {
+      const _exhaustive: never = range
+      return _exhaustive
+    }
+  }
+}
+
 /** Request kind chip text derived from the logged endpoint. */
 export function requestType(endpoint: string): string {
   if (endpoint.includes("/chat/completions")) return "Chat"
