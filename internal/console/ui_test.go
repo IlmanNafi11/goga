@@ -100,6 +100,7 @@ func TestUIPageServed(t *testing.T) {
 	// stat cards are in the bundle.
 	for _, want := range []string{
 		"Dashboard", "Providers", "Routing rules", "Virtual keys", "Logs",
+		"AI GATEWAY", "WORKSPACE", "Rules", "Keys",
 		"Sign in to Goga", "Continue with Google", "/admin/api/auth/google",
 		"Total requests", "Success rate", "Avg latency", "Total tokens", "Recent requests",
 		"Add new provider", "Refresh models", "Add model", "Probe",

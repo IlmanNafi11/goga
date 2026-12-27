@@ -27,7 +27,7 @@ function CommandInput({
       <Search className="size-4 shrink-0 text-[var(--color-muted-foreground)]" />
       <CommandPrimitive.Input
         className={cn(
-          "flex h-9 w-full bg-transparent py-2 text-sm outline-none placeholder:text-[var(--color-muted-foreground)] disabled:cursor-not-allowed disabled:opacity-55",
+          "flex h-9 w-full bg-transparent py-2 text-sm outline-none placeholder:text-[var(--color-muted-foreground)] disabled:cursor-not-allowed disabled:opacity-[var(--opacity-disabled)]",
           className,
         )}
         {...props}
@@ -66,7 +66,7 @@ function CommandItem({
   return (
     <CommandPrimitive.Item
       className={cn(
-        "relative flex h-8 cursor-pointer select-none items-center gap-2 rounded-[var(--radius-sm)] px-2 text-sm outline-none data-[selected=true]:bg-[var(--color-muted)] data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-55",
+        "relative flex h-8 cursor-pointer select-none items-center gap-2 rounded-[var(--radius-sm)] px-2 text-sm outline-none data-[selected=true]:bg-[var(--color-muted)] data-[disabled=true]:pointer-events-none data-[disabled=true]:opacity-[var(--opacity-disabled)]",
         className,
       )}
       {...props}

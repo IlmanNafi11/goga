@@ -11,6 +11,7 @@ import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
 import { Textarea } from "@/components/ui/textarea"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Pagination } from "@/components/ui/pagination"
 import {
   Dialog,
   DialogBody,
@@ -110,6 +111,8 @@ export function VirtualKeys() {
   const [keys, setKeys] = React.useState<APIKeyView[]>([])
   const [keysLoading, setKeysLoading] = React.useState(false)
   const [issued, setIssued] = React.useState<IssuedAPIKey | null>(null)
+  const [keyPage, setKeyPage] = React.useState(1)
+  const [keyPageSize, setKeyPageSize] = React.useState(10)
 
   const [createOpen, setCreateOpen] = React.useState(false)
   const [revokeTarget, setRevokeTarget] = React.useState<APIKeyView | null>(null)
@@ -153,6 +156,7 @@ export function VirtualKeys() {
   }, [loadUsers])
 
   React.useEffect(() => {
+    setKeyPage(1)
     void loadKeys(selectedUserId)
   }, [selectedUserId, loadKeys])
 
@@ -170,6 +174,9 @@ export function VirtualKeys() {
   }
 
   const activeCount = keys.filter((k) => keyStatus(k) === "active").length
+  const totalKeyPages = Math.max(1, Math.ceil(keys.length / keyPageSize))
+  const safeKeyPage = Math.min(keyPage, totalKeyPages)
+  const pagedKeys = keys.slice((safeKeyPage - 1) * keyPageSize, safeKeyPage * keyPageSize)
 
   return (
     <div>
@@ -330,7 +337,7 @@ export function VirtualKeys() {
                     </tr>
                   </thead>
                   <tbody>
-                    {keys.map((k) => {
+                    {pagedKeys.map((k) => {
                       const st = keyStatus(k)
                       return (
                         <tr key={k.id} className="border-t border-[var(--color-border)]">
@@ -368,7 +375,7 @@ export function VirtualKeys() {
                 </table>
               </div>
               <ul className="flex flex-col md:hidden">
-                {keys.map((k) => {
+                {pagedKeys.map((k) => {
                   const st = keyStatus(k)
                   return (
                     <li key={k.id} className="flex flex-col gap-1 border-b border-[var(--color-border)] p-3 last:border-b-0">
@@ -398,6 +405,17 @@ export function VirtualKeys() {
                   )
                 })}
               </ul>
+              <Pagination
+                page={safeKeyPage}
+                pageSize={keyPageSize}
+                total={keys.length}
+                loading={keysLoading}
+                onPageChange={setKeyPage}
+                onPageSizeChange={(size) => {
+                  setKeyPageSize(size)
+                  setKeyPage(1)
+                }}
+              />
             </div>
           )}
         </section>

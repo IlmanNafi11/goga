@@ -190,7 +190,7 @@ export function RoutingRules() {
                       disabled
                       value={providerID}
                       onChange={(e) => setProviderID(e.target.value)}
-                      className="h-9 w-full rounded-[var(--radius-md)] border border-[var(--color-input)] bg-[var(--color-card)] px-3 text-sm disabled:opacity-55"
+                      className="h-9 w-full rounded-[var(--radius-md)] border border-[var(--color-input)] bg-[var(--color-card)] px-3 text-sm disabled:opacity-[var(--opacity-disabled)]"
                     >
                       <option value="">Select provider</option>
                       {providers.map((p) => (
