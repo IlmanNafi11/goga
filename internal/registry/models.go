@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 
+	"time"
+
 	"goga/internal/platform"
 )
 
@@ -331,14 +333,14 @@ func (s *Store) AddModel(ctx context.Context, providerID int64, in ModelInput) (
 	if err := s.providerExists(ctx, providerID); err != nil {
 		return ModelView{}, err
 	}
-	ts := nowTS()
+	ts := platform.FormatTS(time.Now())
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO provider_models
 			(provider_id, model, context_tokens, input_cost_usd, output_cost_usd, cache_read_usd, cache_write_usd, created_at, updated_at)
 		VALUES (?,?,?,?,?,?,?,?,?)`,
 		providerID, name, in.ContextTokens, inCost, outCost, cacheRead, cacheWrite, ts, ts)
 	if err != nil {
-		if isUnique(err) {
+		if platform.IsUniqueViolation(err) {
 			return ModelView{}, fmt.Errorf("%w: model already exists for this provider", ErrConflict)
 		}
 		return ModelView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
@@ -376,14 +378,14 @@ func (s *Store) UpdateModel(ctx context.Context, providerID, modelID int64, in M
 	if err := s.providerExists(ctx, providerID); err != nil {
 		return ModelView{}, err
 	}
-	ts := nowTS()
+	ts := platform.FormatTS(time.Now())
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE provider_models
 		SET model = ?, context_tokens = ?, input_cost_usd = ?, output_cost_usd = ?, cache_read_usd = ?, cache_write_usd = ?, updated_at = ?
 		WHERE id = ? AND provider_id = ?`,
 		name, in.ContextTokens, inCost, outCost, cacheRead, cacheWrite, ts, modelID, providerID)
 	if err != nil {
-		if isUnique(err) {
+		if platform.IsUniqueViolation(err) {
 			return ModelView{}, fmt.Errorf("%w: model already exists for this provider", ErrConflict)
 		}
 		return ModelView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)

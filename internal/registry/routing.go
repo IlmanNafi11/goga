@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 
+	"time"
+
 	"goga/internal/platform"
 )
 
@@ -303,12 +305,12 @@ func (s *Store) CreateRule(ctx context.Context, in RoutingRuleInput) (RoutingRul
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op after Commit
 
-	ts := nowTS()
+	ts := platform.FormatTS(time.Now())
 	res, err := tx.ExecContext(ctx,
 		`INSERT INTO routing_rules(identifier, created_at, updated_at) VALUES(?,?,?)`,
 		valid.Identifier, ts, ts)
 	if err != nil {
-		if isUnique(err) {
+		if platform.IsUniqueViolation(err) {
 			return RoutingRuleView{}, fmt.Errorf("%w: routing rule identifier already exists", ErrConflict)
 		}
 		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
@@ -326,7 +328,7 @@ func (s *Store) CreateRule(ctx context.Context, in RoutingRuleInput) (RoutingRul
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		if isUnique(err) {
+		if platform.IsUniqueViolation(err) {
 			return RoutingRuleView{}, fmt.Errorf("%w: routing rule identifier already exists", ErrConflict)
 		}
 		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
@@ -351,11 +353,11 @@ func (s *Store) UpdateRule(ctx context.Context, id int64, in RoutingRuleInput) (
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op after Commit
 
-	ts := nowTS()
+	ts := platform.FormatTS(time.Now())
 	res, err := tx.ExecContext(ctx,
 		`UPDATE routing_rules SET identifier = ?, updated_at = ? WHERE id = ?`, valid.Identifier, ts, id)
 	if err != nil {
-		if isUnique(err) {
+		if platform.IsUniqueViolation(err) {
 			return RoutingRuleView{}, fmt.Errorf("%w: routing rule identifier already exists", ErrConflict)
 		}
 		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
@@ -375,7 +377,7 @@ func (s *Store) UpdateRule(ctx context.Context, id int64, in RoutingRuleInput) (
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		if isUnique(err) {
+		if platform.IsUniqueViolation(err) {
 			return RoutingRuleView{}, fmt.Errorf("%w: routing rule identifier already exists", ErrConflict)
 		}
 		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)

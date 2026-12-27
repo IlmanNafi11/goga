@@ -38,7 +38,7 @@ func (d *DB) SeedAdmin(ctx context.Context, email string) error {
 	if email == "" {
 		return errors.New("platform: seed admin email is required")
 	}
-	ts := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	ts := FormatTS(time.Now())
 	if _, err := d.ExecContext(ctx,
 		`INSERT INTO admins(email, created_at, updated_at)
 		 VALUES(?, ?, ?) ON CONFLICT(email) DO NOTHING`,
@@ -51,6 +51,36 @@ func (d *DB) SeedAdmin(ctx context.Context, email string) error {
 // ErrNoRows is sql.ErrNoRows, re-exported so data owners can classify a
 // missing row without importing database/sql themselves (arch-check R2).
 var ErrNoRows = sql.ErrNoRows
+
+// Tx is *sql.Tx, re-exported so data owners can pass transactions to helpers
+// without importing database/sql themselves (arch-check R2).
+type Tx = sql.Tx
+
+// IsUniqueViolation reports whether err is a SQLite UNIQUE constraint error.
+func IsUniqueViolation(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "UNIQUE constraint failed") || strings.Contains(msg, "constraint failed: UNIQUE")
+}
+
+// TSLayout is the canonical timestamp layout stored in SQLite TEXT columns:
+// UTC with milliseconds and a Z suffix.
+const TSLayout = "2006-01-02T15:04:05.000Z"
+
+// FormatTS formats t in the canonical UTC storage layout.
+func FormatTS(t time.Time) string { return t.UTC().Format(TSLayout) }
+
+// ParseTS parses a stored timestamp in TSLayout, falling back to RFC3339.
+func ParseTS(s string) (time.Time, error) {
+	for _, layout := range []string{TSLayout, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("platform: bad timestamp %q", s)
+}
 
 // Config is what Open needs. No defaults are silent: Path is required.
 type Config struct {

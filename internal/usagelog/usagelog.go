@@ -296,7 +296,7 @@ func (s *Store) insertBatch(ctx context.Context, batch []LogEvent) error {
 			e.RequestID, e.UserID, e.APIKeyID, nullID(e.ProviderID), nullID(e.ConnectionID),
 			e.Endpoint, e.Model, e.Status, e.ErrorCode, attempts,
 			nullInt(e.PromptTokens), nullInt(e.CompletionTokens), max(e.LatencyMS, 0),
-			nullStr(e.UserAgent), e.StartedAt.UTC().Format("2006-01-02T15:04:05.000Z"),
+			nullStr(e.UserAgent), platform.FormatTS(e.StartedAt),
 			nullID(e.RoutingRuleID), nullStr(e.ResolvedModel), nullStr(e.ClientIP), nullInt(e.TTFTMS),
 		); err != nil {
 			return err
@@ -393,11 +393,11 @@ func (s *Store) Query(ctx context.Context, f QueryFilter) (Page, error) {
 	}
 	if !f.From.IsZero() {
 		where = append(where, "started_at >= ?")
-		args = append(args, f.From.UTC().Format("2006-01-02T15:04:05.000Z"))
+		args = append(args, platform.FormatTS(f.From))
 	}
 	if !f.To.IsZero() {
 		where = append(where, "started_at <= ?")
-		args = append(args, f.To.UTC().Format("2006-01-02T15:04:05.000Z"))
+		args = append(args, platform.FormatTS(f.To))
 	}
 	if f.Cursor != "" {
 		ts, id, err := decodeCursor(f.Cursor)
@@ -450,7 +450,7 @@ func (s *Store) Query(ctx context.Context, f QueryFilter) (Page, error) {
 			r.CompletionTokens = &v
 		}
 		r.UserAgent = ua
-		r.StartedAt, _ = time.Parse("2006-01-02T15:04:05.000Z", started)
+		r.StartedAt, _ = platform.ParseTS(started)
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -483,10 +483,10 @@ func (s *Store) SummaryWindow(ctx context.Context, from, to time.Time) (Summary,
 	var out Summary
 	var avg *float64
 	where := "started_at >= ?"
-	args := []any{from.UTC().Format("2006-01-02T15:04:05.000Z")}
+	args := []any{platform.FormatTS(from)}
 	if !to.IsZero() {
 		where += " AND started_at < ?"
-		args = append(args, to.UTC().Format("2006-01-02T15:04:05.000Z"))
+		args = append(args, platform.FormatTS(to))
 	}
 	err := s.db.QueryRowContext(ctx, `
 		SELECT COUNT(*),
@@ -531,11 +531,11 @@ func (s *Store) Count(ctx context.Context, from, to time.Time) (int64, error) {
 	var args []any
 	if !from.IsZero() {
 		where += " AND started_at >= ?"
-		args = append(args, from.UTC().Format("2006-01-02T15:04:05.000Z"))
+		args = append(args, platform.FormatTS(from))
 	}
 	if !to.IsZero() {
 		where += " AND started_at < ?"
-		args = append(args, to.UTC().Format("2006-01-02T15:04:05.000Z"))
+		args = append(args, platform.FormatTS(to))
 	}
 	var n int64
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM request_log WHERE `+where, args...).Scan(&n); err != nil {
@@ -545,7 +545,7 @@ func (s *Store) Count(ctx context.Context, from, to time.Time) (int64, error) {
 }
 
 func encodeCursor(ts time.Time, id string) string {
-	raw := ts.UTC().Format("2006-01-02T15:04:05.000Z") + "|" + id
+	raw := platform.FormatTS(ts) + "|" + id
 	return base64.RawURLEncoding.EncodeToString([]byte(raw))
 }
 
@@ -558,7 +558,7 @@ func decodeCursor(c string) (string, string, error) {
 	if !ok || ts == "" || id == "" {
 		return "", "", errors.New("malformed cursor")
 	}
-	if _, err := time.Parse("2006-01-02T15:04:05.000Z", ts); err != nil {
+	if _, err := platform.ParseTS(ts); err != nil {
 		return "", "", err
 	}
 	return ts, id, nil

@@ -3,10 +3,12 @@ package platform
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func open(t *testing.T, path string) *DB {
@@ -574,5 +576,48 @@ func TestSchemaMatchesDesign(t *testing.T) {
 	}
 	if string(design) != string(runtime) {
 		t.Fatal("internal/platform/schema.sql drifted from docs/architecture/schema.sql")
+	}
+}
+
+// IsUniqueViolation recognises SQLite's UNIQUE constraint error text (both the
+// modernc and legacy wording) and rejects nil / other errors.
+func TestIsUniqueViolation(t *testing.T) {
+	if IsUniqueViolation(nil) {
+		t.Error("IsUniqueViolation(nil) = true, want false")
+	}
+	if IsUniqueViolation(context.Canceled) {
+		t.Error("IsUniqueViolation(context.Canceled) = true, want false")
+	}
+	for _, msg := range []string{
+		"constraint failed: UNIQUE constraint failed: providers.name (2067)",
+		"UNIQUE constraint failed: api_keys.key_hash",
+		"constraint failed: UNIQUE",
+	} {
+		if !IsUniqueViolation(errors.New(msg)) {
+			t.Errorf("IsUniqueViolation(%q) = false, want true", msg)
+		}
+	}
+}
+
+// FormatTS/ParseTS round-trip the canonical millisecond UTC layout, accept
+// RFC3339 on parse, and reject garbage.
+func TestFormatParseTSRoundTrip(t *testing.T) {
+	ts := time.Date(2026, 12, 27, 10, 0, 5, 123_000_000, time.UTC)
+	got := FormatTS(ts)
+	if got != "2026-12-27T10:00:05.123Z" {
+		t.Fatalf("FormatTS = %q, want 2026-12-27T10:00:05.123Z", got)
+	}
+	parsed, err := ParseTS(got)
+	if err != nil || !parsed.Equal(ts) {
+		t.Fatalf("ParseTS(%q) = %v, %v; want %v", got, parsed, err, ts)
+	}
+	// Other zones are normalised to UTC.
+	loc := time.FixedZone("WIB", 7*3600)
+	parsed, err = ParseTS(ts.In(loc).Format(time.RFC3339Nano))
+	if err != nil || !parsed.Equal(ts) {
+		t.Fatalf("ParseTS RFC3339 = %v, %v; want %v", parsed, err, ts)
+	}
+	if _, err := ParseTS("not-a-timestamp"); err == nil {
+		t.Fatal("ParseTS(garbage) = nil error, want error")
 	}
 }

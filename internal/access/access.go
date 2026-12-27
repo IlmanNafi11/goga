@@ -90,20 +90,7 @@ func New(db *platform.DB) *Store { return &Store{db: db} }
 // now is a variable so tests can freeze time if needed.
 var now = func() time.Time { return time.Now().UTC() }
 
-const tsLayout = "2006-01-02T15:04:05.000Z"
-
 var errNoRows = platform.ErrNoRows
-
-func formatTS(t time.Time) string { return t.UTC().Format(tsLayout) }
-
-func parseTS(s string) (time.Time, error) {
-	for _, layout := range []string{tsLayout, time.RFC3339} {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t, nil
-		}
-	}
-	return time.Time{}, fmt.Errorf("access: bad timestamp %q", s)
-}
 
 // CreateUser inserts a user (O11). Users are customer bookkeeping only: they
 // never log in and carry no identity-provider identity (ADR-6). Email is
@@ -113,7 +100,7 @@ func (s *Store) CreateUser(ctx context.Context, email, name string) (User, error
 	if email == "" {
 		return User{}, fmt.Errorf("%w: email is required", ErrValidation)
 	}
-	ts := formatTS(now())
+	ts := platform.FormatTS(now())
 	var nameArg any
 	if name = strings.TrimSpace(name); name != "" {
 		nameArg = name
@@ -122,7 +109,7 @@ func (s *Store) CreateUser(ctx context.Context, email, name string) (User, error
 		`INSERT INTO users(email, name, created_at, updated_at) VALUES(?,?,?,?)`,
 		email, nameArg, ts, ts)
 	if err != nil {
-		if isUniqueViolation(err) {
+		if platform.IsUniqueViolation(err) {
 			return User{}, fmt.Errorf("%w: user email already exists", ErrConflict)
 		}
 		return User{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
@@ -151,8 +138,8 @@ func (s *Store) GetUser(ctx context.Context, id int64) (User, error) {
 	}
 	u.Name = name
 	u.IsActive = active == 1
-	u.CreatedAt, _ = parseTS(created)
-	u.UpdatedAt, _ = parseTS(updated)
+	u.CreatedAt, _ = platform.ParseTS(created)
+	u.UpdatedAt, _ = platform.ParseTS(updated)
 	return u, nil
 }
 
@@ -175,8 +162,8 @@ func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
 		}
 		u.Name = name
 		u.IsActive = active == 1
-		u.CreatedAt, _ = parseTS(created)
-		u.UpdatedAt, _ = parseTS(updated)
+		u.CreatedAt, _ = platform.ParseTS(created)
+		u.UpdatedAt, _ = platform.ParseTS(updated)
 		out = append(out, u)
 	}
 	if err := rows.Err(); err != nil {
@@ -202,13 +189,13 @@ func (s *Store) IssueAPIKey(ctx context.Context, userID int64, expiresAt time.Ti
 	if err != nil {
 		return IssuedAPIKey{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	ts := formatTS(now())
-	exp := formatTS(expiresAt)
+	ts := platform.FormatTS(now())
+	exp := platform.FormatTS(expiresAt)
 	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO api_keys(user_id, key_hash, key_prefix, expires_at, created_at, updated_at) VALUES(?,?,?,?,?,?)`,
 		userID, hashKey(raw), raw[:prefixLen], exp, ts, ts)
 	if err != nil {
-		if isUniqueViolation(err) {
+		if platform.IsUniqueViolation(err) {
 			return IssuedAPIKey{}, fmt.Errorf("%w: key collision, retry", ErrConflict)
 		}
 		return IssuedAPIKey{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
@@ -249,7 +236,7 @@ func (s *Store) ValidateAPIKey(ctx context.Context, rawKey string) (Principal, e
 		return Principal{}, ErrKeyRevoked
 	}
 	if expires != nil {
-		exp, err := parseTS(*expires)
+		exp, err := platform.ParseTS(*expires)
 		if err != nil {
 			return Principal{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
@@ -276,7 +263,7 @@ func (s *Store) RevokeAPIKey(ctx context.Context, id int64) error {
 	}
 	if _, err := s.db.ExecContext(ctx,
 		`UPDATE api_keys SET status = 'revoked', revoked_at = ? WHERE id = ? AND status = 'active'`,
-		formatTS(now()), id); err != nil {
+		platform.FormatTS(now()), id); err != nil {
 		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	return nil
@@ -301,13 +288,13 @@ func (s *Store) ListAPIKeys(ctx context.Context, userID int64) ([]APIKeyView, er
 			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 		if exp != nil {
-			if t, err := parseTS(*exp); err == nil {
+			if t, err := platform.ParseTS(*exp); err == nil {
 				k.ExpiresAt = &t
 			}
 		}
-		k.CreatedAt, _ = parseTS(created)
+		k.CreatedAt, _ = platform.ParseTS(created)
 		if revoked != nil {
-			if t, err := parseTS(*revoked); err == nil {
+			if t, err := platform.ParseTS(*revoked); err == nil {
 				k.RevokedAt = &t
 			}
 		}
@@ -337,14 +324,6 @@ func hashKey(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func isUniqueViolation(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "UNIQUE constraint failed") || strings.Contains(msg, "constraint failed: UNIQUE")
-}
-
 // Admin is a console operator row (ADR-7): an allowlisted email, optionally
 // bound to a Google subject after the first successful Google sign-in.
 // GoogleSub is never returned over the wire.
@@ -369,8 +348,8 @@ func scanAdmin(row rowScanner) (Admin, error) {
 	}
 	a.Email = email
 	a.GoogleSub = sub
-	a.CreatedAt, _ = parseTS(created)
-	a.UpdatedAt, _ = parseTS(updated)
+	a.CreatedAt, _ = platform.ParseTS(created)
+	a.UpdatedAt, _ = platform.ParseTS(updated)
 	return a, nil
 }
 
@@ -446,9 +425,9 @@ func (s *Store) BindGoogleSub(ctx context.Context, adminID int64, sub string) er
 	}
 	_, err = s.db.ExecContext(ctx,
 		`UPDATE admins SET google_sub = ?, updated_at = ? WHERE id = ? AND google_sub IS NULL`,
-		sub, formatTS(now()), adminID)
+		sub, platform.FormatTS(now()), adminID)
 	if err != nil {
-		if isUniqueViolation(err) {
+		if platform.IsUniqueViolation(err) {
 			return fmt.Errorf("%w: google_sub already bound to another admin", ErrConflict)
 		}
 		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)

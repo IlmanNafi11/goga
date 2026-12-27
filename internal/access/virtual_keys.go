@@ -148,7 +148,7 @@ func (s *Store) CreateVirtualKey(ctx context.Context, in VirtualKeyInput) (Issue
 	if err != nil {
 		return IssuedVirtualKey{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	ts := formatTS(now())
+	ts := platform.FormatTS(now())
 	allowedJSON, err := encodeAllowedIPs(valid.AllowedIPs)
 	if err != nil {
 		return IssuedVirtualKey{}, err
@@ -187,7 +187,7 @@ func (s *Store) CreateVirtualKey(ctx context.Context, in VirtualKeyInput) (Issue
 
 	var expArg any
 	if valid.ExpiresAt != nil {
-		expArg = formatTS(*valid.ExpiresAt)
+		expArg = platform.FormatTS(*valid.ExpiresAt)
 	}
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO api_keys(user_id, name, key_hash, key_prefix, status, expires_at,
@@ -200,7 +200,7 @@ func (s *Store) CreateVirtualKey(ctx context.Context, in VirtualKeyInput) (Issue
 		valid.Limits.MaxIPs, valid.Limits.MaxIPsPeriod,
 		allowedJSON, ts, ts)
 	if err != nil {
-		if isUniqueViolation(err) {
+		if platform.IsUniqueViolation(err) {
 			return IssuedVirtualKey{}, fmt.Errorf("%w: key collision, retry", ErrConflict)
 		}
 		return IssuedVirtualKey{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
@@ -373,10 +373,10 @@ func (s *Store) UpdateVirtualKey(ctx context.Context, id int64, in VirtualKeyInp
 		return VirtualKeyView{}, fmt.Errorf("%w: Revoked keys cannot be changed.", ErrValidation)
 	}
 
-	ts := formatTS(now())
+	ts := platform.FormatTS(now())
 	var expArg any
 	if valid.ExpiresAt != nil {
-		expArg = formatTS(*valid.ExpiresAt)
+		expArg = platform.FormatTS(*valid.ExpiresAt)
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE api_keys SET name = ?, expires_at = ?,
@@ -824,18 +824,18 @@ func scanVirtualKey(row vkScanner) (VirtualKeyView, error) {
 		return VirtualKeyView{}, err
 	}
 	if exp != nil {
-		if t, err := parseTS(*exp); err == nil {
+		if t, err := platform.ParseTS(*exp); err == nil {
 			v.ExpiresAt = &t
 		}
 	}
 	if revoked != nil {
-		if t, err := parseTS(*revoked); err == nil {
+		if t, err := platform.ParseTS(*revoked); err == nil {
 			v.RevokedAt = &t
 		}
 	}
-	v.CreatedAt, _ = parseTS(created)
+	v.CreatedAt, _ = platform.ParseTS(created)
 	if updated != nil {
-		v.UpdatedAt, _ = parseTS(*updated)
+		v.UpdatedAt, _ = platform.ParseTS(*updated)
 	} else {
 		v.UpdatedAt = v.CreatedAt
 	}
