@@ -34,7 +34,7 @@ Runner: `scripts/arch-check.sh` (R*), `scripts/contract-check.sh` (C*), `scripts
 | ADR-6/ADR-7: tanpa endpoint penerbitan kredensial tanpa sesi (bootstrap dihapus) | Ya (C4: contracts.md tanpa route `bootstrap`; test negatif `POST /admin/api/bootstrap` 401 tanpa sesi) | grep kontrak + test console + drive f1 | Pemilik repo |
 | Purge worker berjalan tiap menit di runtime (bukan hanya benar) | Tidak — butuh runtime | Metric/log heartbeat worker; dicek saat Usage Log diimplementasi | Pemilik repo |
 | ADR-8: `connections.weight` 1..100 default 10 + `provider_models` unik per provider | Ya (D1/D4: data-check negatif weight 0/101, default 10, duplikat `(provider_id, model)` NOCASE, cascade delete, rehearsal v3→v4) | `scripts/data-check.sh` + `go test ./internal/platform/` | Pemilik repo |
-| ADR-8: weighted selection membagi traffic proporsional weight | Tidak saat ini — unit akan ditambah di `internal/proxy` bersama implementasi ADR-8 | Test distribusi deterministik (weight 10:5 ≈ 2:1) saat implementasi X-unit | Pemilik repo |
+| ADR-8: weighted selection membagi traffic proporsional weight | Ya (X2: `internal/proxy` `TestWeightedSelection` weight 10:20 → 100/200 over 300 requests) | `go test ./internal/proxy/ ./internal/registry/` | Pemilik repo |
 | ADR-8: probe tidak pernah otomatis dan tidak menulis `request_log` | Tidak saat ini — unit akan ditambah di `internal/console`/`internal/registry` bersama implementasi ADR-8 | Test negatif: tanpa ticker di proxy/console; jumlah baris `request_log` sama sebelum/sesudah probe | Pemilik repo |
 | ADR-8: context/biaya model manual, tanpa auto-detect | Tidak saat ini — unit bersama implementasi ADR-8 | Test console: O15/O16 menyimpan nilai request apa adanya | Pemilik repo |
 

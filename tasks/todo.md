@@ -55,12 +55,12 @@ Checklist dari [plan.md §Routing v3](plan.md). Unit maju hanya bila proof comma
 Checklist dari [plan.md §Routing v4](plan.md) dan ADR-8. Unit maju hanya bila proof command exit 0; satu unit = satu commit.
 
 ^- [x] D-X ADR-8 + schema v4 + contracts O14–O18 + data-check + diagram flow-probe (design)
-^- [ ] X1 — tokens parity (`--opacity-muted/disabled`, `--font-weight-*`, `--ease-linear`) + komponen shell (S, none)
-^- [ ] X2 — registry `connections.weight` + weighted proxy selection (M, none)
-^- [ ] X3 — registry + console `provider_models` CRUD O14–O17 (M, none)
-^- [ ] X4 — registry + console Probe O18 (M, X2 X3)
-^- [ ] X5 — UI Providers sub-nav/header/provider+key dialogs (L, X2 X3)
-^- [ ] X6 — UI Providers models table + Probe toast + phone layout (L, X4 X5)
-^- [ ] X7 — UI System parity sisanya (sidebar, bottom nav labels, dll) (M, X1)
-^- [ ] X8 — e2e + harness + docs final (M, X4 X6 X7)
+^- [x] X1 — tokens parity (`--opacity-muted/disabled`, `--font-weight-*`, `--ease-linear`) + komponen shell (S, none)
+^- [x] X2 — registry `connections.weight` + weighted proxy selection (M, none)
+^- [x] X3 — registry + console `provider_models` CRUD O14–O17 (M, none)
+^- [x] X4 — registry + console Probe O18 (M, X2 X3)
+^- [x] X5 — UI Providers sub-nav/header/provider+key dialogs (L, X2 X3)
+^- [x] X6 — UI Providers models table + Probe toast + phone layout (L, X4 X5)
+^- [x] X7 — UI System parity sisanya (sidebar, bottom nav labels, dll) (M, X1)
+^- [x] X8 — e2e + harness + docs final (M, X4 X6 X7)
 ^- [ ] **CP-X** — final gate: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`

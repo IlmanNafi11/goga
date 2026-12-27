@@ -114,9 +114,9 @@ The Provider Registry gaps are decided by [ADR-8](decisions/ADR-8-provider-model
 
 | Gap | Decision (ADR-8) | Endpoint / schema | Status |
 |---|---|---|---|
-| Provider model table | Provider Registry owns `provider_models` (manual model + context + 4 costs in micro-USD) | `GET/POST /admin/api/providers/{id}/models` (O14/O15), `PUT/DELETE /admin/api/providers/{id}/models/{model_id}` (O16/O17), schema v4 | Contract + schema v4 written; implementation X1–X8 |
-| Provider key weight | `connections.weight` 1..100 default 10, traffic split by weight across enabled connections | O7 additive field, O3 snapshot `Weight`, `schema.sql` v4 | Contract + schema v4 written; implementation X1–X8 |
-| Probe | Operator-triggered synchronous probe with 30 s timeout, TTFT + latency + OK/error, no request_log row, no background prober | `POST /admin/api/providers/{id}/probe` (O18), diagram `diagrams/flow-probe.svg` | Contract + diagram written; implementation X1–X8 |
+| Provider model table | Provider Registry owns `provider_models` (manual model + context + 4 costs in micro-USD) | `GET/POST /admin/api/providers/{id}/models` (O14/O15), `PUT/DELETE /admin/api/providers/{id}/models/{model_id}` (O16/O17), schema v4 | Implemented (X3, X5, X6) |
+| Provider key weight | `connections.weight` 1..100 default 10, traffic split by weight across enabled connections | O7 additive field, O3 snapshot `Weight`, `schema.sql` v4 | Implemented (X2, X5) |
+| Probe | Operator-triggered synchronous probe with 30 s timeout, TTFT + latency + OK/error, no request_log row, no background prober | `POST /admin/api/providers/{id}/probe` (O18), diagram `diagrams/flow-probe.svg` | Implemented (X4, X6) |
 
 Remaining backend gaps not covered by ADR-8 (each needs its own ADR before the UI can become live):
 
@@ -229,7 +229,7 @@ PY
 # (run with mcp-straye get_tokens; recorded in docs/architecture/ui-system.md)
 ```
 
-Self-review 2026-12-26 against the exit criteria: the audit table has a current-console row and a Straye row for every Providers area; the exact-values table records measured values with node ids/tools; the missing-token list is machine-checked by `scripts/ui-parity-check.sh` (currently failing on `--opacity-muted`, `--opacity-disabled`, `--font-weight-regular/medium/semibold/bold`, `--ease-linear`, `--text-body--letter-spacing` — fixed by unit X1); remaining open items are the Enabled badge-vs-switch discrepancy (resolved in favour of keeping the switch + adding the badge) and model deletion placement (row menu).
+Self-review 2026-12-26 against the exit criteria: the audit table has a current-console row and a Straye row for every Providers area; the exact-values table records measured values with node ids/tools; the missing-token list is machine-checked by `scripts/ui-parity-check.sh` (exit 0 after X1); the Enabled badge-vs-switch discrepancy is resolved in favour of keeping the switch + adding the badge, and model deletion lives in the row actions menu. Implemented by X1–X8.
 
 ### Commands
 

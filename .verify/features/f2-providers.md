@@ -2,9 +2,11 @@
 
 Telling the gateway which upstream providers to use.
 
-Source: `internal/console/handlers.go` (`handleProviders`, `putProvider`),
-`internal/registry/registry.go`, `internal/proxy/handler.go`,
-`docs/architecture/contracts.md` O7 and O13.
+Source: `internal/console/handlers.go` (`handleProviders`, `putProvider`,
+`handleProviderModels`), `internal/registry/registry.go`,
+`internal/registry/models.go`, `internal/registry/probe.go`,
+`internal/proxy/handler.go`, `internal/proxy/failover.go`,
+`docs/architecture/contracts.md` O7, O13, O14–O18 (ADR-8).
 
 ## Sub-features
 
@@ -29,6 +31,20 @@ Source: `internal/console/handlers.go` (`handleProviders`, `putProvider`),
   secrets are unique per provider (both 409 `conflict`); secrets are stored
   encrypted and never echoed back (`api_key_prefix` only); a provider created
   without connections returns `connections: []` (never `null`).
+- `connections[].weight` (ADR-8, O7/O3): optional integer 1..100, default 10
+  on create, unchanged when omitted on update; echoed in every connection view
+  and used by the proxy's weighted selection.
+- Provider models (ADR-8, O14–O17): `GET/POST
+  /admin/api/providers/{id}/models`,
+  `PUT/DELETE /admin/api/providers/{id}/models/{model_id}`; manual model id,
+  context tokens and four USD-per-1M costs (0 is a real value, null is `-`);
+  duplicate model per provider is 409 `conflict`, unknown model is 404
+  `not_found`, deleting a provider cascades to its models.
+- Probe (ADR-8, O18): `POST /admin/api/providers/{id}/probe` with
+  `{"model": "..."}` sends one minimal non-stream chat completion to an
+  enabled connection and returns 200 `{ok, model, ttft_ms, latency_ms,
+  http_status, error_code, message}` — it never writes `request_log` and
+  never leaks the connection secret. Unknown model is 404 `not_found`.
 
 ## How to get to it (user POV)
 
@@ -65,8 +81,11 @@ new connection without `api_key` → 422; cleartext non-local `base_url` → 422
 duplicate name (case-insensitive) → 409; duplicate secret in one provider →
 409; non-numeric id → 422; unknown id → 404; disabling the provider makes the
 proxy answer 503 `no_provider_configured` and re-enabling (with `enabled`
-omitted) restores 200; delete → 204 then 404, provider removed from the list.
-Leaves provider `stub` enabled with one connection for F3/F4/F5/F6.
+omitted) restores 200; connection weight defaults to 10, accepts 25, rejects
+0 with 422; model add/list/update/delete (duplicate model → 409, null vs 0
+cost); probe via the stub provider returns 200 ok:true, 404 for an unknown
+model, and leaks no secret; delete → 204 then 404, provider removed from the
+list. Leaves provider `stub` enabled with one connection for F3/F4/F5/F6.
 
 ## Gotchas
 
@@ -83,6 +102,8 @@ Leaves provider `stub` enabled with one connection for F3/F4/F5/F6.
   a regression there is caught by the smoke drive first — that is the recorded
   mutation proof in `.verify/README.md`.
 - These screens/API are in the React UI at `/admin/providers`
-  (`internal/console/ui/src/pages/Providers.tsx`): create dialog has no key
-  fields, `Add key` dialog adds a connection, the provider/key switches send
-  the same PUT, and `Delete provider` sends the DELETE.
+  (`internal/console/ui/src/pages/Providers.tsx`): create/edit provider
+  dialogs have no key fields, `Add key` / `Edit key` dialogs send weight and
+  enabled, row menus handle Update/Delete for keys and models, the Models table
+  reads O14 with pagination, and Probe calls O18 with a 30 s client timeout
+  and Sonner toasts.

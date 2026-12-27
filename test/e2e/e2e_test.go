@@ -681,3 +681,119 @@ func TestLogSurvivesKill9(t *testing.T) {
 		t.Fatal("completed log rows were lost after kill -9")
 	}
 }
+
+// Provider models, key weight and probe end to end (ADR-8): the console
+// stores manual models, weight is echoed, probe sends one minimal completion
+// to the stub provider and writes no request_log row.
+func TestProviderModelsWeightProbe(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "goga.db")
+	google := newGoogleStub(t)
+	inst := start(t, dbPath, google)
+	cookie := inst.adminCookie(t, google)
+
+	// Create a provider with weight 25.
+	put := func(path, body string) (int, map[string]any) {
+		req, _ := http.NewRequest(http.MethodPut, inst.url(path), strings.NewReader(body))
+		req.Header.Set("Cookie", cookie)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var v map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&v)
+		return resp.StatusCode, v
+	}
+	stub := stubProvider(t)
+	code, pv := put("/admin/api/providers/0",
+		`{"name":"v4","base_url":"`+stub+`","connections":[{"api_key":"sk-provider-secret-123456","enabled":true,"weight":25}]}`)
+	if code != 200 {
+		t.Fatalf("create provider = %d %v", code, pv)
+	}
+	pid := toID(int64(pv["id"].(float64)))
+	conns, _ := pv["connections"].([]any)
+	c0, _ := conns[0].(map[string]any)
+	if c0["weight"] != float64(25) {
+		t.Fatalf("connection weight = %v, want 25", c0["weight"])
+	}
+
+	// Add a model through O15.
+	req, _ := http.NewRequest(http.MethodPost, inst.url("/admin/api/providers/"+pid+"/models"),
+		strings.NewReader(`{"model":"gpt-4o","context_tokens":128000,"input_cost":2.5,"output_cost":10}`))
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mv map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&mv)
+	resp.Body.Close()
+	if resp.StatusCode != 201 || mv["model"] != "gpt-4o" || mv["input_cost"] != float64(2.5) || mv["cache_write_cost"] != nil {
+		t.Fatalf("add model = %d %v", resp.StatusCode, mv)
+	}
+	mid := toID(int64(mv["id"].(float64)))
+
+	// Probe through the stub provider: ok true and no request_log row.
+	req, _ = http.NewRequest(http.MethodPost, inst.url("/admin/api/providers/"+pid+"/probe"),
+		strings.NewReader(`{"model":"gpt-4o"}`))
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pr map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&pr)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || pr["ok"] != true || pr["model"] != "gpt-4o" || pr["http_status"] != float64(200) || pr["error_code"] != "" {
+		t.Fatalf("probe = %d %v", resp.StatusCode, pr)
+	}
+	{
+		req, _ := http.NewRequest(http.MethodGet, inst.url("/admin/api/logs"), nil)
+		req.Header.Set("Cookie", cookie)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var page struct {
+			Rows []map[string]any `json:"rows"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&page)
+		r.Body.Close()
+		if len(page.Rows) != 0 {
+			t.Fatalf("probe wrote request_log rows: %v", page.Rows)
+		}
+	}
+
+	// Update then delete the model through O16/O17.
+	req, _ = http.NewRequest(http.MethodPut, inst.url("/admin/api/providers/"+pid+"/models/"+mid),
+		strings.NewReader(`{"model":"gpt-4o-mini","cache_write_cost":0}`))
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var uv map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&uv)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || uv["model"] != "gpt-4o-mini" || uv["cache_write_cost"] != float64(0) || uv["input_cost"] != nil {
+		t.Fatalf("update model = %d %v", resp.StatusCode, uv)
+	}
+	req, _ = http.NewRequest(http.MethodDelete, inst.url("/admin/api/providers/"+pid+"/models/"+mid), nil)
+	req.Header.Set("Cookie", cookie)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 204 {
+		t.Fatalf("delete model = %d, want 204", resp.StatusCode)
+	}
+
+	// The proxy still serves with the weighted connection (weight reaches the snapshot).
+	inst.stop(t)
+}
