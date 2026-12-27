@@ -87,12 +87,14 @@ func (k *Console) Handler() fiber.Handler {
 			Clear(c)
 			return c.SendStatus(204)
 		}
-		_, err := k.deps.Session.Authenticate(c)
+		admin, err := k.deps.Session.Authenticate(c)
 		if err != nil {
 			return k.renderSessionError(c, err)
 		}
 
 		switch {
+		case path == "/me" && c.Method() == fiber.MethodGet:
+			return c.JSON(fiber.Map{"id": admin.ID, "email": admin.Email})
 		case strings.HasPrefix(path, "/users"):
 			return k.handleUsers(c, strings.TrimPrefix(path, "/users"))
 		case strings.HasPrefix(path, "/apikeys"):

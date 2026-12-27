@@ -14,7 +14,7 @@ import {
   MoreHorizontal,
 } from "lucide-react"
 import { api } from "@/lib/api"
-import { useAuth, clearAdminEmail } from "@/lib/auth"
+import { useAuth } from "@/lib/auth"
 import { useTheme, type ThemeChoice } from "@/lib/theme"
 import { cn } from "@/lib/utils"
 import {
@@ -103,7 +103,6 @@ function AccountMenu({
     } catch {
       /* already signed out */
     }
-    clearAdminEmail()
     navigate("/login", { replace: true })
   }
   return (

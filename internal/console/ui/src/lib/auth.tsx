@@ -17,12 +17,9 @@ const AuthContext = React.createContext<AuthContextValue>({
   refresh: async () => {},
 })
 
-const SESSION_KEY = "goga-admin-email"
-
 /**
- * The console has no "who am I" endpoint in the contract; the session is
- * proven by any authenticated API call. A stored email label is used for the
- * account menu.
+ * The session is proven by GET /admin/api/me, which returns the signed-in
+ * admin's id and email for the account menu.
  */
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [admin, setAdmin] = React.useState<AdminIdentity | null>(null)
@@ -31,16 +28,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const refresh = React.useCallback(async () => {
     try {
-      await api("/users")
-      const email = sessionStorage.getItem(SESSION_KEY) ?? ""
+      const me = await api<{ id: number; email: string }>("/me")
       hadSession.current = true
-      setAdmin({ email })
+      setAdmin({ email: me.email })
     } catch (e) {
       if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
         setAdmin(null)
       } else {
         // Network error: keep whatever we knew, let screens show their error.
-        setAdmin((prev) => prev ?? { email: sessionStorage.getItem(SESSION_KEY) ?? "" })
+        setAdmin((prev) => prev ?? { email: "" })
       }
     } finally {
       setLoading(false)
@@ -74,10 +70,3 @@ export function useAuth() {
   return React.useContext(AuthContext)
 }
 
-export function rememberAdminEmail(email: string) {
-  sessionStorage.setItem(SESSION_KEY, email)
-}
-
-export function clearAdminEmail() {
-  sessionStorage.removeItem(SESSION_KEY)
-}

@@ -864,3 +864,22 @@ func (e *env) logCount(t *testing.T) int {
 	}
 	return n
 }
+
+// GET /admin/api/me returns the signed-in admin identity (id + email) so the
+// UI can show the email without a client-side cache; without a session it is
+// 401 unauthorized_admin.
+func TestMeEndpoint(t *testing.T) {
+	e := newEnv(t)
+	resp, v := e.do(http.MethodGet, "/admin/api/me", "", "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("GET /me = %d %v, want 200", resp.StatusCode, v)
+	}
+	if v["email"] != "admin@example.com" || v["id"] != float64(1) {
+		t.Fatalf("GET /me body = %v, want id=1 email=admin@example.com", v)
+	}
+
+	resp, v = e.do(http.MethodGet, "/admin/api/me", "", "")
+	if resp.StatusCode != 401 || errorCode(t, v) != "unauthorized_admin" {
+		t.Fatalf("GET /me without session = %d %v, want 401 unauthorized_admin", resp.StatusCode, v)
+	}
+}
