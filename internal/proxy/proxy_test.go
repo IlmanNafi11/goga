@@ -95,6 +95,7 @@ func newEnv(t *testing.T, opts ...Option) *testEnv {
 	env.proxy = New(acc, reg, ul, opts...)
 	env.app = fiber.New()
 	env.app.All("/v1/chat/completions", env.proxy.Handler())
+	env.app.All("/v1/models", env.proxy.ModelsHandler())
 	env.app.All("/*", env.proxy.Handler())
 	return env
 }

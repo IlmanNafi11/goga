@@ -433,13 +433,25 @@ func TestEndToEnd(t *testing.T) {
 	}
 	cookie := inst.adminCookie(t, google)
 
-	// Unsupported path and missing key are contract errors.
+	// Unsupported path and missing key are contract errors. /v1/models (O25)
+	// now exists, so it answers 401 without a key.
+	if resp, err := http.Get(inst.url("/v1/embeddings")); err != nil {
+		t.Fatal(err)
+	} else {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 404 || !strings.Contains(string(body), "unsupported_endpoint") {
+			t.Fatalf("/v1/embeddings = %d %s, want 404 unsupported_endpoint", resp.StatusCode, body)
+		}
+	}
 	if resp, err := http.Get(inst.url("/v1/models")); err != nil {
 		t.Fatal(err)
-	} else if resp.StatusCode != 404 {
-		t.Fatalf("/v1/models = %d, want 404", resp.StatusCode)
 	} else {
+		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
+		if resp.StatusCode != 401 || !strings.Contains(string(body), "invalid_api_key") {
+			t.Fatalf("/v1/models without key = %d %s, want 401 invalid_api_key", resp.StatusCode, body)
+		}
 	}
 
 	// The console page and its assets are served by the binary itself.

@@ -26,6 +26,9 @@ import (
 // Endpoint is the only client path the proxy serves.
 const Endpoint = "/v1/chat/completions"
 
+// ModelsEndpoint is the O25 model listing path.
+const ModelsEndpoint = "/v1/models"
+
 // maxBodyBytes caps a client request body.
 const maxBodyBytes = 32 << 20
 
@@ -222,6 +225,34 @@ func rewriteModel(body []byte, model string) []byte {
 	return out
 }
 
+// ModelsHandler serves GET /v1/models (O25): the OpenAI-compatible list of
+// every routing rule identifier (sorted ascending) followed by every
+// registered provider model id (sorted ascending), deduplicated. It uses the
+// same API-key auth as O1 and never writes request_log.
+func (p *Proxy) ModelsHandler() fiber.Handler {
+	return func(c fiber.Ctx) error {
+		id := requestID(c)
+		c.Set("X-Request-Id", id)
+		if c.Method() != fiber.MethodGet {
+			c.Status(fiber.StatusMethodNotAllowed)
+			return writeErrorBody(c, fiber.StatusMethodNotAllowed, openaiapi.NewError(id, openaiapi.CodeInvalidRequest, "metode tidak didukung; gunakan GET"))
+		}
+		if _, _, ok := p.authenticateFor(c, id); !ok {
+			return nil // response already written
+		}
+		ids, err := p.registry.ListAvailableModels()
+		if err != nil {
+			return writeError(c, id, openaiapi.CodeInternalError, "gagal membaca daftar model")
+		}
+		now := time.Now().Unix()
+		data := make([]openaiapi.Model, 0, len(ids))
+		for _, s := range ids {
+			data = append(data, openaiapi.Model{ID: s, Object: "model", Created: now, OwnedBy: "goga"})
+		}
+		return c.JSON(openaiapi.ModelList{Object: "list", Data: data})
+	}
+}
+
 func requestID(c fiber.Ctx) string {
 	// c.Get returns a zero-copy string backed by fasthttp's request buffer,
 	// which is reused for the next request. The id is kept until the async log
@@ -234,24 +265,33 @@ func requestID(c fiber.Ctx) string {
 
 // authenticate validates the bearer Goga key and writes the 401/503 on failure.
 func (p *Proxy) authenticate(c fiber.Ctx, st *requestState) (access.Principal, bool) {
+	principal, _, ok := p.authenticateFor(c, st.id)
+	return principal, ok
+}
+
+// authenticateFor is the shared API-key auth path for O1 and O25: it writes
+// the 401/503 envelope on failure and returns the principal on success.
+func (p *Proxy) authenticateFor(c fiber.Ctx, id string) (access.Principal, int, bool) {
 	h := c.Get("Authorization")
 	raw, ok := strings.CutPrefix(h, "Bearer ")
 	if !ok || raw == "" {
-		writeError(c, st.id, openaiapi.CodeInvalidAPIKey, "API key tidak valid atau sudah kedaluwarsa")
-		return access.Principal{}, false
+		writeError(c, id, openaiapi.CodeInvalidAPIKey, "API key tidak valid atau sudah kedaluwarsa")
+		return access.Principal{}, 401, false
 	}
 	principal, err := p.access.ValidateAPIKey(c.Context(), raw)
 	switch {
 	case err == nil:
-		return principal, true
+		return principal, 200, true
 	case errors.Is(err, access.ErrKeyExpired), errors.Is(err, access.ErrKeyRevoked):
-		writeError(c, st.id, openaiapi.CodeAPIKeyExpired, "API key sudah kedaluwarsa atau dicabut")
+		writeError(c, id, openaiapi.CodeAPIKeyExpired, "API key sudah kedaluwarsa atau dicabut")
+		return access.Principal{}, 401, false
 	case errors.Is(err, access.ErrStoreUnavailable):
-		writeError(c, st.id, openaiapi.CodeAPIKeyStoreUnavailable, "penyimpanan apikey tidak tersedia")
+		writeError(c, id, openaiapi.CodeAPIKeyStoreUnavailable, "penyimpanan apikey tidak tersedia")
+		return access.Principal{}, 503, false
 	default:
-		writeError(c, st.id, openaiapi.CodeInvalidAPIKey, "API key tidak valid atau sudah kedaluwarsa")
+		writeError(c, id, openaiapi.CodeInvalidAPIKey, "API key tidak valid atau sudah kedaluwarsa")
+		return access.Principal{}, 401, false
 	}
-	return access.Principal{}, false
 }
 
 // upstreamResult is one attempt's outcome.

@@ -136,6 +136,7 @@ func run() error {
 
 	app.Get("/healthz", func(c fiber.Ctx) error { return c.SendString("ok") })
 	app.All("/v1/chat/completions", gw.Handler())
+	app.All("/v1/models", gw.ModelsHandler())
 	app.All("/v1/*", gw.Handler())
 	app.All("/v1", gw.Handler())
 

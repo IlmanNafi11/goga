@@ -52,3 +52,17 @@ type ChatRequest struct {
 	Messages []Message `json:"messages"`
 	Stream   bool      `json:"stream"`
 }
+
+// Model is one entry of the OpenAI-compatible GET /v1/models list (O25).
+type Model struct {
+	ID      string `json:"id"`
+	Object  string `json:"object"`
+	Created int64  `json:"created"`
+	OwnedBy string `json:"owned_by"`
+}
+
+// ModelList is the GET /v1/models response (O25).
+type ModelList struct {
+	Object string  `json:"object"`
+	Data   []Model `json:"data"`
+}
