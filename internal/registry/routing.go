@@ -1,0 +1,526 @@
+package registry
+
+// Routing rules (ADR-9): a client-facing alias `identifier` with one target hop
+// (position 0) and ordered fallback hops (position 1..N). Owned by Provider
+// Registry (O19-O23). The proxy reads them through RoutingSnapshot and never
+// touches the database (arch-check R2).
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+
+	"goga/internal/platform"
+)
+
+// ErrRuleNotFound is returned when a routing rule id does not exist
+// (O21-O24 -> 404 not_found).
+var ErrRuleNotFound = errors.New("registry: routing rule not found")
+
+// maxFallbacks bounds a rule at 10 hops total: 1 target + 9 fallbacks.
+const maxFallbacks = 9
+
+// identifierPattern is the allowed rule identifier: lowercase letters, digits,
+// hyphens and dots, 1..48 chars, starting with a letter or digit. SQLite has no
+// regex CHECK, so this is enforced in Go (ErrValidation -> 422).
+var identifierPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,47}$`)
+
+// ValidateIdentifier checks the O20/O22 identifier format.
+func ValidateIdentifier(identifier string) error {
+	if !identifierPattern.MatchString(identifier) {
+		return fmt.Errorf("%w: Use lowercase letters, digits, hyphens and dots (max 48).", ErrValidation)
+	}
+	return nil
+}
+
+// RoutingHopInput is one hop in an O20/O22 body.
+type RoutingHopInput struct {
+	ProviderID int64
+	Model      string
+}
+
+// RoutingRuleInput is the O20/O22 write body: full replace of identifier,
+// target and the ordered fallbacks.
+type RoutingRuleInput struct {
+	Identifier string
+	Target     RoutingHopInput
+	Fallbacks  []RoutingHopInput
+}
+
+// RoutingHopView is a hop in O19-O22 output. ProviderName is "" and
+// ProviderMissing is true when the provider no longer exists (ADR-9: deleting
+// a provider never deletes a rule; the hop stays displayed as missing).
+type RoutingHopView struct {
+	ProviderID      int64  `json:"provider_id"`
+	ProviderName    string `json:"provider_name"`
+	ProviderMissing bool   `json:"provider_missing"`
+	Model           string `json:"model"`
+}
+
+// RoutingRuleView is O19-O22's output for one rule.
+type RoutingRuleView struct {
+	ID         int64            `json:"id"`
+	Identifier string           `json:"identifier"`
+	Target     RoutingHopView   `json:"target"`
+	Fallbacks  []RoutingHopView `json:"fallbacks"`
+	CreatedAt  string           `json:"created_at"`
+	UpdatedAt  string           `json:"updated_at"`
+}
+
+// RoutingRulesPage is O19's output.
+type RoutingRulesPage struct {
+	Rules    []RoutingRuleView `json:"rules"`
+	Total    int64             `json:"total"`
+	Page     int               `json:"page"`
+	PageSize int               `json:"page_size"`
+}
+
+// RouteHop is one hop in the proxy's routing snapshot.
+type RouteHop struct {
+	ProviderID   int64
+	ProviderName string
+	Model        string
+}
+
+// RoutingRule is one rule in the proxy's routing snapshot, hops ordered by
+// position (0 = target, 1..N = fallbacks).
+type RoutingRule struct {
+	Identifier string
+	Hops       []RouteHop
+}
+
+// validateHopInput normalises nothing (models keep their exact case) and checks
+// that the provider exists and the model is registered under it.
+func (s *Store) validateHopInput(ctx context.Context, hop RoutingHopInput, role string) (RoutingHopInput, error) {
+	if hop.ProviderID <= 0 {
+		return RoutingHopInput{}, fmt.Errorf("%w: %s provider is required", ErrValidation, role)
+	}
+	model := strings.TrimSpace(hop.Model)
+	if model == "" {
+		return RoutingHopInput{}, fmt.Errorf("%w: %s model is required", ErrValidation, role)
+	}
+	if len([]rune(model)) > modelNameMax {
+		return RoutingHopInput{}, fmt.Errorf("%w: %s model must be at most %d characters", ErrValidation, role, modelNameMax)
+	}
+	if err := s.providerExists(ctx, hop.ProviderID); err != nil {
+		return RoutingHopInput{}, err
+	}
+	var n int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM provider_models WHERE provider_id = ? AND model = ? COLLATE NOCASE`,
+		hop.ProviderID, model).Scan(&n); err != nil {
+		return RoutingHopInput{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	if n == 0 {
+		return RoutingHopInput{}, fmt.Errorf("%w: Model not found for this provider.", ErrValidation)
+	}
+	return RoutingHopInput{ProviderID: hop.ProviderID, Model: model}, nil
+}
+
+// validateRuleInput validates identifier + every hop in order (target first).
+func (s *Store) validateRuleInput(ctx context.Context, in RoutingRuleInput) (RoutingRuleInput, error) {
+	identifier := strings.TrimSpace(in.Identifier)
+	if err := ValidateIdentifier(identifier); err != nil {
+		return RoutingRuleInput{}, err
+	}
+	if len(in.Fallbacks) > maxFallbacks {
+		return RoutingRuleInput{}, fmt.Errorf("%w: A rule allows at most %d fallbacks.", ErrValidation, maxFallbacks)
+	}
+	target, err := s.validateHopInput(ctx, in.Target, "target")
+	if err != nil {
+		return RoutingRuleInput{}, err
+	}
+	out := RoutingRuleInput{Identifier: identifier, Target: target, Fallbacks: make([]RoutingHopInput, 0, len(in.Fallbacks))}
+	for i, fb := range in.Fallbacks {
+		hop, err := s.validateHopInput(ctx, fb, fmt.Sprintf("fallback %d", i+1))
+		if err != nil {
+			return RoutingRuleInput{}, err
+		}
+		out.Fallbacks = append(out.Fallbacks, hop)
+	}
+	return out, nil
+}
+
+func (s *Store) ruleExists(ctx context.Context, id int64) error {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM routing_rules WHERE id = ?`, id).Scan(&n); err != nil {
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	if n == 0 {
+		return ErrRuleNotFound
+	}
+	return nil
+}
+
+// ListRules is O19: paginated routing rules ORDER BY id ASC, each with its
+// target hop and ordered fallbacks.
+func (s *Store) ListRules(ctx context.Context, page, pageSize int) (RoutingRulesPage, error) {
+	if page < 1 {
+		return RoutingRulesPage{}, fmt.Errorf("%w: page must be >= 1", ErrValidation)
+	}
+	if pageSize < 1 || pageSize > 100 {
+		return RoutingRulesPage{}, fmt.Errorf("%w: page_size must be 1-100", ErrValidation)
+	}
+	var total int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM routing_rules`).Scan(&total); err != nil {
+		return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	offset := (page - 1) * pageSize
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id FROM routing_rules ORDER BY id LIMIT ? OFFSET ?`, pageSize, offset)
+	if err != nil {
+		return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	rows.Close()
+
+	rules := make([]RoutingRuleView, 0, len(ids))
+	for _, id := range ids {
+		rule, err := s.GetRule(ctx, id)
+		if err != nil {
+			return RoutingRulesPage{}, err
+		}
+		rules = append(rules, rule)
+	}
+	return RoutingRulesPage{Rules: rules, Total: total, Page: page, PageSize: pageSize}, nil
+}
+
+// GetRule is O21: reads one rule with its hops joined to provider names.
+func (s *Store) GetRule(ctx context.Context, id int64) (RoutingRuleView, error) {
+	var rule RoutingRuleView
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, identifier, created_at, updated_at FROM routing_rules WHERE id = ?`, id).
+		Scan(&rule.ID, &rule.Identifier, &rule.CreatedAt, &rule.UpdatedAt)
+	if errors.Is(err, platform.ErrNoRows) {
+		return RoutingRuleView{}, ErrRuleNotFound
+	}
+	if err != nil {
+		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT h.provider_id, COALESCE(p.name, ''), p.id IS NULL, h.model
+		FROM routing_rule_hops h
+		LEFT JOIN providers p ON p.id = h.provider_id
+		WHERE h.rule_id = ?
+		ORDER BY h.position`, id)
+	if err != nil {
+		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer rows.Close()
+
+	rule.Fallbacks = make([]RoutingHopView, 0)
+	first := true
+	for rows.Next() {
+		var hop RoutingHopView
+		if err := rows.Scan(&hop.ProviderID, &hop.ProviderName, &hop.ProviderMissing, &hop.Model); err != nil {
+			return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		if first {
+			rule.Target = hop
+			first = false
+			continue
+		}
+		rule.Fallbacks = append(rule.Fallbacks, hop)
+	}
+	if err := rows.Err(); err != nil {
+		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	if first {
+		return RoutingRuleView{}, fmt.Errorf("%w: routing rule %d has no target hop", ErrStoreUnavailable, id)
+	}
+	return rule, nil
+}
+
+// CreateRule is O20: inserts the rule at position 0 (target) and its fallbacks
+// at 1..N, invalidates the proxy snapshot and returns the rule view.
+func (s *Store) CreateRule(ctx context.Context, in RoutingRuleInput) (RoutingRuleView, error) {
+	valid, err := s.validateRuleInput(ctx, in)
+	if err != nil {
+		return RoutingRuleView{}, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+
+	ts := nowTS()
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO routing_rules(identifier, created_at, updated_at) VALUES(?,?,?)`,
+		valid.Identifier, ts, ts)
+	if err != nil {
+		if isUnique(err) {
+			return RoutingRuleView{}, fmt.Errorf("%w: routing rule identifier already exists", ErrConflict)
+		}
+		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	hops := append([]RoutingHopInput{valid.Target}, valid.Fallbacks...)
+	for pos, hop := range hops {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO routing_rule_hops(rule_id, position, provider_id, model, created_at, updated_at) VALUES(?,?,?,?,?,?)`,
+			id, pos, hop.ProviderID, hop.Model, ts, ts); err != nil {
+			return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		if isUnique(err) {
+			return RoutingRuleView{}, fmt.Errorf("%w: routing rule identifier already exists", ErrConflict)
+		}
+		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	s.Invalidate()
+	return s.GetRule(ctx, id)
+}
+
+// UpdateRule is O22: full replace of identifier, target and fallbacks, then
+// invalidate and return the final view.
+func (s *Store) UpdateRule(ctx context.Context, id int64, in RoutingRuleInput) (RoutingRuleView, error) {
+	if err := s.ruleExists(ctx, id); err != nil {
+		return RoutingRuleView{}, err
+	}
+	valid, err := s.validateRuleInput(ctx, in)
+	if err != nil {
+		return RoutingRuleView{}, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+
+	ts := nowTS()
+	res, err := tx.ExecContext(ctx,
+		`UPDATE routing_rules SET identifier = ?, updated_at = ? WHERE id = ?`, valid.Identifier, ts, id)
+	if err != nil {
+		if isUnique(err) {
+			return RoutingRuleView{}, fmt.Errorf("%w: routing rule identifier already exists", ErrConflict)
+		}
+		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return RoutingRuleView{}, ErrRuleNotFound
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM routing_rule_hops WHERE rule_id = ?`, id); err != nil {
+		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	hops := append([]RoutingHopInput{valid.Target}, valid.Fallbacks...)
+	for pos, hop := range hops {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO routing_rule_hops(rule_id, position, provider_id, model, created_at, updated_at) VALUES(?,?,?,?,?,?)`,
+			id, pos, hop.ProviderID, hop.Model, ts, ts); err != nil {
+			return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		if isUnique(err) {
+			return RoutingRuleView{}, fmt.Errorf("%w: routing rule identifier already exists", ErrConflict)
+		}
+		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	s.Invalidate()
+	return s.GetRule(ctx, id)
+}
+
+// DeleteRule is O23: deletes the rule (hops cascade) and invalidates the proxy
+// snapshot. Unknown id is ErrRuleNotFound (not idempotent, like O17).
+func (s *Store) DeleteRule(ctx context.Context, id int64) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM routing_rules WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrRuleNotFound
+	}
+	s.Invalidate()
+	return nil
+}
+
+// RoutingSnapshot returns every routing rule with its hops in position order,
+// plus the shared cache generation (any provider, model or rule write bumps
+// it). It never returns an error: on reload failure it keeps the last valid
+// snapshot and records the error.
+func (s *Store) RoutingSnapshot() ([]RoutingRule, uint64) {
+	s.mu.RLock()
+	fresh, gen, snap := !s.routingDirty, s.generation, s.routingSnapshot
+	s.mu.RUnlock()
+	if !fresh {
+		s.reloadRoutingOnce()
+		s.mu.RLock()
+		gen, snap = s.generation, s.routingSnapshot
+		s.mu.RUnlock()
+	}
+	out := make([]RoutingRule, len(snap))
+	for i, r := range snap {
+		hops := make([]RouteHop, len(r.Hops))
+		copy(hops, r.Hops)
+		out[i] = RoutingRule{Identifier: r.Identifier, Hops: hops}
+	}
+	return out, gen
+}
+
+// reloadRoutingOnce is the single-flight routing snapshot reload.
+func (s *Store) reloadRoutingOnce() {
+	s.routingReload.Lock()
+	defer s.routingReload.Unlock()
+
+	s.mu.RLock()
+	stillDirty := s.routingDirty
+	s.mu.RUnlock()
+	if !stillDirty {
+		return // someone reloaded while we waited
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), s.reloadTimeout)
+	defer cancel()
+	rules, err := s.loadRouting(ctx)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err != nil {
+		s.lastErr = err
+		s.routingDirty = false // keep the last valid snapshot; next Invalidate retries
+		return
+	}
+	s.routingSnapshot = rules
+	s.lastErr = nil
+	s.routingDirty = false
+}
+
+// loadRouting reads all rules and their hops joined to provider names. A hop
+// whose provider was deleted keeps its provider_id with ProviderName "".
+func (s *Store) loadRouting(ctx context.Context) ([]RoutingRule, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT r.id, r.identifier, h.provider_id, COALESCE(p.name, ''), h.model
+		FROM routing_rules r
+		JOIN routing_rule_hops h ON h.rule_id = r.id
+		LEFT JOIN providers p ON p.id = h.provider_id
+		ORDER BY r.id, h.position`)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer rows.Close()
+	var out []RoutingRule
+	for rows.Next() {
+		var ruleID, providerID int64
+		var identifier, providerName, model string
+		if err := rows.Scan(&ruleID, &identifier, &providerID, &providerName, &model); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		if len(out) == 0 || out[len(out)-1].Identifier != identifier {
+			out = append(out, RoutingRule{Identifier: identifier})
+		}
+		last := &out[len(out)-1]
+		last.Hops = append(last.Hops, RouteHop{ProviderID: providerID, ProviderName: providerName, Model: model})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return out, nil
+}
+
+// ListAvailableModels is O25's data source: every routing rule identifier
+// (ascending) followed by every provider_models model id (ascending),
+// deduplicated (a rule identifier equal to a model id appears once).
+func (s *Store) ListAvailableModels() ([]string, error) {
+	ids := make([]string, 0)
+	seen := make(map[string]struct{})
+	rows, err := s.db.Query(`SELECT identifier FROM routing_rules ORDER BY identifier`)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			ids = append(ids, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	rows.Close()
+	sort.Strings(ids)
+
+	modelIDs := make([]string, 0)
+	rows, err = s.db.Query(`SELECT model FROM provider_models ORDER BY model`)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		modelIDs = append(modelIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	rows.Close()
+	sort.Strings(modelIDs)
+	return append(ids, modelIDs...), nil
+}
+
+// DecodeRoutingRuleInput parses an O20/O22 JSON body. A body that is not a
+// JSON object at all is ErrInvalidBody (console answers 400 invalid_request);
+// missing/invalid fields are left for validateRuleInput (422).
+func DecodeRoutingRuleInput(body []byte) (RoutingRuleInput, error) {
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" || trimmed[0] != '{' {
+		return RoutingRuleInput{}, ErrInvalidBody
+	}
+	var raw struct {
+		Identifier string `json:"identifier"`
+		Target     *struct {
+			ProviderID int64  `json:"provider_id"`
+			Model      string `json:"model"`
+		} `json:"target"`
+		Fallbacks []struct {
+			ProviderID int64  `json:"provider_id"`
+			Model      string `json:"model"`
+		} `json:"fallbacks"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return RoutingRuleInput{}, ErrInvalidBody
+	}
+	in := RoutingRuleInput{Identifier: raw.Identifier}
+	if raw.Target != nil {
+		in.Target = RoutingHopInput{ProviderID: raw.Target.ProviderID, Model: raw.Target.Model}
+	}
+	for _, fb := range raw.Fallbacks {
+		in.Fallbacks = append(in.Fallbacks, RoutingHopInput{ProviderID: fb.ProviderID, Model: fb.Model})
+	}
+	return in, nil
+}

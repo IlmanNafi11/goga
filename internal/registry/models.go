@@ -280,6 +280,7 @@ func (s *Store) AddModel(ctx context.Context, providerID int64, in ModelInput) (
 	if err != nil {
 		return ModelView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
+	s.Invalidate()
 	return s.getModel(ctx, providerID, id)
 }
 
@@ -323,6 +324,7 @@ func (s *Store) UpdateModel(ctx context.Context, providerID, modelID int64, in M
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ModelView{}, ErrModelNotFound
 	}
+	s.Invalidate()
 	return s.getModel(ctx, providerID, modelID)
 }
 
@@ -338,6 +340,7 @@ func (s *Store) DeleteModel(ctx context.Context, providerID, modelID int64) erro
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrModelNotFound
 	}
+	s.Invalidate()
 	return nil
 }
 

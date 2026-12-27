@@ -70,13 +70,16 @@ type Store struct {
 	db   *platform.DB
 	aead *aead
 
-	mu            sync.RWMutex
-	snapshot      []Connection
-	generation    uint64
-	dirty         bool
-	lastErr       error
-	reloadTimeout time.Duration
-	reload        sync.Mutex // single-flight: one reload at a time
+	mu              sync.RWMutex
+	snapshot        []Connection
+	routingSnapshot []RoutingRule
+	generation      uint64
+	dirty           bool
+	routingDirty    bool
+	lastErr         error
+	reloadTimeout   time.Duration
+	reload          sync.Mutex // single-flight: one reload at a time
+	routingReload   sync.Mutex // single-flight: one routing reload at a time
 
 	probeTimeout time.Duration
 	probeMu      sync.Mutex
@@ -89,7 +92,7 @@ func New(db *platform.DB, key []byte) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, aead: a, dirty: true, reloadTimeout: defaultReloadTimeout, probeTimeout: defaultProbeTimeout}, nil
+	return &Store{db: db, aead: a, dirty: true, routingDirty: true, reloadTimeout: defaultReloadTimeout, probeTimeout: defaultProbeTimeout}, nil
 }
 
 // Invalidate marks the snapshot stale and bumps the generation. Called by the
@@ -98,6 +101,7 @@ func (s *Store) Invalidate() {
 	s.mu.Lock()
 	s.generation++
 	s.dirty = true
+	s.routingDirty = true
 	s.mu.Unlock()
 }
 
