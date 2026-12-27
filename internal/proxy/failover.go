@@ -46,6 +46,17 @@ func (f *failover) order(conns []registry.Connection) []registry.Connection {
 	}
 
 	f.mu.Lock()
+	if len(f.weights) > 0 {
+		live := make(map[int64]struct{}, len(conns))
+		for _, c := range conns {
+			live[c.ID] = struct{}{}
+		}
+		for id := range f.weights {
+			if _, ok := live[id]; !ok {
+				delete(f.weights, id)
+			}
+		}
+	}
 	now := f.now()
 	until := make(map[int64]time.Time, len(f.cooldown))
 	for id, t := range f.cooldown {

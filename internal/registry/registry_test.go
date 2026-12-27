@@ -697,3 +697,23 @@ func TestProbeModelWeightedPick(t *testing.T) {
 		t.Fatalf("weighted probe picks = %v, want 100/200", counts)
 	}
 }
+
+// Probe selection state for deleted connections is pruned so probeWeights
+// does not grow forever.
+func TestProbeWeightsPruned(t *testing.T) {
+	s := newStore(t)
+	s.pickWeighted([]Connection{{ID: 1, Weight: 10}, {ID: 2, Weight: 20}})
+	if _, ok := s.probeWeights[2]; !ok {
+		t.Fatal("connection 2 missing from probeWeights before removal")
+	}
+	s.pickWeighted([]Connection{{ID: 1, Weight: 10}, {ID: 3, Weight: 20}})
+	if _, ok := s.probeWeights[2]; ok {
+		t.Fatalf("probeWeights still retain removed connection 2: %v", s.probeWeights)
+	}
+	if _, ok := s.probeWeights[1]; !ok {
+		t.Fatal("active connection 1 missing from probeWeights")
+	}
+	if _, ok := s.probeWeights[3]; !ok {
+		t.Fatal("active connection 3 missing from probeWeights")
+	}
+}

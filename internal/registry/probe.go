@@ -125,6 +125,17 @@ func (s *Store) pickWeighted(conns []Connection) Connection {
 	if s.probeWeights == nil {
 		s.probeWeights = make(map[int64]int)
 	}
+	if len(s.probeWeights) > 0 {
+		live := make(map[int64]struct{}, len(conns))
+		for _, c := range conns {
+			live[c.ID] = struct{}{}
+		}
+		for id := range s.probeWeights {
+			if _, ok := live[id]; !ok {
+				delete(s.probeWeights, id)
+			}
+		}
+	}
 	bestIdx, best := 0, 0
 	total := 0
 	for i, c := range conns {

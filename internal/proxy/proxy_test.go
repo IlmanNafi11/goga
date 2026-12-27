@@ -630,3 +630,35 @@ func TestRequestIDNotCorruptedByReuse(t *testing.T) {
 		t.Fatalf("rows = %d, want %d", len(rows), n)
 	}
 }
+
+// Selection state for connections that no longer exist must not be retained
+// forever: after ordering with connections 1,2 then 1,3, id 2 is pruned from
+// f.weights and the weighted distribution over 1,3 stays correct.
+func TestFailoverPrunesWeightsForRemovedConnections(t *testing.T) {
+	f := newFailover(time.Minute)
+	c1 := registry.Connection{ID: 1, Weight: 10}
+	c2 := registry.Connection{ID: 2, Weight: 20}
+	c3 := registry.Connection{ID: 3, Weight: 30}
+
+	f.order([]registry.Connection{c1, c2})
+	if _, ok := f.weights[2]; !ok {
+		t.Fatal("connection 2 missing from weights before removal")
+	}
+	// Connection 2 is removed; ordering the new set must prune it.
+	f.order([]registry.Connection{c1, c3})
+	if _, ok := f.weights[2]; ok {
+		t.Fatalf("weights still retain removed connection 2: %v", f.weights)
+	}
+
+	// Distribution over 1 (10) and 3 (30) is 1:3 (reset state first so earlier
+	// calls do not skew the count).
+	f = newFailover(time.Minute)
+	counts := map[int64]int{}
+	for range 400 {
+		got := f.order([]registry.Connection{c1, c3})
+		counts[got[0].ID]++
+	}
+	if counts[1] != 100 || counts[3] != 300 {
+		t.Fatalf("weighted distribution = %v, want 100/300 (10:30)", counts)
+	}
+}
