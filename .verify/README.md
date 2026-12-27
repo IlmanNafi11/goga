@@ -80,6 +80,7 @@ ones need earlier state):
 | `f5-logs.sh` | F5 | `GET /admin/api/logs` with status/status_group/model/time filters, cursor, limit, 401 |
 | `f6-dashboard.sh` | F6 | `GET /admin/api/dashboard` matches the log rows; 401 without session; bundle labels |
 | `f7-routing-rules.sh` | F7 | creates models + a routing rule over them, `GET /v1/models` includes the rule identifier, chats via the rule identifier and checks the log row (`model`, `routing_rule_id`, `resolved_model`), probes the rule (O24), updates (O22) and deletes (O23) it |
+| `f8-virtual-keys.sh` | F8 | create/list/get/update/revoke virtual keys; scoped `/v1/models`; allowed IP 403, scope 403 `model_not_allowed`, rate limit 429 `rate_limited`; rejection log rows |
 | `f4-keys.sh` | F4 | user, issue/list/revoke keys, key works then is refused (and stays listed revoked), key is not a console session |
 
 Stable handles used: HTTP paths and methods, HTTP status codes, JSON fields

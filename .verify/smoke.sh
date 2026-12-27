@@ -3,9 +3,9 @@
 # Called by scripts/verify.sh (stage "smoke") and runnable alone.
 # Drives in order, on one instance (later drives need earlier state):
 #   F0 page -> F1 admin auth -> F2 providers -> F3 chat -> F5 logs
-#   -> F6 dashboard -> F7 routing rules -> F4 keys
-# F1 leaves the admin cookie jar that F2-F7 use; F3 leaves chat request log
-# rows for F5/F6; F7 runs after F5/F6 so its rule-chat rows do not shift the
+#   -> F6 dashboard -> F7 routing rules -> F8 virtual keys -> F4 keys
+# F1 leaves the admin cookie jar that F2-F8 use; F3 leaves chat request log
+# rows for F5/F6; F7/F8 run after F5/F6 so their chat rows do not shift the
 # "newest success row" assertions; F4 runs last because it revokes the user
 # key it issued.
 # Evidence: .verify/evidence/smoke/<feature>/ survives teardown (untracked, gitignored).
@@ -53,6 +53,7 @@ drive f3-chat
 drive f5-logs
 drive f6-dashboard
 drive f7-routing-rules
+drive f8-virtual-keys
 drive f4-keys
 
 if [ "$fail" -ne 0 ]; then

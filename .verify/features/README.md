@@ -29,6 +29,7 @@ is the gate. A feature marked here as mapped must be driven by a file in
 | F5 Request log | [f5-logs.md](f5-logs.md) | `.verify/drives/f5-logs.sh` |
 | F6 Dashboard and 24-hour metrics | [f6-dashboard.md](f6-dashboard.md) | `.verify/drives/f6-dashboard.sh` |
 | F7 Routing rules | [f7-routing-rules.md](f7-routing-rules.md) | `.verify/drives/f7-routing-rules.sh` |
+| F8 Virtual keys | [f8-virtual-keys.md](f8-virtual-keys.md) | `.verify/drives/f8-virtual-keys.sh` |
 
 Adding a feature: copy the shape of an existing file, add a drive under
 `.verify/drives/`, call it from `.verify/smoke.sh` in dependency order, and add
@@ -39,8 +40,5 @@ credentials, so the harness drives the same Go code against
 `.verify/stub-google.py` and unit tests drive it against an `httptest` fake
 (`internal/console/auth_test.go`).
 
-UI screens with no backend endpoint yet (explicit "coming from the backend"
-states): Routing rules (`/admin/routing-rules`, proposed ADR-8; no Go route),
-and the scope/rate-limit/allowed-IP fields of Virtual keys. Their rendered
-shell text is checked in F0's bundle assertions and their absence from the API
-is a known product gap (see `docs/architecture/ui-system.md`).
+Virtual keys are implemented end to end (ADR-10, F8); no console screen is
+left with a "coming from the backend" placeholder.

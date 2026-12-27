@@ -1038,3 +1038,199 @@ func TestRoutingRules(t *testing.T) {
 	}
 	inst.stop(t)
 }
+
+// Virtual keys end to end (Z4, ADR-10): create two virtual keys through O27
+// with different scopes, verify /v1/models is filtered per key, chat to a
+// granted model passes, chat to an ungranted model is 403 model_not_allowed
+// with a log row, allowed IPs reject a different peer, rate limits return 429
+// rate_limited, and update/delete work through O29/O30.
+func TestVirtualKeys(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "goga.db")
+	google := newGoogleStub(t)
+	inst := start(t, dbPath, google)
+	cookie := inst.adminCookie(t, google)
+	defer inst.stop(t)
+
+	do := func(method, path, body string, out any) int {
+		t.Helper()
+		req, _ := http.NewRequest(method, inst.url(path), strings.NewReader(body))
+		req.Header.Set("Cookie", cookie)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if out != nil && len(raw) > 0 {
+			_ = json.Unmarshal(raw, out)
+		}
+		return resp.StatusCode
+	}
+
+	// One provider with two models.
+	base := stubProvider(t)
+	var p map[string]any
+	if code := do(http.MethodPut, "/admin/api/providers/0",
+		`{"name":"vk-provider","base_url":"`+base+`","connections":[{"api_key":"sk-vk-secret-123456789","enabled":true}]}`, &p); code != 200 {
+		t.Fatalf("create provider = %d %v", code, p)
+	}
+	pid := toID(int64(p["id"].(float64)))
+	for _, m := range []string{"vk-model-a", "vk-model-b"} {
+		if code := do(http.MethodPost, "/admin/api/providers/"+pid+"/models", `{"model":"`+m+`"}`, nil); code != 201 {
+			t.Fatalf("add model %s = %d", m, code)
+		}
+	}
+	// A routing rule on vk-model-a.
+	var rule map[string]any
+	if code := do(http.MethodPost, "/admin/api/routing-rules",
+		`{"identifier":"vk-rule","target":{"provider_id":`+pid+`,"model":"vk-model-a"},"fallbacks":[]}`, &rule); code != 201 {
+		t.Fatalf("create rule = %d %v", code, rule)
+	}
+	ruleID := toID(int64(rule["id"].(float64)))
+
+	chatWith := func(key, model string, headers map[string]string) (*http.Response, string) {
+		t.Helper()
+		body := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}],"stream":false}`
+		req, _ := http.NewRequest(http.MethodPost, inst.url("/v1/chat/completions"), strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return resp, string(raw)
+	}
+
+	// Key 1: granted vk-model-a + the rule; no expiry (Never); allowed IPs
+	// restricted to a CIDR that does NOT include loopback, so a request from
+	// 127.0.0.1 is rejected.
+	var k1 struct {
+		ID           int64  `json:"id"`
+		UserID       int64  `json:"user_id"`
+		APIKey       string `json:"api_key"`
+		APIKeyPrefix string `json:"api_key_prefix"`
+	}
+	if code := do(http.MethodPost, "/admin/api/virtual-keys",
+		`{"name":"vk-one","expires_at":null,"scope":{"provider_models":[{"provider_id":`+pid+`,"model":"vk-model-a"}],"routing_rules":[`+ruleID+`]},"limits":{"max_tokens":null,"max_tokens_period":null,"max_requests":null,"max_requests_period":null,"max_ips":null,"max_ips_period":null},"allowed_ips":["203.0.113.0/24"]}`,
+		&k1); code != 201 || k1.APIKey == "" || k1.UserID == 0 {
+		t.Fatalf("create key1 = %d %+v", code, k1)
+	}
+	// Key 2: granted only vk-model-b; request rate limit 2/min; allowed all IPs.
+	var k2 struct {
+		ID     int64  `json:"id"`
+		APIKey string `json:"api_key"`
+	}
+	if code := do(http.MethodPost, "/admin/api/virtual-keys",
+		`{"name":"vk-two","expires_at":null,"scope":{"provider_models":[{"provider_id":`+pid+`,"model":"vk-model-b"}],"routing_rules":[]},"limits":{"max_tokens":null,"max_tokens_period":null,"max_requests":2,"max_requests_period":"1m","max_ips":null,"max_ips_period":null},"allowed_ips":[]}`,
+		&k2); code != 201 || k2.APIKey == "" {
+		t.Fatalf("create key2 = %d %+v", code, k2)
+	}
+
+	// Key 1: allowed IPs rejects loopback (403 ip_not_allowed, no provider call).
+	resp, raw := chatWith(k1.APIKey, "vk-model-a", nil)
+	if resp.StatusCode != 403 || !strings.Contains(raw, `"ip_not_allowed"`) {
+		t.Fatalf("key1 chat from disallowed IP = %d %s, want 403 ip_not_allowed", resp.StatusCode, raw)
+	}
+
+	// Key 2: /v1/models shows only vk-model-b.
+	req, _ := http.NewRequest(http.MethodGet, inst.url("/v1/models"), nil)
+	req.Header.Set("Authorization", "Bearer "+k2.APIKey)
+	mresp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var models struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	_ = json.NewDecoder(mresp.Body).Decode(&models)
+	mresp.Body.Close()
+	ids := make([]string, 0, len(models.Data))
+	for _, d := range models.Data {
+		ids = append(ids, d.ID)
+	}
+	if len(ids) != 1 || ids[0] != "vk-model-b" {
+		t.Fatalf("key2 /v1/models = %v, want [vk-model-b]", ids)
+	}
+
+	// Key 2: granted model works (request 1), then the ungranted model is 403
+	// model_not_allowed, then request 3 is 429 rate_limited (limit 2, the 403
+	// scope rejection still counts as a request because it happened after the
+	// rate-limit check — wait: the rate-limit check runs before scope, so the
+	// scope-rejected request consumed request #2; request #3 is 429).
+	resp, raw = chatWith(k2.APIKey, "vk-model-b", nil)
+	if resp.StatusCode != 200 {
+		t.Fatalf("key2 granted model = %d %s, want 200", resp.StatusCode, raw)
+	}
+	resp, raw = chatWith(k2.APIKey, "vk-model-a", nil)
+	if resp.StatusCode != 403 || !strings.Contains(raw, `"model_not_allowed"`) {
+		t.Fatalf("key2 ungranted model = %d %s, want 403 model_not_allowed", resp.StatusCode, raw)
+	}
+	resp, raw = chatWith(k2.APIKey, "vk-model-b", nil)
+	if resp.StatusCode != 429 || !strings.Contains(raw, `"rate_limited"`) {
+		t.Fatalf("key2 third request = %d %s, want 429 rate_limited", resp.StatusCode, raw)
+	}
+
+	// Key 1 (from loopback the IP is disallowed); update it to allow all IPs and
+	// keep only the rule grant, then chat via the rule identifier.
+	var updated map[string]any
+	if code := do(http.MethodPut, "/admin/api/virtual-keys/"+toID(k1.ID),
+		`{"name":"vk-one-v2","expires_at":null,"scope":{"provider_models":[],"routing_rules":[`+ruleID+`]},"limits":{"max_tokens":null,"max_tokens_period":null,"max_requests":null,"max_requests_period":null,"max_ips":null,"max_ips_period":null},"allowed_ips":[]}`,
+		&updated); code != 200 {
+		t.Fatalf("update key1 = %d %v", code, updated)
+	}
+	if updated["name"] != "vk-one-v2" {
+		t.Fatalf("updated = %v", updated)
+	}
+	resp, raw = chatWith(k1.APIKey, "vk-rule", nil)
+	if resp.StatusCode != 200 || !strings.Contains(raw, `"content":"Halo!"`) {
+		t.Fatalf("key1 chat via granted rule = %d %s, want 200", resp.StatusCode, raw)
+	}
+
+	// Delete key 2 (soft revoke): 204 twice, then chat is 401 api_key_expired.
+	for range 2 {
+		if code := do(http.MethodDelete, "/admin/api/virtual-keys/"+toID(k2.ID), "", nil); code != 204 {
+			t.Fatalf("delete key2 = %d, want 204", code)
+		}
+	}
+	resp, raw = chatWith(k2.APIKey, "vk-model-b", nil)
+	if resp.StatusCode != 401 || !strings.Contains(raw, `"api_key_expired"`) {
+		t.Fatalf("revoked key2 chat = %d %s, want 401 api_key_expired", resp.StatusCode, raw)
+	}
+
+	// Log rows exist for the pre-upstream rejections (403/429) with no provider.
+	deadline := time.Now().Add(5 * time.Second)
+	found := map[string]bool{}
+	for {
+		var page struct {
+			Rows []map[string]any `json:"rows"`
+		}
+		if code := do(http.MethodGet, "/admin/api/logs?limit=50", "", &page); code != 200 {
+			t.Fatalf("/admin/api/logs = %d", code)
+		}
+		for _, r := range page.Rows {
+			code, _ := r["error_code"].(string)
+			if code == "ip_not_allowed" || code == "model_not_allowed" || code == "rate_limited" {
+				if r["provider_id"] != nil || r["connection_id"] != nil {
+					t.Fatalf("rejection log row has provider/connection: %v", r)
+				}
+				found[code] = true
+			}
+		}
+		if len(found) == 3 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !found["ip_not_allowed"] || !found["model_not_allowed"] || !found["rate_limited"] {
+		t.Fatalf("missing rejection log rows, found %v", found)
+	}
+}
