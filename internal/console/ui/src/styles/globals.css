@@ -58,6 +58,11 @@
   /* typography */
   --font-sans: "Geist Variable", "Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-weight-regular: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+  --font-weight-bold: 700;
+  --font-feature-numeric: tabular-nums;
 
   --text-display: 29px;
   --text-display--line-height: 36px;
@@ -78,6 +83,7 @@
   --text-body: 14px;
   --text-body--line-height: 20px;
   --text-body--font-weight: 400;
+  --text-body--letter-spacing: 0;
   --text-caption: 12px;
   --text-caption--line-height: 16px;
   --text-caption--font-weight: 500;
@@ -92,6 +98,9 @@
   --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-exit: cubic-bezier(0.4, 0, 1, 1);
   --ease-move: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-linear: linear;
+  --opacity-muted: 70%;
+  --opacity-disabled: 55%;
 
   /* colour: light palette (default) */
   --color-background: #fafafa;
@@ -183,7 +192,7 @@
     outline-offset: 2px;
   }
   .tabular {
-    font-variant-numeric: tabular-nums;
+    font-variant-numeric: var(--font-feature-numeric);
   }
   .font-mono {
     font-family: var(--font-mono);

@@ -154,8 +154,11 @@ func (p *Proxy) Handler() fiber.Handler {
 }
 
 func requestID(c fiber.Ctx) string {
+	// c.Get returns a zero-copy string backed by fasthttp's request buffer,
+	// which is reused for the next request. The id is kept until the async log
+	// writer flushes, so it must own its bytes.
 	if id := strings.TrimSpace(c.Get("X-Request-Id")); id != "" && len(id) <= 128 {
-		return id
+		return strings.Clone(id)
 	}
 	return openaiapi.NewRequestID()
 }

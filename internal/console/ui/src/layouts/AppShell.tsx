@@ -29,6 +29,8 @@ import {
 export interface Destination {
   to: string
   label: string
+  /** Short label for the phone bottom nav (ui-system.md). */
+  shortLabel?: string
   icon: React.ComponentType<{ className?: string }>
 }
 
@@ -36,8 +38,8 @@ export interface Destination {
 export const DESTINATIONS: Destination[] = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard },
   { to: "/providers", label: "Providers", icon: Server },
-  { to: "/routing-rules", label: "Routing rules", icon: Route },
-  { to: "/virtual-keys", label: "Virtual keys", icon: KeyRound },
+  { to: "/routing-rules", label: "Routing rules", shortLabel: "Rules", icon: Route },
+  { to: "/virtual-keys", label: "Virtual keys", shortLabel: "Keys", icon: KeyRound },
   { to: "/logs", label: "Logs", icon: ScrollText },
 ]
 
@@ -83,11 +85,17 @@ function ThemeMenu() {
   )
 }
 
-function AccountMenu() {
+function AccountMenu({
+  variant = "compact",
+}: {
+  /** desktop: full-width account row (Straye); compact: icon-only rail/phone bar */
+  variant?: "desktop" | "compact"
+}) {
   const { admin } = useAuth()
   const navigate = useNavigate()
   const email = admin?.email || ""
   const label = email || "Admin"
+  const name = label.includes("@") ? label.split("@")[0] : label
   const initials = label.slice(0, 1).toUpperCase()
   const signOut = async () => {
     try {
@@ -105,15 +113,32 @@ function AccountMenu() {
           type="button"
           aria-label={`${label} — account menu`}
           aria-haspopup="menu"
-          className="inline-flex h-8 min-w-8 items-center gap-2 rounded-[var(--radius-md)] px-1.5 text-xs text-[var(--color-muted-foreground)] hover:bg-[var(--color-muted)] hover:text-[var(--color-foreground)] cursor-pointer"
+          className={cn(
+            "cursor-pointer rounded-[var(--radius-md)] text-xs text-[var(--color-muted-foreground)] hover:bg-[var(--color-muted)] hover:text-[var(--color-foreground)]",
+            variant === "desktop"
+              ? "flex h-12 w-full items-center gap-2.5 px-2 text-left"
+              : "inline-flex h-8 min-w-8 items-center gap-2 px-1.5",
+          )}
         >
-          <span className="flex size-6 items-center justify-center rounded-full bg-[var(--color-primary)] text-[11px] font-semibold text-[var(--color-primary-foreground)]">
+          <span
+            className={cn(
+              "flex shrink-0 items-center justify-center rounded-full font-semibold",
+              variant === "desktop"
+                ? "size-8 bg-[var(--color-accent)] text-xs text-[var(--color-accent-foreground)]"
+                : "size-6 bg-[var(--color-primary)] text-[11px] text-[var(--color-primary-foreground)]",
+            )}
+          >
             {initials}
           </span>
-          <span className="hidden max-w-40 truncate lg:inline">{label}</span>
+          {variant === "desktop" && (
+            <span className="flex min-w-0 flex-1 flex-col">
+              <span className="truncate text-[13px] font-medium text-[var(--color-foreground)]">{name}</span>
+              <span className="truncate text-[11px] font-normal">{label}</span>
+            </span>
+          )}
         </button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end">
+      <DropdownMenuContent align={variant === "desktop" ? "start" : "end"}>
         <DropdownMenuLabel className="max-w-64 truncate">{email || "Admin"}</DropdownMenuLabel>
         <DropdownMenuSeparator />
         <DropdownMenuItem onSelect={() => void signOut()}>
@@ -128,7 +153,7 @@ function AccountMenu() {
 function NavItems({ variant }: { variant: "sidebar" | "bottom" }) {
   return (
     <>
-      {DESTINATIONS.map(({ to, label, icon: Icon }) => (
+      {DESTINATIONS.map(({ to, label, shortLabel, icon: Icon }) => (
         <NavLink
           key={to}
           to={to}
@@ -150,7 +175,7 @@ function NavItems({ variant }: { variant: "sidebar" | "bottom" }) {
         >
           <Icon className={cn(variant === "sidebar" ? "size-4" : "size-6")} aria-hidden="true" />
           <span className={cn(variant === "sidebar" ? "truncate md:max-lg:sr-only" : "text-center")}>
-            {label}
+            {variant === "bottom" ? (shortLabel ?? label) : label}
           </span>
         </NavLink>
       ))}
@@ -187,7 +212,7 @@ export function AppShell() {
           aria-label="Primary"
           className="hidden h-dvh w-60 shrink-0 flex-col border-r border-[var(--color-border)] bg-[var(--color-sidebar)] md:sticky md:top-0 md:flex md:w-16 lg:w-60"
         >
-          <div className="flex h-14 items-center gap-2 px-3 lg:px-4">
+          <div className="flex items-center gap-2 px-3 pb-4 pt-5 lg:px-4">
             <span
               aria-hidden="true"
               className="flex size-8 shrink-0 items-center justify-center rounded-[var(--radius-md)] bg-[var(--color-primary)] text-[var(--color-primary-foreground)]"
@@ -198,14 +223,31 @@ export function AppShell() {
                 <path d="M12 12h9" />
               </svg>
             </span>
-            <span className="hidden truncate text-base font-semibold text-[var(--color-foreground)] lg:inline">Goga</span>
+            <span className="hidden min-w-0 flex-col lg:flex">
+              <span className="truncate text-base font-bold leading-5 text-[var(--color-foreground)]">Goga</span>
+              <span className="truncate text-[11px] font-medium tracking-[0.02em] text-[var(--color-muted-foreground)]">
+                AI GATEWAY
+              </span>
+            </span>
           </div>
           <nav aria-label="Primary navigation" className="flex flex-1 flex-col gap-1 overflow-y-auto px-2 py-2 lg:px-3">
+            <span className="hidden px-3 pb-1 text-[11px] font-semibold tracking-[0.06em] text-[var(--color-muted-foreground)] lg:inline">
+              WORKSPACE
+            </span>
             <NavItems variant="sidebar" />
           </nav>
-          <div className="flex flex-col items-center gap-1 border-t border-[var(--color-border)] p-2 lg:flex-row lg:justify-between">
-            <ThemeMenu />
-            <AccountMenu />
+          <div className="flex flex-col items-center gap-1 border-t border-[var(--color-border)] p-2 lg:items-stretch lg:gap-0 lg:p-0">
+            <div className="flex justify-center py-1 lg:justify-start lg:px-3 lg:py-2">
+              <ThemeMenu />
+            </div>
+            <div className="lg:border-t lg:border-[var(--color-border)] lg:px-2 lg:py-1">
+              <span className="lg:hidden">
+                <AccountMenu />
+              </span>
+              <span className="hidden lg:block">
+                <AccountMenu variant="desktop" />
+              </span>
+            </div>
           </div>
         </aside>
         <div className="flex min-w-0 flex-1 flex-col">

@@ -7,13 +7,14 @@ Goga: single-binary OpenAI-compatible LLM gateway (Go/Fiber, SQLite, direct Goog
 - [constraints.md](constraints.md) — batas keras, asumsi, open questions dan deciders Goga; tidak ada desain yang digambar sebelum file ini bersumber lengkap.
 - [domain.md](domain.md) — istilah (1 definisi/istilah: Admin = allowlist email Google + `google_sub`, Google sign-in, Allowlist), 5 boundary dengan uji 4-test, context map dengan shape (Google OAuth → Admin Console), dan invariant masing-masing satu owner + satu check (v3: tanpa password admin, allowlist + `google_sub` unik, tanpa endpoint penerbitan kredensial tanpa sesi).
 - [building-blocks.md](building-blocks.md) — 5 module (satu per boundary domain), allowed edges satu arah, coupling level tiap edge, escape hatch, dan `scripts/arch-check.sh` yang menolak forbidden import; adapter Google OAuth hanya di `internal/console/auth.go`.
-- [contracts.md](contracts.md) — 13 operasi (1 publik `/v1`, 4 internal Go, 8 admin API: O5–O8 CRUD, O9 `GET /admin/api/auth/google`, O10 `GET /admin/api/auth/callback`, O11 create user, O12 dashboard, O13 delete provider) dengan 7 field, sesi cookie admin v3 (Google-only, cookie `goga_session`), error shape tunggal, aturan breaking change + deprecation, contoh JSON, check `scripts/contract-check.sh`.
-- [data.md](data.md) + [schema.sql](schema.sql) — owner per tabel (satu penulis), 6 tabel v3 (`users` tanpa auth0_sub; `admins` = allowlist `email` + `google_sub` unik, tanpa password) dengan NULL/CHECK/UNIQUE, consistency + lag log ≤ 250 ms, migrasi v1→v2→v3 + expand/contract, rollback di-rehearse lewat `scripts/data-check.sh`.
+- [contracts.md](contracts.md) — 18 operasi (1 publik `/v1`, 4 internal Go, 13 admin API: O5–O8 CRUD, O9 `GET /admin/api/auth/google`, O10 `GET /admin/api/auth/callback`, O11 create user, O12 dashboard, O13 delete provider, O14–O17 provider models, O18 probe) dengan 7 field, sesi cookie admin v3 (Google-only, cookie `goga_session`), error shape tunggal, aturan breaking change + deprecation, contoh JSON, check `scripts/contract-check.sh`.
+- [data.md](data.md) + [schema.sql](schema.sql) — owner per tabel (satu penulis), 7 tabel v4 (`users` tanpa auth0_sub; `admins` = allowlist `email` + `google_sub` unik, tanpa password; `connections.weight` 1..100 default 10; `provider_models` unik per provider) dengan NULL/CHECK/UNIQUE, consistency + lag log ≤ 250 ms, migrasi v1→v2→v3→v4 + expand/contract, rollback di-rehearse lewat `scripts/data-check.sh`.
 - [fitness.md](fitness.md) — 13 aturan arsitektur (R0–R5, C1–C4, D1–D3) dengan source artifact, mekanisme, arti kegagalan, tabel coverage gap, dan bukti tiap check bisa gagal.
-- [technology.md](technology.md) — pemilihan mekanisme Google sign-in: direct Google OIDC (dipilih) vs Auth0 broker (boring option) vs Firebase, kriteria berbobot, total skor, biaya 5 tahun, exit path; keputusan = direct Google OIDC ([ADR-7](decisions/ADR-7-google-signin-only.md)).
-- [ui-system.md](ui-system.md) — mapping design system Straye (`docs/design/`) ke implementasi console: token CSS, komponen shadcn/ui, route SPA, endpoint Go, gap backend dan usulan ADR-8.
+- [technology.md](technology.md) — pemilihan mekanisme Google sign-in: direct Google OIDC (dipilih) vs Auth0 broker (boring option) vs Firebase, kriteria berbobot, total skor, biaya 5 tahun, exit path; keputusan = direct Google OIDC (ADR-7).
+- [ui-system.md](ui-system.md) — mapping design system Straye (`docs/design/`) ke implementasi console: token CSS, komponen shadcn/ui, route SPA, endpoint Go, gap backend, keputusan ADR-8, dan tabel parity UI System dengan nilai Straye yang diukur.
 - [diagrams/system-context.svg](diagrams/system-context.svg) — context diagram: Client app, Admin, Goga (satu binary), SQLite, Google OAuth/OIDC, Providers, LLM models.
 - [diagrams/flow-auth-google.svg](diagrams/flow-auth-google.svg) — flow login admin: `/admin/api/auth/google` → Google authorize → callback → token exchange → verifikasi ID token → allowlist/`google_sub` → cookie `goga_session` → `/admin/`, termasuk cabang error (denied, state invalid, token invalid, forbidden).
+- [diagrams/flow-probe.svg](diagrams/flow-probe.svg) — flow probe model: tombol Probe → cek sesi → cek model di `provider_models` → pilih connection enabled berbobot → chat completion minimal (30 s) → `ok:true`/`ok:false` → Sonner toast, termasuk cabang error.
 
 ## Decisions
 
@@ -24,10 +25,11 @@ Goga: single-binary OpenAI-compatible LLM gateway (Go/Fiber, SQLite, direct Goog
 - [ADR-5](decisions/ADR-5-async-request-log-1-day-retention.md) — Write one request-log row per completed request asynchronously with a 1-day retention — accepted — 2026-12-21
 - [ADR-6](decisions/ADR-6-admin-local-auth-no-bootstrap.md) — Admin identity: local password auth with seeded admin; users carry no IdP identity; no bootstrap route — superseded by ADR-7 — 2026-12-21
 - [ADR-7](decisions/ADR-7-google-signin-only.md) — Admin sign-in is direct Google OAuth/OIDC only; no password, no Auth0 — accepted — 2026-12-26
+- [ADR-8](decisions/ADR-8-provider-models-weight-probe.md) — Add provider models, key weight and an explicit probe to the Provider Registry as additive, operator-triggered backend capabilities — accepted — 2026-12-26
 
 ## Tasks (implementasi)
 
-- [tasks/plan.md](../../tasks/plan.md) — unit implementasi berurutan (U0–U11, V1–V5, W1–W12) dengan done-when + proof + checkpoint, turunan langsung dari artifacts di atas; unit maju hanya bila proof-nya exit 0.
+- [tasks/plan.md](../../tasks/plan.md) — unit implementasi berurutan (U0–U11, V1–V5, W1–W12, X1–X8) dengan done-when + proof + checkpoint, turunan langsung dari artifacts di atas; unit maju hanya bila proof-nya exit 0.
 - [tasks/todo.md](../../tasks/todo.md) — checklist unit yang sama; satu unit = satu commit.
 
 ## Process files
@@ -37,4 +39,4 @@ Goga: single-binary OpenAI-compatible LLM gateway (Go/Fiber, SQLite, direct Goog
 - [reviews/2026-12-21-fitness.md](reviews/2026-12-21-fitness.md) — bukti deliberate violation untuk arch-check/contract-check/data-check, wiring CI, dan coverage gap.
 - [reviews/2026-12-21-release-v0.1.0.md](reviews/2026-12-21-release-v0.1.0.md) — review rilis v0.1.0: bukti smoke/e2e dan keputusan go/no-go sebelum rilis pertama.
 
-Index note: `docs/architecture/` berisi 11 file `.md` + `schema.sql` (12 file dokumen di root, termasuk indeks ini) + 7 file di `decisions/` + 2 file SVG di `diagrams/` + 2 file di `reviews/` (total 23 file). File ini menautkan semua artifact selain dirinya sendiri (22 tautan internal) ditambah 2 tautan relatif `../tasks/` di luar folder. Tinjau ulang bila ada file baru yang belum ditautkan.
+Index note: `docs/architecture/` berisi 11 file `.md` + `schema.sql` (12 file dokumen di root, termasuk indeks ini) + 8 file di `decisions/` + 3 file SVG di `diagrams/` + 2 file di `reviews/` (total 25 file). File ini menautkan semua artifact selain dirinya sendiri (24 tautan internal unik) ditambah 2 tautan relatif `../tasks/` di luar folder. Tinjau ulang bila ada file baru yang belum ditautkan.

@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# ui-parity-check: verifies the UI System matches the Straye design system.
+# Source of truth: docs/architecture/ui-system.md (section "UI System parity check")
+# and /data/home/projects/design/goga/docs/design/tokens.json.
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TOKENS="${1:-/data/home/projects/design/goga/docs/design/tokens.json}"
+CSS="$ROOT/internal/console/ui/src/styles/globals.css"
+ROOT_JSX="$ROOT/internal/console/ui/src/pages/Providers.tsx"
+fail=0
+bad() { printf 'FAIL: %s\n' "$*"; fail=1; }
+ok() { printf 'PASS: %s\n' "$*"; }
+
+[ -f "$CSS" ] || { printf 'FAIL: missing %s\n' "$CSS"; exit 1; }
+[ -f "$ROOT_JSX" ] || { printf 'FAIL: missing %s\n' "$ROOT_JSX"; exit 1; }
+[ -f "$TOKENS" ] || { printf 'FAIL: missing %s\n' "$TOKENS"; exit 1; }
+
+python3 - "$TOKENS" "$CSS" <<'PY' || fail=1
+import json, re, sys
+tokens = json.load(open(sys.argv[1]))
+css = open(sys.argv[2]).read()
+theme, dark = css.split('.dark {')[0], css.split('.dark {')[1].split('}')[0]
+tv = dict(re.findall(r'(--[a-z0-9-]+)\s*:\s*([^;]+);', theme))
+dv = dict(re.findall(r'(--[a-z0-9-]+)\s*:\s*([^;]+);', dark))
+norm = lambda v: re.sub(r'\s+', ' ', (v or '').replace(', ', ',')).strip()
+bad = []
+for k, v in tokens['color'].items():
+    if tv.get(f'--color-{k}', '').strip() != v['light']:
+        bad.append(f'--color-{k} light {tv.get(f"--color-{k}")!r} != {v["light"]!r}')
+    if dv.get(f'--color-{k}', '').strip() != v['dark']:
+        bad.append(f'--color-{k} dark {dv.get(f"--color-{k}")!r} != {v["dark"]!r}')
+for k, v in tokens['space'].items():
+    if tv.get(f'--spacing-{k}', '').strip() != v:
+        bad.append(f'--spacing-{k} {tv.get(f"--spacing-{k}")!r} != {v!r}')
+for k, v in tokens['radius'].items():
+    if tv.get(f'--radius-{k}', '').strip() != v:
+        bad.append(f'--radius-{k} {tv.get(f"--radius-{k}")!r} != {v!r}')
+for k, v in tokens['elevation'].items():
+    if norm(tv.get(f'--shadow-{k}')) != norm(v):
+        bad.append(f'--shadow-{k} {tv.get(f"--shadow-{k}")!r} != {v!r}')
+for k, v in tokens['density'].items():
+    for part, val in v.items():
+        if tv.get(f'--{part}-{k}', '').strip() != val:
+            bad.append(f'--{part}-{k} {tv.get(f"--{part}-{k}")!r} != {val!r}')
+for k, v in tokens['breakpoint'].items():
+    if tv.get(f'--breakpoint-{k}', '').strip() != v:
+        bad.append(f'--breakpoint-{k} {tv.get(f"--breakpoint-{k}")!r} != {v!r}')
+for k, v in tokens['container'].items():
+    if tv.get(f'--container-{k}', '').strip() != v:
+        bad.append(f'--container-{k} {tv.get(f"--container-{k}")!r} != {v!r}')
+for k, v in tokens['type'].items():
+    for suffix, key in (('', 'size'), ('--line-height', 'lineHeight'), ('--font-weight', 'weight'), ('--letter-spacing', 'tracking')):
+        want = str(v[key])
+        got = tv.get(f'--text-{k}{suffix}', '').strip()
+        if got != want:
+            bad.append(f'--text-{k}{suffix} {got!r} != {want!r}')
+for k, v in tokens['motion']['duration'].items():
+    if tv.get(f'--duration-{k}', '').strip() != v:
+        bad.append(f'--duration-{k} {tv.get(f"--duration-{k}")!r} != {v!r}')
+for k, v in tokens['motion']['easing'].items():
+    if norm(tv.get(f'--ease-{k}')) != norm(v):
+        bad.append(f'--ease-{k} {tv.get(f"--ease-{k}")!r} != {v!r}')
+for needed in ['--opacity-muted', '--opacity-disabled', '--font-weight-regular',
+                '--font-weight-medium', '--font-weight-semibold', '--font-weight-bold',
+                '--ease-linear']:
+    if needed not in tv:
+        bad.append(f'missing {needed} in globals.css @theme')
+if bad:
+    for b in bad:
+        print('FAIL: token ' + b)
+    sys.exit(1)
+print('PASS: globals.css matches tokens.json (colours light+dark, space, radius, elevation, density, breakpoints, containers, type, motion, opacity, weights)')
+PY
+
+# Straye parity: the Providers screen must carry the structure and copy from the
+# Straye Providers artboard (recorded 2026-12-26 from get_jsx/get_computed_styles).
+for want in 'OpenAI-compatible endpoints' 'traffic split by weight · disabled keys are skipped' \
+            'Add new provider' 'Refresh models' 'Add model' 'Probe' 'Cache read' 'Cache write'; do
+  grep -q "$want" "$ROOT_JSX" && ok "Providers page has '$want'" || bad "Providers page missing '$want'"
+done
+
+exit "$fail"

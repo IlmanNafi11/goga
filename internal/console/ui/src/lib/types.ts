@@ -49,6 +49,7 @@ export interface ConnectionView {
   id: number
   api_key_prefix: string
   enabled: boolean
+  weight: number
 }
 
 export interface ProviderView {
@@ -59,4 +60,34 @@ export interface ProviderView {
   connections: ConnectionView[]
   created_at: string
   updated_at: string
+}
+
+export interface ModelView {
+  id: number
+  provider_id: number
+  model: string
+  context_tokens: number | null
+  input_cost: number | null
+  output_cost: number | null
+  cache_read_cost: number | null
+  cache_write_cost: number | null
+  created_at: string
+  updated_at: string
+}
+
+export interface ModelsPage {
+  models: ModelView[]
+  total: number
+  page: number
+  page_size: number
+}
+
+export interface ProbeResult {
+  ok: boolean
+  model: string
+  ttft_ms: number
+  latency_ms: number
+  http_status: number
+  error_code: string
+  message: string
 }

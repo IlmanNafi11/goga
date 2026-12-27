@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -527,4 +528,87 @@ func TestMethodNotAllowed(t *testing.T) {
 	}
 }
 
+func intPtr(v int) *int { return &v }
+
 var _ = errors.Is
+
+// Weighted selection: connections with weight 10 and 20 split traffic ≈ 1:2.
+func TestWeightedSelection(t *testing.T) {
+	var hits [2]atomic.Int64
+	var servers [2]*httptest.Server
+	for i := range 2 {
+		idx := i
+		up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+			hits[idx].Add(1)
+			completionJSON(w, "m")
+		}}
+		servers[i] = httptest.NewServer(up)
+		defer servers[i].Close()
+	}
+	e := newEnv(t)
+	// Two connections on the same provider, weight 10 vs 20.
+	_, err := e.registry.SaveProvider(context.Background(), 0, "weighted", localURL(servers[0].URL)+"/v1",
+		[]registry.ConnectionInput{
+			{APIKey: "sk-light-123456789", Enabled: true, Weight: intPtr(10)},
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Add the second server as a separate provider with weight 20: weighted
+	// selection is across the candidate set, and providers share the weights.
+	p, err := e.registry.SaveProvider(context.Background(), 0, "weighted-2", localURL(servers[1].URL)+"/v1",
+		[]registry.ConnectionInput{
+			{APIKey: "sk-heavy-123456789", Enabled: true, Weight: intPtr(20)},
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p
+	for range 300 {
+		e.chat(goodBody, e.bearer()).Body.Close()
+	}
+	// Deterministic smooth weighted round-robin over 300 requests: exactly 100
+	// and 200 for weights 10:20.
+	if hits[0].Load() != 100 || hits[1].Load() != 200 {
+		t.Fatalf("hits = %d/%d, want 100/200 (weight 10:20)", hits[0].Load(), hits[1].Load())
+	}
+}
+
+// Caller-supplied X-Request-Id values are logged exactly once each: the id
+// must not alias fasthttp's recycled request buffer while the async log waits
+// for its flush (it would otherwise be overwritten by the next request).
+func TestRequestIDNotCorruptedByReuse(t *testing.T) {
+	up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) { completionJSON(w, "m") }}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	e := newEnv(t)
+	e.addProvider(localURL(srv.URL)+"/v1", "sk-a-123456789")
+
+	const n = 20
+	for i := range n {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(goodBody))
+		req.Header.Set("Authorization", e.bearer())
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Request-Id", fmt.Sprintf("reuse-id-%02d", i))
+		resp, err := e.app.Test(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	rows := e.waitLog(n)
+	got := map[string]int{}
+	for _, r := range rows {
+		id, _ := r["request_id"].(string)
+		got[id]++
+	}
+	for i := range n {
+		id := fmt.Sprintf("reuse-id-%02d", i)
+		if got[id] != 1 {
+			t.Fatalf("row %s logged %d times; got ids %v", id, got[id], got)
+		}
+	}
+	if len(rows) != n {
+		t.Fatalf("rows = %d, want %d", len(rows), n)
+	}
+}

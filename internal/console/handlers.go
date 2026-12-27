@@ -1,6 +1,7 @@
 package console
 
 import (
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -38,6 +39,8 @@ func (k *Console) failAccess(c fiber.Ctx, err error) error {
 // failRegistry maps the Registry sentinels onto the contract codes.
 func (k *Console) failRegistry(c fiber.Ctx, err error) error {
 	switch {
+	case errors.Is(err, registry.ErrModelNotFound):
+		return k.fail(c, 404, openaiapi.CodeNotFound, "model tidak ditemukan")
 	case errors.Is(err, registry.ErrNotFound):
 		return k.fail(c, 404, openaiapi.CodeProviderNotFound, "provider tidak ditemukan")
 	case errors.Is(err, registry.ErrConflict):
@@ -155,9 +158,47 @@ func (k *Console) handleAPIKeys(c fiber.Ctx, rest string) error {
 	return c.SendStatus(204)
 }
 
-// handleProviders: GET /providers, PUT /providers/{id} is O7 (id 0 = create).
+// handleProviders: GET /providers, PUT /providers/{id} is O7 (id 0 = create),
+// plus the O14-O17 model sub-resources under /providers/{id}/models and the
+// O18 probe under /providers/{id}/probe.
 func (k *Console) handleProviders(c fiber.Ctx, rest string) error {
 	trimmed := strings.Trim(rest, "/")
+	// /providers/{id}/probe — O18.
+	if parts := strings.Split(trimmed, "/"); len(parts) == 2 && parts[1] == "probe" {
+		id, err := strconv.ParseInt(parts[0], 10, 64)
+		if err != nil {
+			return k.fail(c, 422, openaiapi.CodeValidationFailed, "id provider tidak valid")
+		}
+		if c.Method() != fiber.MethodPost {
+			return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+		}
+		var body struct {
+			Model string `json:"model"`
+		}
+		raw := strings.TrimSpace(string(c.Body()))
+		if raw == "" || raw[0] != '{' || json.Unmarshal(c.Body(), &body) != nil {
+			return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON probe yang valid")
+		}
+		res, err := k.deps.Registry.ProbeModel(c.Context(), id, body.Model)
+		if err != nil {
+			return k.failRegistry(c, err)
+		}
+		return c.JSON(res)
+	}
+	// /providers/{id}/models[/{model_id}] — O14-O17.
+	if parts := strings.Split(trimmed, "/"); len(parts) >= 2 && parts[1] == "models" {
+		id, err := strconv.ParseInt(parts[0], 10, 64)
+		if err != nil {
+			return k.fail(c, 422, openaiapi.CodeValidationFailed, "id provider tidak valid")
+		}
+		var modelIDStr string
+		if len(parts) == 3 {
+			modelIDStr = parts[2]
+		} else if len(parts) > 3 {
+			return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+		}
+		return k.handleProviderModels(c, id, modelIDStr)
+	}
 	if trimmed == "" && c.Method() == fiber.MethodGet {
 		providers, err := k.deps.Registry.ListProviders(c.Context())
 		if err != nil {
@@ -208,6 +249,7 @@ func (k *Console) putProvider(c fiber.Ctx, id int64) error {
 			ID      int64  `json:"id"`
 			APIKey  string `json:"api_key"`
 			Enabled bool   `json:"enabled"`
+			Weight  *int   `json:"weight"`
 		} `json:"connections"`
 	}
 	if err := c.Bind().Body(&body); err != nil {
@@ -215,7 +257,7 @@ func (k *Console) putProvider(c fiber.Ctx, id int64) error {
 	}
 	conns := make([]registry.ConnectionInput, 0, len(body.Connections))
 	for _, in := range body.Connections {
-		conns = append(conns, registry.ConnectionInput{ID: in.ID, APIKey: in.APIKey, Enabled: in.Enabled})
+		conns = append(conns, registry.ConnectionInput{ID: in.ID, APIKey: in.APIKey, Enabled: in.Enabled, Weight: in.Weight})
 	}
 	view, err := k.deps.Registry.SaveProvider(c.Context(), id, body.Name, body.BaseURL, conns, body.Enabled == nil || *body.Enabled)
 	if err != nil {
@@ -299,4 +341,82 @@ func (k *Console) handleLogs(c fiber.Ctx) error {
 		return k.failUsage(c, err)
 	}
 	return c.JSON(page)
+}
+
+// handleProviderModels is O14-O17: list, add, update, delete provider models.
+func (k *Console) handleProviderModels(c fiber.Ctx, providerID int64, modelIDStr string) error {
+	// Collection: GET list (O14), POST add (O15).
+	if modelIDStr == "" {
+		switch c.Method() {
+		case fiber.MethodGet:
+			page, pageSize := 1, 10
+			if raw := c.Query("page"); raw != "" {
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 1 {
+					return k.fail(c, 422, openaiapi.CodeValidationFailed, "page harus >= 1")
+				}
+				page = n
+			}
+			if raw := c.Query("page_size"); raw != "" {
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 1 || n > 100 {
+					return k.fail(c, 422, openaiapi.CodeValidationFailed, "page_size harus 1-100")
+				}
+				pageSize = n
+			}
+			out, err := k.deps.Registry.ListModels(c.Context(), providerID, page, pageSize)
+			if err != nil {
+				return k.failRegistry(c, err)
+			}
+			return c.JSON(out)
+
+		case fiber.MethodPost:
+			in, err := registry.DecodeModelInput(c.Body())
+			if err != nil {
+				if errors.Is(err, registry.ErrInvalidBody) {
+					return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON model yang valid")
+				}
+				return k.failRegistry(c, err)
+			}
+			view, err := k.deps.Registry.AddModel(c.Context(), providerID, in)
+			if err != nil {
+				return k.failRegistry(c, err)
+			}
+			c.Status(201)
+			return c.JSON(view)
+
+		default:
+			return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+		}
+	}
+
+	// Item: PUT update (O16), DELETE (O17).
+	modelID, err := strconv.ParseInt(modelIDStr, 10, 64)
+	if err != nil {
+		return k.fail(c, 422, openaiapi.CodeValidationFailed, "model_id tidak valid")
+	}
+	switch c.Method() {
+	case fiber.MethodPut:
+		in, err := registry.DecodeModelInput(c.Body())
+		if err != nil {
+			if errors.Is(err, registry.ErrInvalidBody) {
+				return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON model yang valid")
+			}
+			return k.failRegistry(c, err)
+		}
+		view, err := k.deps.Registry.UpdateModel(c.Context(), providerID, modelID, in)
+		if err != nil {
+			return k.failRegistry(c, err)
+		}
+		return c.JSON(view)
+
+	case fiber.MethodDelete:
+		if err := k.deps.Registry.DeleteModel(c.Context(), providerID, modelID); err != nil {
+			return k.failRegistry(c, err)
+		}
+		return c.SendStatus(204)
+
+	default:
+		return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+	}
 }

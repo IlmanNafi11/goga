@@ -36,6 +36,7 @@ type Connection struct {
 	BaseURL    string
 	Secret     string
 	Enabled    bool
+	Weight     int
 }
 
 // ConnectionView is the console-facing connection: prefix only.
@@ -43,6 +44,7 @@ type ConnectionView struct {
 	ID           int64  `json:"id"`
 	APIKeyPrefix string `json:"api_key_prefix"`
 	Enabled      bool   `json:"enabled"`
+	Weight       int    `json:"weight"`
 }
 
 // ProviderView is the console-facing provider (O7 output).
@@ -60,6 +62,7 @@ type ConnectionInput struct {
 	ID      int64
 	APIKey  string
 	Enabled bool
+	Weight  *int // nil = omitted: default 10 on create, unchanged on update
 }
 
 // Store is the Provider Registry service.
@@ -74,6 +77,10 @@ type Store struct {
 	lastErr       error
 	reloadTimeout time.Duration
 	reload        sync.Mutex // single-flight: one reload at a time
+
+	probeTimeout time.Duration
+	probeMu      sync.Mutex
+	probeWeights map[int64]int
 }
 
 // New builds the Registry. key is GOGA_SECRET_KEY (32 bytes).
@@ -82,7 +89,7 @@ func New(db *platform.DB, key []byte) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, aead: a, dirty: true, reloadTimeout: defaultReloadTimeout}, nil
+	return &Store{db: db, aead: a, dirty: true, reloadTimeout: defaultReloadTimeout, probeTimeout: defaultProbeTimeout}, nil
 }
 
 // Invalidate marks the snapshot stale and bumps the generation. Called by the
@@ -153,7 +160,7 @@ func (s *Store) reloadOnce() {
 // each secret. Runs outside the store lock (DB I/O).
 func (s *Store) load(ctx context.Context) ([]Connection, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT c.id, c.provider_id, p.base_url, c.secret_enc, c.enabled
+		SELECT c.id, c.provider_id, p.base_url, c.secret_enc, c.enabled, c.weight
 		FROM connections c JOIN providers p ON p.id = c.provider_id
 		WHERE p.enabled = 1 AND c.enabled = 1
 		ORDER BY c.id`)
@@ -166,7 +173,7 @@ func (s *Store) load(ctx context.Context) ([]Connection, error) {
 		var c Connection
 		var sealed []byte
 		var enabled int
-		if err := rows.Scan(&c.ID, &c.ProviderID, &c.BaseURL, &sealed, &enabled); err != nil {
+		if err := rows.Scan(&c.ID, &c.ProviderID, &c.BaseURL, &sealed, &enabled, &c.Weight); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 		plain, err := s.aead.open(sealed, aad(c.ID, c.ProviderID))
@@ -210,6 +217,11 @@ func (s *Store) SaveProvider(ctx context.Context, id int64, name, baseURL string
 	enabled := 1
 	if len(enabledArg) > 0 && !enabledArg[0] {
 		enabled = 0
+	}
+	for _, in := range conns {
+		if in.Weight != nil && (*in.Weight < 1 || *in.Weight > 100) {
+			return ProviderView{}, fmt.Errorf("%w: weight must be an integer from 1 to 100", ErrValidation)
+		}
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -290,7 +302,13 @@ func (s *Store) SaveProvider(ctx context.Context, id int64, name, baseURL string
 		}
 		if in.ID != 0 {
 			if in.APIKey == "" {
-				if _, err := tx.ExecContext(ctx, `UPDATE connections SET enabled = ?, updated_at = ? WHERE id = ?`, enabled, ts, in.ID); err != nil {
+				var err error
+				if in.Weight != nil {
+					_, err = tx.ExecContext(ctx, `UPDATE connections SET enabled = ?, weight = ?, updated_at = ? WHERE id = ?`, enabled, *in.Weight, ts, in.ID)
+				} else {
+					_, err = tx.ExecContext(ctx, `UPDATE connections SET enabled = ?, updated_at = ? WHERE id = ?`, enabled, ts, in.ID)
+				}
+				if err != nil {
 					return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 				}
 				continue
@@ -299,21 +317,33 @@ func (s *Store) SaveProvider(ctx context.Context, id int64, name, baseURL string
 			if err != nil {
 				return ProviderView{}, err
 			}
-			if _, err := tx.ExecContext(ctx,
-				`UPDATE connections SET secret_enc = ?, secret_fingerprint = ?, api_key_prefix = ?, enabled = ?, updated_at = ? WHERE id = ?`,
-				sealed, fingerprint(in.APIKey), prefixOf(in.APIKey), enabled, ts, in.ID); err != nil {
-				if isUnique(err) {
+			var execErr error
+			if in.Weight != nil {
+				_, execErr = tx.ExecContext(ctx,
+					`UPDATE connections SET secret_enc = ?, secret_fingerprint = ?, api_key_prefix = ?, enabled = ?, weight = ?, updated_at = ? WHERE id = ?`,
+					sealed, fingerprint(in.APIKey), prefixOf(in.APIKey), enabled, *in.Weight, ts, in.ID)
+			} else {
+				_, execErr = tx.ExecContext(ctx,
+					`UPDATE connections SET secret_enc = ?, secret_fingerprint = ?, api_key_prefix = ?, enabled = ?, updated_at = ? WHERE id = ?`,
+					sealed, fingerprint(in.APIKey), prefixOf(in.APIKey), enabled, ts, in.ID)
+			}
+			if execErr != nil {
+				if isUnique(execErr) {
 					return ProviderView{}, fmt.Errorf("%w: connection secret already exists for this provider", ErrConflict)
 				}
-				return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+				return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, execErr)
 			}
 			continue
 		}
 		// New connection: id first (AAD binds to it), then encrypt and insert.
+		weight := 10
+		if in.Weight != nil {
+			weight = *in.Weight
+		}
 		res, err := tx.ExecContext(ctx,
-			`INSERT INTO connections(provider_id, secret_enc, secret_fingerprint, api_key_prefix, enabled, created_at, updated_at)
-			 VALUES(?, X'', ?, ?, ?, ?, ?)`,
-			id, fingerprint(in.APIKey), prefixOf(in.APIKey), enabled, ts, ts)
+			`INSERT INTO connections(provider_id, secret_enc, secret_fingerprint, api_key_prefix, enabled, weight, created_at, updated_at)
+			 VALUES(?, X'', ?, ?, ?, ?, ?, ?)`,
+			id, fingerprint(in.APIKey), prefixOf(in.APIKey), enabled, weight, ts, ts)
 		if err != nil {
 			if isUnique(err) {
 				return ProviderView{}, fmt.Errorf("%w: connection secret already exists for this provider", ErrConflict)
@@ -376,7 +406,7 @@ func (s *Store) GetProvider(ctx context.Context, id int64) (ProviderView, error)
 	p.Enabled = enabled == 1
 	p.Connections = []ConnectionView{}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, api_key_prefix, enabled FROM connections WHERE provider_id = ? ORDER BY id`, id)
+		`SELECT id, api_key_prefix, enabled, weight FROM connections WHERE provider_id = ? ORDER BY id`, id)
 	if err != nil {
 		return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
@@ -384,7 +414,7 @@ func (s *Store) GetProvider(ctx context.Context, id int64) (ProviderView, error)
 	for rows.Next() {
 		var c ConnectionView
 		var ce int
-		if err := rows.Scan(&c.ID, &c.APIKeyPrefix, &ce); err != nil {
+		if err := rows.Scan(&c.ID, &c.APIKeyPrefix, &ce, &c.Weight); err != nil {
 			return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 		c.Enabled = ce == 1

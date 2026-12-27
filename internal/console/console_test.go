@@ -453,3 +453,290 @@ func TestProviderLifecycle(t *testing.T) {
 		t.Fatalf("snapshot after delete = %d, want 0", len(snap))
 	}
 }
+
+// O7 carries connection weight: omitted defaults to 10, explicit weight is
+// echoed, and out-of-range weight is 422 validation_failed (ADR-8).
+func TestO7ConnectionWeight(t *testing.T) {
+	e := newEnv(t)
+	resp, v := e.do(http.MethodPut, "/admin/api/providers/0",
+		`{"name":"weighted","base_url":"https://api.example.com/v1","connections":[{"api_key":"sk-a-123456789","enabled":true},{"api_key":"sk-b-123456789","enabled":true,"weight":25}]}`, "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("create = %d %v", resp.StatusCode, v)
+	}
+	conns, _ := v["connections"].([]any)
+	c0, _ := conns[0].(map[string]any)
+	c1, _ := conns[1].(map[string]any)
+	if c0["weight"] != float64(10) {
+		t.Fatalf("default weight = %v, want 10", c0["weight"])
+	}
+	if c1["weight"] != float64(25) {
+		t.Fatalf("explicit weight = %v, want 25", c1["weight"])
+	}
+	pid := toJS(v["id"])
+	// Validation: 0 is rejected, not treated as "omitted".
+	for _, bad := range []string{`0`, `101`, `-1`} {
+		body := `{"name":"bad","base_url":"https://api.example.com/v1","connections":[{"api_key":"sk-bad-123456789","enabled":true,"weight":` + bad + `}]}`
+		resp, v = e.do(http.MethodPut, "/admin/api/providers/0", body, "ok")
+		if resp.StatusCode != 422 || errorCode(t, v) != "validation_failed" {
+			t.Fatalf("weight %s = %d %v, want 422 validation_failed", bad, resp.StatusCode, v)
+		}
+	}
+	// Updating an existing connection without weight keeps the stored value;
+	// sending a new weight updates it.
+	cid := toJS(c1["id"])
+	upd := `{"name":"weighted","base_url":"https://api.example.com/v1","connections":[{"id":` + cid + `,"enabled":true}]}`
+	resp, v = e.do(http.MethodPut, "/admin/api/providers/"+pid, upd, "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("update without weight = %d %v", resp.StatusCode, v)
+	}
+	conns, _ = v["connections"].([]any)
+	c0, _ = conns[0].(map[string]any)
+	if c0["weight"] != float64(25) {
+		t.Fatalf("stored weight after update without weight = %v, want 25", c0["weight"])
+	}
+	upd = `{"name":"weighted","base_url":"https://api.example.com/v1","connections":[{"id":` + cid + `,"enabled":true,"weight":40}]}`
+	resp, v = e.do(http.MethodPut, "/admin/api/providers/"+pid, upd, "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("update with weight = %d %v", resp.StatusCode, v)
+	}
+	conns, _ = v["connections"].([]any)
+	c0, _ = conns[0].(map[string]any)
+	if c0["weight"] != float64(40) {
+		t.Fatalf("updated weight = %v, want 40", c0["weight"])
+	}
+}
+
+// O14-O17: provider models CRUD through the console API (ADR-8).
+func TestProviderModelsAPI(t *testing.T) {
+	e := newEnv(t)
+	resp, v := e.do(http.MethodPut, "/admin/api/providers/0",
+		`{"name":"models","base_url":"https://api.example.com/v1","connections":[]}`, "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("create provider = %d %v", resp.StatusCode, v)
+	}
+	pid := toJS(v["id"])
+	base := "/admin/api/providers/" + pid + "/models"
+
+	// Add a model: 201 with all fields; omitted fields are null, 0 is real.
+	resp, v = e.do(http.MethodPost, base,
+		`{"model":"gpt-4o","context_tokens":128000,"input_cost":2.5,"output_cost":10,"cache_read_cost":1.25}`, "ok")
+	if resp.StatusCode != 201 {
+		t.Fatalf("add model = %d %v", resp.StatusCode, v)
+	}
+	if v["model"] != "gpt-4o" || v["provider_id"] != v["provider_id"] || v["context_tokens"] != float64(128000) {
+		t.Fatalf("model view = %v", v)
+	}
+	if v["input_cost"] != float64(2.5) || v["output_cost"] != float64(10) || v["cache_read_cost"] != float64(1.25) || v["cache_write_cost"] != nil {
+		t.Fatalf("model costs = %v", v)
+	}
+	mid := toJS(v["id"])
+
+	// Duplicate (case-insensitive) -> 409 conflict.
+	resp, v = e.do(http.MethodPost, base, `{"model":"GPT-4O"}`, "ok")
+	if resp.StatusCode != 409 || errorCode(t, v) != "conflict" {
+		t.Fatalf("duplicate model = %d %v", resp.StatusCode, v)
+	}
+	// Validation: empty model, bad context, negative cost, > 6 decimals.
+	for _, bad := range []string{
+		`{"model":""}`,
+		`{"model":"x","context_tokens":0}`,
+		`{"model":"x","input_cost":-1}`,
+		`{"model":"x","input_cost":1.2345678}`,
+		`{"model":"x","output_cost":"1.5"}`,
+	} {
+		resp, v = e.do(http.MethodPost, base, bad, "ok")
+		if resp.StatusCode != 422 || errorCode(t, v) != "validation_failed" {
+			t.Fatalf("bad model body %s = %d %v, want 422 validation_failed", bad, resp.StatusCode, v)
+		}
+	}
+	// Malformed body -> 400 invalid_request.
+	resp, v = e.do(http.MethodPost, base, `not-json`, "ok")
+	if resp.StatusCode != 400 || errorCode(t, v) != "invalid_request" {
+		t.Fatalf("malformed model body = %d %v, want 400 invalid_request", resp.StatusCode, v)
+	}
+	// Unknown provider -> 404 provider_not_found.
+	resp, v = e.do(http.MethodPost, "/admin/api/providers/9999/models", `{"model":"x"}`, "ok")
+	if resp.StatusCode != 404 || errorCode(t, v) != "provider_not_found" {
+		t.Fatalf("unknown provider add = %d %v", resp.StatusCode, v)
+	}
+
+	// More models for pagination.
+	for _, name := range []string{"o3-mini", "m3"} {
+		resp, v = e.do(http.MethodPost, base, `{"model":"`+name+`"}`, "ok")
+		if resp.StatusCode != 201 {
+			t.Fatalf("add %s = %d %v", name, resp.StatusCode, v)
+		}
+	}
+	resp, v = e.do(http.MethodGet, base+"?page=1&page_size=2", "", "ok")
+	if resp.StatusCode != 200 || v["total"] != float64(3) || v["page"] != float64(1) || v["page_size"] != float64(2) {
+		t.Fatalf("list models = %d %v", resp.StatusCode, v)
+	}
+	models, _ := v["models"].([]any)
+	if len(models) != 2 {
+		t.Fatalf("page size = %d models, want 2", len(models))
+	}
+	// Bad pagination -> 422 validation_failed.
+	for _, q := range []string{"?page=0", "?page_size=0", "?page_size=101", "?page=abc"} {
+		resp, v = e.do(http.MethodGet, base+q, "", "ok")
+		if resp.StatusCode != 422 || errorCode(t, v) != "validation_failed" {
+			t.Fatalf("list %s = %d %v, want 422 validation_failed", q, resp.StatusCode, v)
+		}
+	}
+	resp, v = e.do(http.MethodGet, "/admin/api/providers/9999/models", "", "ok")
+	if resp.StatusCode != 404 || errorCode(t, v) != "provider_not_found" {
+		t.Fatalf("list unknown provider = %d %v", resp.StatusCode, v)
+	}
+
+	// Update replaces all values; 0 cost is a real value, omitted is null.
+	resp, v = e.do(http.MethodPut, base+"/"+mid,
+		`{"model":"gpt-4o-mini","context_tokens":200000,"cache_write_cost":0}`, "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("update model = %d %v", resp.StatusCode, v)
+	}
+	if v["model"] != "gpt-4o-mini" || v["input_cost"] != nil || v["cache_write_cost"] != float64(0) {
+		t.Fatalf("updated model = %v", v)
+	}
+	resp, v = e.do(http.MethodPut, base+"/"+mid, `{"model":"O3-MINI"}`, "ok")
+	if resp.StatusCode != 409 || errorCode(t, v) != "conflict" {
+		t.Fatalf("update to duplicate = %d %v", resp.StatusCode, v)
+	}
+	resp, v = e.do(http.MethodPut, base+"/99999", `{"model":"x"}`, "ok")
+	if resp.StatusCode != 404 || errorCode(t, v) != "not_found" {
+		t.Fatalf("update unknown model = %d %v", resp.StatusCode, v)
+	}
+	resp, v = e.do(http.MethodPut, "/admin/api/providers/9999/models/"+mid, `{"model":"x"}`, "ok")
+	if resp.StatusCode != 404 || errorCode(t, v) != "provider_not_found" {
+		t.Fatalf("update under unknown provider = %d %v", resp.StatusCode, v)
+	}
+
+	// Non-numeric ids -> 422 validation_failed.
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodGet, "/admin/api/providers/abc/models", ""},
+		{http.MethodPost, "/admin/api/providers/abc/models", `{"model":"x"}`},
+		{http.MethodPut, base + "/abc", `{"model":"x"}`},
+		{http.MethodDelete, base + "/abc", ""},
+	} {
+		resp, v = e.do(tc.method, tc.path, tc.body, "ok")
+		if resp.StatusCode != 422 || errorCode(t, v) != "validation_failed" {
+			t.Fatalf("%s %s = %d %v, want 422 validation_failed", tc.method, tc.path, resp.StatusCode, v)
+		}
+	}
+
+	// Delete: 204, second delete 404 not_found.
+	resp, _ = e.do(http.MethodDelete, base+"/"+mid, "", "ok")
+	if resp.StatusCode != 204 {
+		t.Fatalf("delete model = %d, want 204", resp.StatusCode)
+	}
+	resp, v = e.do(http.MethodDelete, base+"/"+mid, "", "ok")
+	if resp.StatusCode != 404 || errorCode(t, v) != "not_found" {
+		t.Fatalf("delete model again = %d %v", resp.StatusCode, v)
+	}
+
+	// Unauthenticated is 401 like every admin route.
+	resp, v = e.do(http.MethodGet, base, "", "")
+	if resp.StatusCode != 401 || errorCode(t, v) != "unauthorized_admin" {
+		t.Fatalf("models without session = %d %v", resp.StatusCode, v)
+	}
+}
+
+// O18: POST /admin/api/providers/{id}/probe reuses the closed error codes inside
+// a 200 body, writes no request_log row, and returns the envelope for invalid
+// requests (ADR-8).
+func TestProviderProbeAPI(t *testing.T) {
+	status := 200
+	body := `{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	}))
+	defer up.Close()
+	base := strings.Replace(up.URL, "127.0.0.1", "localhost", 1) + "/v1"
+
+	e := newEnv(t)
+	resp, v := e.do(http.MethodPut, "/admin/api/providers/0",
+		`{"name":"probe","base_url":"`+base+`","connections":[{"api_key":"sk-probe-secret-123456","enabled":true}]}`, "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("create provider = %d %v", resp.StatusCode, v)
+	}
+	pid := toJS(v["id"])
+	probe := "/admin/api/providers/" + pid + "/probe"
+
+	// Model does not exist yet -> 404 not_found, no probe sent.
+	resp, v = e.do(http.MethodPost, probe, `{"model":"gpt-4o"}`, "ok")
+	if resp.StatusCode != 404 || errorCode(t, v) != "not_found" {
+		t.Fatalf("probe unknown model = %d %v", resp.StatusCode, v)
+	}
+	// Unknown provider -> 404 provider_not_found.
+	resp, v = e.do(http.MethodPost, "/admin/api/providers/9999/probe", `{"model":"gpt-4o"}`, "ok")
+	if resp.StatusCode != 404 || errorCode(t, v) != "provider_not_found" {
+		t.Fatalf("probe unknown provider = %d %v", resp.StatusCode, v)
+	}
+	// Empty/missing model -> 422 validation_failed; malformed body -> 400.
+	for _, bad := range []string{`{"model":""}`, `{}`, `{"model":"   "}`} {
+		resp, v = e.do(http.MethodPost, probe, bad, "ok")
+		if resp.StatusCode != 422 || errorCode(t, v) != "validation_failed" {
+			t.Fatalf("probe bad model %s = %d %v", bad, resp.StatusCode, v)
+		}
+	}
+	resp, v = e.do(http.MethodPost, probe, `{bad`, "ok")
+	if resp.StatusCode != 400 || errorCode(t, v) != "invalid_request" {
+		t.Fatalf("probe malformed body = %d %v", resp.StatusCode, v)
+	}
+	// Non-numeric provider id -> 422.
+	resp, v = e.do(http.MethodPost, "/admin/api/providers/abc/probe", `{"model":"gpt-4o"}`, "ok")
+	if resp.StatusCode != 422 || errorCode(t, v) != "validation_failed" {
+		t.Fatalf("probe non-numeric provider = %d %v", resp.StatusCode, v)
+	}
+	// Unauthenticated -> 401.
+	resp, v = e.do(http.MethodPost, probe, `{"model":"gpt-4o"}`, "")
+	if resp.StatusCode != 401 || errorCode(t, v) != "unauthorized_admin" {
+		t.Fatalf("probe without session = %d %v", resp.StatusCode, v)
+	}
+
+	// Add the model, then probe success.
+	resp, v = e.do(http.MethodPost, "/admin/api/providers/"+pid+"/models", `{"model":"gpt-4o"}`, "ok")
+	if resp.StatusCode != 201 {
+		t.Fatalf("add model = %d %v", resp.StatusCode, v)
+	}
+	before := e.logCount(t)
+	resp, v = e.do(http.MethodPost, probe, `{"model":"gpt-4o"}`, "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("probe success = %d %v", resp.StatusCode, v)
+	}
+	if v["ok"] != true || v["model"] != "gpt-4o" || v["http_status"] != float64(200) || v["error_code"] != "" || v["message"] != "OK" {
+		t.Fatalf("probe success body = %v", v)
+	}
+	if _, ok := v["ttft_ms"].(float64); !ok {
+		t.Fatalf("probe success missing ttft_ms: %v", v)
+	}
+	if _, ok := v["latency_ms"].(float64); !ok {
+		t.Fatalf("probe success missing latency_ms: %v", v)
+	}
+	if e.logCount(t) != before {
+		t.Fatalf("probe wrote a request_log row: %d -> %d", before, e.logCount(t))
+	}
+
+	// Upstream 401 -> 200 ok:false with invalid_api_key (not an envelope).
+	status = 401
+	resp, v = e.do(http.MethodPost, probe, `{"model":"gpt-4o"}`, "ok")
+	if resp.StatusCode != 200 || v["ok"] != false || v["http_status"] != float64(401) || v["error_code"] != "invalid_api_key" {
+		t.Fatalf("probe upstream 401 = %d %v", resp.StatusCode, v)
+	}
+	if strings.Contains(toJS(v["message"]), "sk-probe-secret") {
+		t.Fatalf("probe message leaked secret: %v", v["message"])
+	}
+	if e.logCount(t) != before {
+		t.Fatalf("failed probe wrote a request_log row")
+	}
+}
+
+// logCount returns the number of request_log rows in the test DB.
+func (e *env) logCount(t *testing.T) int {
+	t.Helper()
+	e.logs.Flush()
+	var n int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM request_log`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}

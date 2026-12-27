@@ -1,6 +1,8 @@
 # Data — Goga
 
-Skema: [schema.sql](schema.sql) (v3, 2026-12-26 — [ADR-7](decisions/ADR-7-google-signin-only.md)). Kontrak bentuk: [contracts.md](contracts.md). Semua keputusan di file ini mengikuti constraint stack (SQLite tunggal, tanpa service lain).
+Skema: [schema.sql](schema.sql) (v4, 2026-12-26 — [ADR-8](decisions/ADR-8-provider-models-weight-probe.md), di atas v3 [ADR-7](decisions/ADR-7-google-signin-only.md)). Kontrak bentuk: [contracts.md](contracts.md). Semua keputusan di file ini mengikuti constraint stack (SQLite tunggal, tanpa service lain).
+
+Perubahan v3 → v4 (ADR-8): `connections` mendapat kolom `weight INTEGER NOT NULL DEFAULT 10 CHECK (weight BETWEEN 1 AND 100)`; tabel baru `provider_models` (model manual per provider + context + 4 biaya manual dalam micro-USD). `users`, `admins`, `api_keys`, `providers`, `request_log` tidak berubah.
 
 Perubahan v2 → v3 (ADR-7): `admins` menjadi allowlist Google-only — hanya `id`, `email` (unik, lowercase), `google_sub` (unik, nullable), `created_at`, `updated_at`; `password_hash`, `must_change_password`, dan `auth0_sub` dihapus. Tidak ada password yang disimpan. `users`, `api_keys`, `providers`, `connections`, `request_log` tidak berubah.
 
@@ -11,7 +13,7 @@ Perubahan v2 → v3 (ADR-7): `admins` menjadi allowlist Google-only — hanya `i
 | `users` | Access | Admin Console (via API Access) |
 | `admins` | Access | — |
 | `api_keys` | Access | Usage Log (FK cascade baca-saja via join, tidak pernah menulis) |
-| `providers`, `connections` | Provider Registry | Proxy (Snapshot in-mem), Admin Console (via API Registry) |
+| `providers`, `connections`, `provider_models` | Provider Registry | Proxy (Snapshot in-mem untuk providers/connections), Admin Console (via API Registry) |
 | `request_log` | Usage Log | Admin Console (query read), Proxy tidak pernah membaca log |
 | `schema_migrations` | platform (satu-satunya penulis, saat startup) | semua (baca versi) |
 
@@ -25,7 +27,8 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 | `admins` | `email` unique lowercase, `google_sub` unique opsional | `google_sub` NULL = admin allowlisted (lewat seed `GOGA_BOOTSTRAP_ADMIN`) yang belum pernah login Google; terisi saat login Google pertama sukses dan tidak berubah setelahnya (ADR-7) |
 | `api_keys` | `key_hash` unique (hex sha-256), `key_prefix`, `status('active'\|'revoked')`, `expires_at` | `revoked_at` NULL = belum dicabut; CHECK: `status='active'` ⇒ `revoked_at` NULL |
 | `providers` | `name` unique NOCASE, `base_url` (https atau localhost http) | — |
-| `connections` | `provider_id` FK, `secret_enc` (AES-256-GCM), `secret_fingerprint` unique per provider | — |
+| `connections` | `provider_id` FK, `secret_enc` (AES-256-GCM), `secret_fingerprint` unique per provider, `weight` 1..100 default 10 | — (`weight` NOT NULL; default 10 diisi saat insert bila klien tidak mengirim) |
+| `provider_models` | `provider_id` FK cascade, `model` (unique per provider, NOCASE, 1..200), `context_tokens`, `input_cost_usd`, `output_cost_usd`, `cache_read_usd`, `cache_write_usd` | `context_tokens` NULL = `-` (tidak diketahui); `*_usd` NULL = `-` (tidak diisi); `0` adalah nilai nyata (gratis/mis. cache write gratis). Biaya dalam micro-USD per 1M token (integer; 1 USD = 1.000.000 micro-USD) agar tidak ada float untuk uang |
 | `request_log` | `request_id` PK (`req_`+ULID), `status` (HTTP ke client), `error_code` ('' = sukses), `attempts` 1–3 | `provider_id`/`connection_id` NULL = ditolak sebelum connection dipilih; `prompt_tokens`/`completion_tokens` NULL = provider tidak melaporkan usage; `user_agent` NULL = client tidak mengirim UA |
 
 ## Field yang wajib punya aturan
@@ -35,7 +38,7 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 | Time | semua timestamp | TEXT RFC3339 UTC berakhiran `Z`; `started_at` presisi milidetik. Tidak pernah waktu lokal tanpa zona |
 | Identity | semua `id` | INTEGER AUTOINCREMENT, dibuat SQLite; id yang terhapus tidak dipakai ulang; `request_id` dibuat proxy, `req_`+ULID, unik global |
 | Personal data | `users.email`, `request_log.user_id` (+ UA, model), `admins.email` | retensi `request_log` 1 hari (purge batch per menit, LIMIT 500); `users` dihapus admin → `ON DELETE CASCADE` membersihkan api_key + log; pembaca data pribadi hanya console (sesi admin Google) |
-| Money | — | tidak ada kolom uang di v1 (biaya token dihitung di luar Goga; kalau nanti ada: integer minor units + kode currency, bukan float) |
+| Money | `provider_models.input_cost_usd`, `output_cost_usd`, `cache_read_usd`, `cache_write_usd` | integer micro-USD per 1M token (USD per 1M × 1.000.000), selalu integer di DB; currency USD tetap. Konversi ke number di JSON kontrak (O14–O16), maks 6 desimal; `0` ≠ NULL |
 | Soft delete | `users.is_active`, `api_keys.status`, `providers.enabled`, `connections.enabled` | nilai `0`/`'revoked'` = ditolak runtime tapi baris + riwayat log tetap; setiap query auth/runtime harus memfilternya (divalidasi test Access/Registry) |
 | Status | `api_keys.status` | transisi satu arah `active → revoked`; tidak ada kembali ke active (cabut = terbitkan key baru) |
 | Secret | `admins` (tidak ada kolom secret) | tidak ada password/hash password di skema v3 (ADR-7); kredensial admin hanya Google + keanggotaan allowlist |
@@ -52,6 +55,11 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 | `google_sub` yang sudah terikat ke satu admin tidak bisa diikat ke admin lain | DB (UNIQUE) + kode Access (`BindGoogleSub` → `ErrConflict`) | data-check (negatif duplikat `google_sub`) + test Access |
 | `status='active'` ⇔ belum revoked | DB (CHECK `(status='active') = (revoked_at IS NULL)`, dua arah) | constraint SQLite |
 | Secret connection tidak pernah plaintext di DB | kode Registry (AES-GCM saat tulis, decrypt hanya saat forward) | data-check assert (byte bukan `sk-` ASCII) |
+| `connections.weight` selalu 1..100 | DB (CHECK `weight BETWEEN 1 AND 100`, DEFAULT 10) | data-check: insert weight 0 dan 101 ditolak; default insert tanpa weight = 10 |
+| `(provider_id, model)` unik case-insensitive di `provider_models` | DB (UNIQUE `(provider_id, model)` + `COLLATE NOCASE`) | data-check: insert `gpt-4o` lalu `GPT-4o` pada provider sama ditolak; provider lain boleh model sama |
+| Biaya model tersimpan sebagai integer micro-USD, bukan teks/float | DB (kolom INTEGER) + kode Registry (parse desimal tanpa float) | data-check: nilai 2500000 dibaca kembali 2500000; negatif ditolak CHECK |
+| `provider_models` ikut terhapus saat provider dihapus | DB (FK `ON DELETE CASCADE`) | data-check: hapus provider → 0 baris model tersisa |
+| Probe tidak menulis baris `request_log` | kode Console/Registry (probe tidak memanggil UsageLog) | test console: jumlah baris `request_log` sebelum/sesudah probe sama |
 | `connections (provider_id, fingerprint)` unik — dua connection tidak berisi key yang sama | DB (UNIQUE) | constraint SQLite |
 | `error_code=''` ⇔ status 200, kecuali error mid-stream SSE (200 + kode) | DB (CHECK `status=200 OR error_code<>''`) | constraint SQLite |
 | `connection_id` tanpa `provider_id` tidak mungkin | DB (CHECK) | constraint SQLite |
@@ -64,6 +72,20 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 - **Read-your-writes untuk cache Registry**: generation bump saat `Invalidate()`; reload single-flight; bila reload gagal, proxy memakai snapshot sebelumnya. Staleness terburuk = 1 request, dan nilainya adalah snapshot valid terakhir, bukan data kosong.
 - **Eventual, stated lag ≤ 250 ms** untuk `request_log`: antrean batch flush tiap 250 ms; konsekuensi user-visible: log permintaan yang baru selesai bisa belum terlihat di console maksimal 250 ms; crash dapat kehilangan baris log beberapa ratus ms terakhir (diterima di quality-attributes rank 2; response client tidak pernah ikut hilang).
 - Lag punya bound dan reconciler: flush timer + fallback insert sinkron saat antrean penuh; tidak ada jalur "eventual tanpa batas".
+
+## Migration v3 → v4 (ADR-8)
+
+Perubahan additive: tambah kolom `connections.weight` dan tabel `provider_models`. `platform.Open` menyalin DB ke `goga.db.bak-4` sebelum langkah pertama bila versi 4 belum tercatat, lalu menjalankan langkah ini (idempoten):
+
+| Step | Ships alone | What it does | Verified by | Rollback |
+|---|---|---|---|---|
+| 1 expand `weight` | ya | `ALTER TABLE connections ADD COLUMN weight INTEGER NOT NULL DEFAULT 10 CHECK (weight BETWEEN 1 AND 100)` — semua baris lama otomatis bernilai 10 | `PRAGMA table_info(connections)` punya kolom `weight`; `SELECT COUNT(*) FROM connections WHERE weight BETWEEN 1 AND 100` = jumlah baris | `ALTER TABLE connections DROP COLUMN weight` (SQLite ≥ 3.35) atau restore `.bak-4` |
+| 2 expand `provider_models` | ya | `CREATE TABLE IF NOT EXISTS provider_models (...)` sesuai `schema.sql` | `sqlite_master` punya tabel `provider_models`; insert/read/delete berfungsi | `DROP TABLE provider_models` atau restore `.bak-4` |
+| 3 record | ya | `schema_migrations` versi 4 dicatat (`v4-provider-models-weight`) | `SELECT COUNT(*) FROM schema_migrations WHERE version = 4` = 1 | hapus row versi 4 (lalu ulangi) atau restore `.bak-4` |
+
+Catatan nama backup: `platform.Open` menyalin file ke `<db>.bak-<schemaVersion>` (sekarang `schemaVersion = 4`, jadi `.bak-4`); tabel migrasi lama di bawah tetap mencatat nama backup pada saat migrasi itu ditulis (`.bak-3`, `.bak-2`).
+
+Karena kedua langkah hanya menambah (bukan mengubah/menghapus), tidak ada backfill dan tidak ada dual write. Rehearsal: `scripts/data-check.sh` membangun DB v3 (skema v3 asli dari commit `2c1682e`), menerapkan v4, lalu membuktikan kolom `weight` default 10, CHECK weight menolak 0/101, duplikat `(provider_id, model)` case-insensitive ditolak, model provider lain boleh sama, hapus provider cascade ke `provider_models`, dan restore `.bak-4` mengembalikan data. `internal/platform/platform_test.go` `TestMigrateV3toV4` mengulang jalur yang sama lewat `platform.Open`.
 
 ## Migration v2 → v3 (ADR-7; skema terganti sebelum ada data produksi)
 
@@ -119,6 +141,7 @@ SELECT COUNT(*) FROM T WHERE X IS NULL;  -- harus 0 setelah backfill
 
 ## Verifikasi menyeluruh
 
-`scripts/data-check.sh` (deterministik, python3 sqlite3, DB di /tmp): apply `schema.sql` v3, assert bentuk `admins` (kolom `password_hash`/`must_change_password` tidak ada; `google_sub` ada; urutan kolom persis `id,email,google_sub,created_at,updated_at`), negatif-test CHECK & UNIQUE (duplikat `key_hash`, duplikat `admins.email`, duplikat `admins.google_sub` ditolak; banyak `google_sub` NULL boleh; status 200 + error_code≠'' ditolak; connection tanpa provider ditolak), assert `key_hash` 64-hex & secret bukan ASCII `sk-`, hitung log per request, purge 1 hari, restore backup, rehearsal migrasi v2→v3 (kolom password terhapus, `auth0_sub` → `google_sub`, NULL dipertahankan), dan re-apply idempoten. Return non-zero bila ada assert gagal.
+`scripts/data-check.sh` (deterministik, python3 sqlite3, DB di /tmp): apply `schema.sql` v4, assert bentuk `admins` (kolom `password_hash`/`must_change_password` tidak ada; `google_sub` ada; urutan kolom persis `id,email,google_sub,created_at,updated_at`) dan bentuk `connections.weight` + `provider_models`, negatif-test CHECK & UNIQUE (duplikat `key_hash`, duplikat `admins.email`, duplikat `admins.google_sub` ditolak; banyak `google_sub` NULL boleh; status 200 + error_code≠'' ditolak; connection tanpa provider ditolak; weight 0/101 ditolak; default weight 10; duplikat `(provider_id, model)` case-insensitive ditolak; cascade delete provider → provider_models; biaya negatif ditolak), assert `key_hash` 64-hex & secret bukan ASCII `sk-`, hitung log per request, purge 1 hari, restore backup, rehearsal migrasi v2→v3 dan v3→v4, dan re-apply idempoten. Return non-zero bila ada assert gagal.
 
-Keputusan terkait: [ADR-1](decisions/ADR-1-sqlite-single-binary.md) (SQLite tunggal di dalam binary), [ADR-5](decisions/ADR-5-async-request-log-1-day-retention.md) (writer log async, retensi 1 hari).
+Keputusan terkait: [ADR-1](decisions/ADR-1-sqlite-single-binary.md) (SQLite tunggal di dalam binary), [ADR-5](decisions/ADR-5-async-request-log-1-day-retention.md) (writer log async, retensi 1 hari), [ADR-8](decisions/ADR-8-provider-models-weight-probe.md) (weight + provider_models + probe).
+

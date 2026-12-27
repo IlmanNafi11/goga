@@ -1,6 +1,6 @@
--- Goga schema v3 — 2026-12-26 (ADR-7: admin hanya Google sign-in langsung; allowlist email + google_sub).
+-- Goga schema v4 — 2026-12-26 (ADR-8: provider_models, connections.weight; tambahan dari v3 ADR-7).
 -- Sumber kebenaran bentuk: docs/architecture/data.md.
--- Owner: Access = users, api_keys, admins; Provider Registry = providers, connections;
+-- Owner: Access = users, api_keys, admins; Provider Registry = providers, connections, provider_models;
 -- Usage Log = request_log. platform membaca tabel schema_migrations; tidak ada yang lain menulisnya.
 -- Semua timestamp TEXT RFC3339 UTC berakhiran 'Z' (millisecond untuk started_at).
 -- platform memasang: journal_mode=WAL, busy_timeout=5000, foreign_keys=ON, synchronous=NORMAL.
@@ -60,9 +60,27 @@ CREATE TABLE IF NOT EXISTS connections (
   secret_fingerprint TEXT    NOT NULL,           -- hex sha-256 plaintext; dedup, bukan rahasia
   api_key_prefix     TEXT    NOT NULL CHECK (length(api_key_prefix) <= 16),
   enabled            INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+  weight             INTEGER NOT NULL DEFAULT 10 CHECK (weight BETWEEN 1 AND 100), -- porsi traffic antar key enabled provider yang sama (ADR-8)
   created_at         TEXT    NOT NULL,
   updated_at         TEXT    NOT NULL,
   UNIQUE (provider_id, secret_fingerprint)
+);
+
+-- Model yang dikonfigurasi manual per provider (ADR-8). Context dan biaya tidak pernah
+-- di-auto-detect; NULL = '-' di UI; 0 adalah nilai nyata (gratis). Biaya = micro-USD per 1M token
+-- (integer, 1 USD = 1_000_000 micro-USD) agar tidak ada float untuk uang.
+CREATE TABLE IF NOT EXISTS provider_models (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider_id      INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+  model            TEXT    NOT NULL COLLATE NOCASE CHECK (length(model) BETWEEN 1 AND 200),
+  context_tokens   INTEGER CHECK (context_tokens IS NULL OR context_tokens > 0),
+  input_cost_usd  INTEGER CHECK (input_cost_usd IS NULL OR input_cost_usd >= 0),
+  output_cost_usd INTEGER CHECK (output_cost_usd IS NULL OR output_cost_usd >= 0),
+  cache_read_usd  INTEGER CHECK (cache_read_usd IS NULL OR cache_read_usd >= 0),
+  cache_write_usd INTEGER CHECK (cache_write_usd IS NULL OR cache_write_usd >= 0),
+  created_at       TEXT    NOT NULL,
+  updated_at       TEXT    NOT NULL,
+  UNIQUE (provider_id, model)
 );
 
 CREATE TABLE IF NOT EXISTS request_log (
