@@ -422,3 +422,38 @@ func TestVirtualKeyCreateDeduplicatesAndCaseInsensitiveModel(t *testing.T) {
 		t.Fatalf("scope.models = %v, want 1 after dedupe", ms)
 	}
 }
+
+// Validation and conflict messages shown to admins must not leak internal
+// sentinel prefixes ("access: validation failed:", etc.) or mention the wrong
+// resource on a routing rule conflict.
+func TestConsoleErrorMessagesClean(t *testing.T) {
+	e := newEnv(t)
+	p1, _ := seedRuleEnv(t, e)
+
+	// Invalid virtual key body: empty name -> 422 with a clean message.
+	resp, v := e.do(http.MethodPost, "/admin/api/virtual-keys", vkBody("", "", "", "", "", ""), "ok")
+	if resp.StatusCode != 422 || errorCode(t, v) != "validation_failed" {
+		t.Fatalf("invalid virtual key = %d %v, want 422 validation_failed", resp.StatusCode, v)
+	}
+	msg, _ := v["error"].(map[string]any)["message"].(string)
+	if strings.Contains(msg, "validation failed:") || strings.Contains(msg, "access:") {
+		t.Fatalf("validation message leaks internal sentinel: %q", msg)
+	}
+	if !strings.Contains(msg, "Name is required") {
+		t.Fatalf("validation message = %q, want the user-facing reason", msg)
+	}
+
+	// Duplicate routing rule identifier -> 409 conflict without provider wording.
+	resp, v = e.do(http.MethodPost, "/admin/api/routing-rules", ruleBody("dup-rule", p1, "gpt-4o", `[]`), "ok")
+	if resp.StatusCode != 201 {
+		t.Fatalf("create rule = %d %v", resp.StatusCode, v)
+	}
+	resp, v = e.do(http.MethodPost, "/admin/api/routing-rules", ruleBody("dup-rule", p1, "gpt-4o", `[]`), "ok")
+	if resp.StatusCode != 409 || errorCode(t, v) != "conflict" {
+		t.Fatalf("duplicate rule = %d %v, want 409 conflict", resp.StatusCode, v)
+	}
+	msg, _ = v["error"].(map[string]any)["message"].(string)
+	if strings.Contains(strings.ToLower(msg), "provider") || strings.Contains(strings.ToLower(msg), "connection secret") {
+		t.Fatalf("routing rule conflict message mentions provider/connection secret: %q", msg)
+	}
+}

@@ -20,6 +20,23 @@ func (k *Console) fail(c fiber.Ctx, status int, code openaiapi.Code, message str
 	return failCode(c, status, code, message)
 }
 
+// cleanErrMessage strips the internal sentinel prefix ("<pkg>: validation
+// failed: ") from a sentinel-wrapped error so the admin only sees the
+// user-facing reason. Codes and statuses are unaffected.
+func cleanErrMessage(err error) string {
+	msg := err.Error()
+	for _, prefix := range []string{
+		"access: validation failed: ",
+		"access: conflict: ",
+		"registry: validation failed: ",
+		"registry: conflict: ",
+		"usagelog: validation failed: ",
+	} {
+		msg = strings.TrimPrefix(msg, prefix)
+	}
+	return msg
+}
+
 // failAccess maps the Access sentinels onto the contract codes.
 func (k *Console) failAccess(c fiber.Ctx, err error) error {
 	switch {
@@ -28,9 +45,9 @@ func (k *Console) failAccess(c fiber.Ctx, err error) error {
 	case errors.Is(err, access.ErrNotFound):
 		return k.fail(c, 404, openaiapi.CodeNotFound, "resource tidak ditemukan")
 	case errors.Is(err, access.ErrConflict):
-		return k.fail(c, 409, openaiapi.CodeConflict, "resource sudah ada")
+		return k.fail(c, 409, openaiapi.CodeConflict, cleanErrMessage(err))
 	case errors.Is(err, access.ErrValidation):
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
+		return k.fail(c, 422, openaiapi.CodeValidationFailed, cleanErrMessage(err))
 	default:
 		return k.fail(c, 500, openaiapi.CodeInternalError, "kesalahan internal")
 	}
@@ -46,9 +63,9 @@ func (k *Console) failRegistry(c fiber.Ctx, err error) error {
 	case errors.Is(err, registry.ErrNotFound):
 		return k.fail(c, 404, openaiapi.CodeProviderNotFound, "provider tidak ditemukan")
 	case errors.Is(err, registry.ErrConflict):
-		return k.fail(c, 409, openaiapi.CodeConflict, "nama provider atau connection secret sudah ada")
+		return k.fail(c, 409, openaiapi.CodeConflict, cleanErrMessage(err))
 	case errors.Is(err, registry.ErrValidation):
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
+		return k.fail(c, 422, openaiapi.CodeValidationFailed, cleanErrMessage(err))
 	default:
 		return k.fail(c, 500, openaiapi.CodeInternalError, "kesalahan internal")
 	}
@@ -56,7 +73,7 @@ func (k *Console) failRegistry(c fiber.Ctx, err error) error {
 
 func (k *Console) failUsage(c fiber.Ctx, err error) error {
 	if errors.Is(err, usagelog.ErrValidation) {
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
+		return k.fail(c, 422, openaiapi.CodeValidationFailed, cleanErrMessage(err))
 	}
 	return k.fail(c, 500, openaiapi.CodeInternalError, "kesalahan internal")
 }
