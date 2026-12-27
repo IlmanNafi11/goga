@@ -103,6 +103,9 @@ func TestUIPageServed(t *testing.T) {
 		"Sign in to Goga", "Continue with Google", "/admin/api/auth/google",
 		"Total requests", "Success rate", "Avg latency", "Total tokens", "Recent requests",
 		"Add new provider", "Refresh models", "Add model", "Probe",
+		"Weight must be a whole number from 1 to 100.",
+		"Probe passed — ", "Probe failed — ", "Waiting for the first token (max 30 s)",
+		"Delete key ", "Delete model ",
 		"Status", "Time range", "Reset filters", "Request details",
 		"No routing rules yet.", "Create rule", "Create virtual key",
 		"Store this key now. It will not be shown again.", "Allowed IPs",
@@ -191,5 +194,43 @@ func TestUIHiddenAttributeNeutralized(t *testing.T) {
 	}
 	if !regexp.MustCompile(`\[\s*hidden\s*\][^{]*\{[^}]*display\s*:\s*none`).MatchString(allCSS) {
 		t.Fatal("built CSS does not neutralize the hidden attribute")
+	}
+}
+
+// The Providers screen (X5/X6) ships the key weight, model dialogs and probe
+// affordances in the built bundle: no mock "coming from backend" model rows
+// remain for models or weights.
+func TestUIProvidersCapabilities(t *testing.T) {
+	k := mounted(t)
+	app := fiber.New()
+	app.Get("/admin/", k.ui().Page())
+	app.Get("/admin/static/*", k.ui().Static())
+	_, body, _ := get(t, app, "/admin/")
+	var js string
+	for _, a := range assetPaths(t, body) {
+		_, b, h := get(t, app, a)
+		if strings.Contains(h.Get("Content-Type"), "javascript") {
+			js = b
+		}
+	}
+	for _, want := range []string{
+		"Add provider", "Edit provider", "Add key", "Edit key", "Save key",
+		"Update model", "Add model", "Delete provider", "Delete key", "Delete model",
+		"Weight", "Probe", "Context", "Cache read", "Cache write",
+		"/probe", "/models",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("built JS missing Providers capability %q", want)
+		}
+	}
+	for _, gone := range []string{
+		"Editing a key's secret is not supported by the API yet.",
+		"Adding models is not available yet.",
+		"Probe is available once the model table exists.",
+		"The backend has no model table yet",
+	} {
+		if strings.Contains(js, gone) {
+			t.Errorf("built JS still contains old mock text %q", gone)
+		}
 	}
 }

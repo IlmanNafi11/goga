@@ -47,3 +47,30 @@ export function requestType(endpoint: string): string {
   if (endpoint.includes("/embeddings")) return "Embeddings"
   return endpoint || "-"
 }
+
+/** Context window in compact form: 128000 -> "128K", 1000000 -> "1M", null -> "-". */
+export function formatContext(n: number | null | undefined): string {
+  if (n === null || n === undefined) return "-"
+  if (n >= 1_000_000) {
+    const v = n / 1_000_000
+    return (Number.isInteger(v) ? String(v) : v.toFixed(1).replace(/\.0$/, "")) + "M"
+  }
+  if (n >= 1_000) {
+    const v = n / 1_000
+    return (Number.isInteger(v) ? String(v) : v.toFixed(1).replace(/\.0$/, "")) + "K"
+  }
+  return String(n)
+}
+
+/**
+ * Model cost as "$<value>/M" with at least 2 and at most 6 decimals, or "-"
+ * when NULL. 0 is a real value ("$0.00/M").
+ */
+export function formatModelCost(cost: number | null | undefined): string {
+  if (cost === null || cost === undefined) return "-"
+  if (cost === 0) return "$0.00/M"
+  const fixed = cost.toFixed(6).replace(/0+$/, "")
+  const [whole, frac = ""] = fixed.split(".")
+  const withMin = frac.length < 2 ? frac.padEnd(2, "0") : frac
+  return `$${whole}.${withMin}/M`
+}
