@@ -109,3 +109,34 @@ Checklist dari [plan.md §Routing v7](plan.md) dan ADR-11. Unit maju hanya bila 
 - [x] DA7 — UI Logs rebuild sesuai Straye (L, DA5)
 - [x] DA8 — e2e + harness + docs final (M, DA4, DA6, DA7)
 - [x] **CP-DA** — final gate: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`
+
+## v8 — Remediasi seluruh temuan audit codebase (2026-12-27) ([plan.md §Routing v8](plan.md))
+
+Checklist dari `plan.md §Routing v8`. Unit maju hanya bila proof command exit 0; satu unit = satu commit. Nomor temuan merujuk laporan audit sesi.
+
+- [x] A1 — Platform: pragma SQLite per koneksi pool (temuan 1.1, kritis) (S, none)
+- [ ] A2 — Proxy: relay status/body upstream non-retryable non-200 pada stream (temuan 1.2) (S, none)
+- [ ] A3 — Proxy/Access: hapus jalur scope `ModelPairs` mati (temuan 1.3) (S, none)
+- [ ] A4 — Console: pesan error validasi tanpa prefix sentinel internal (temuan 1.4) (S, none)
+- [ ] A5 — UI/Console: email admin di menu akun via `/admin/api/me` (temuan 1.5) (S, none)
+- [ ] A6 — Proxy: eviction state rate limiter per key (temuan 2.1) (S, none)
+- [ ] A7 — Proxy/Registry: prune `failover.weights` dan `probeWeights` (temuan 2.2) (S, none)
+- [ ] A8 — Proxy/UI/Access: idle timer stream, trim cursors, batas cache policy (temuan 2.3, 2.4, 2.5) (M, none)
+- [ ] A9 — Registry: `ListProviders` dua query JOIN (temuan 3.1) (S, none)
+- [ ] A10 — Console: lookup referensi `listVirtualKeys` sekali per request (temuan 3.1) (S, A9)
+- [ ] A11 — Access/Registry: `ListUsers` dan `ListRules` satu query (temuan 3.2, 3.3) (S, A9)
+- [ ] A12 — Console/Access/Registry: lookup model langsung + batch nama virtual key (temuan 3.4, 3.7) (M, A11)
+- [ ] A13 — Proxy/Registry: `ProviderModelRefs` sekali per request atau cache generation (temuan 3.5) (M, A12)
+- [ ] A14 — Proxy: `RoutingSnapshot` sekali per request (temuan 3.6) (S, A13)
+- [ ] A15 — Proxy: helper request upstream bersama + simplifikasi auth (temuan 4.5, 5.5) (S, A7)
+- [ ] A16 — Backend: hapus dead code dan simplify (temuan 5.4–5.7, 6) (M, A15)
+- [ ] A17 — Frontend: hapus dead code (temuan 6) (M, A8)
+- [ ] A18 — Console: helper routing bersama (temuan 4.1, 5.2) (M, A16)
+- [ ] A19 — Platform/Access/Registry: `IsUniqueViolation`, `TSLayout`, `SaveProvider` terpecah (temuan 4.6, 4.7, 5.1) (M, A18)
+- [ ] A20 — UI: shared helpers dan DRY (temuan 4.2–4.5, 4.8–4.10, 4.12) (M, A17)
+- [ ] A21 — UI: pecah halaman besar (temuan 5.3) (M, A20)
+- [ ] A22 — Docs, bundle sinkron, dan gate final (M, A19, A21)
+- [ ] **CP-A1** — `make verify` + `go test -race ./...` (setelah A4)
+- [ ] **CP-A2** — `make verify && ./scripts/verify.sh` (setelah A14)
+- [ ] **CP-A3** — `(cd internal/console/ui && bun run build) && make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` (setelah A21)
+- [ ] **CP-A4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...`
