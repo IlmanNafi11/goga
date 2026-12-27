@@ -74,3 +74,12 @@ export function formatModelCost(cost: number | null | undefined): string {
   const withMin = frac.length < 2 ? frac.padEnd(2, "0") : frac
   return `$${whole}.${withMin}/M`
 }
+
+/**
+ * Probe latency text: sub-second as "<n> ms", otherwise seconds with two
+ * decimals ("1.24 s"), matching the probe toast copy in specs/providers.md.
+ */
+export function formatProbeLatency(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)} ms`
+  return `${(ms / 1000).toFixed(2)} s`
+}

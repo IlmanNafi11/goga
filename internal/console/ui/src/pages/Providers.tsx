@@ -14,7 +14,7 @@ import {
 import { toast } from "sonner"
 import { api, ApiError, isAbort } from "@/lib/api"
 import type { ProviderView, ConnectionView, ModelView, ModelsPage, ProbeResult } from "@/lib/types"
-import { formatLatency, formatModelCost, formatContext } from "@/lib/format"
+import { formatProbeLatency, formatModelCost, formatContext } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -289,9 +289,8 @@ export function Providers() {
       await api(`/providers/${p.id}/models/${m.id}`, { method: "DELETE" })
       setDeleteModelTarget(null)
       toast.success("Model deleted")
-      const nextPage = models.length === 1 && modelsPage > 1 ? modelsPage - 1 : modelsPage
-      setModelsPage(nextPage)
-      await loadModels(p.id, nextPage)
+      setModelsPage(1)
+      await loadModels(p.id, 1)
     } catch (e) {
       toast.error(e instanceof ApiError ? e.message : "Could not delete model")
     }
@@ -319,7 +318,7 @@ export function Providers() {
       toast.dismiss(`probe-${key}`)
       if (res.ok) {
         toast.success(`Probe passed — ${m.model}`, {
-          description: `TTFT ${Math.round(res.ttft_ms)} ms · Latency ${formatLatency(res.latency_ms)} · OK`,
+          description: `TTFT ${Math.round(res.ttft_ms)} ms · Latency ${formatProbeLatency(res.latency_ms)} · OK`,
           duration: 4000,
         })
       } else {
@@ -1180,7 +1179,8 @@ export function Providers() {
         onOpenChange={setModelDialogOpen}
         onSaved={async () => {
           setModelDialogOpen(false)
-          if (selected) await loadModels(selected.id, modelsPage)
+          setModelsPage(1)
+          if (selected) await loadModels(selected.id, 1)
         }}
       />
       <AlertDialog open={deleteTarget !== null} onOpenChange={(o) => !o && setDeleteTarget(null)}>
