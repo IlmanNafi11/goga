@@ -475,3 +475,37 @@ func TestDecodeRoutingRuleInput(t *testing.T) {
 		t.Fatalf("empty decoded = %+v", empty)
 	}
 }
+
+// ListRules returns exactly the rows GetRule returns, one per rule on the
+// page, in id order, with hops preserved.
+func TestListRulesMatchesGetRule(t *testing.T) {
+	s, p1, p2, ctxFn := newRoutingStore(t)
+	ctx := ctxFn()
+	for _, id := range []string{"rule-a", "rule-b", "rule-c"} {
+		in := sampleRuleInput(p1, p2)
+		in.Identifier = id
+		if _, err := s.CreateRule(ctx, in); err != nil {
+			t.Fatalf("CreateRule(%s): %v", id, err)
+		}
+	}
+	page, err := s.ListRules(ctx, 1, 10)
+	if err != nil {
+		t.Fatalf("ListRules: %v", err)
+	}
+	if len(page.Rules) != 3 || page.Total != 3 {
+		t.Fatalf("page = %d rules, total %d, want 3/3", len(page.Rules), page.Total)
+	}
+	for i, r := range page.Rules {
+		got, err := s.GetRule(ctx, r.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Identifier != r.Identifier || got.Target != r.Target ||
+			len(got.Fallbacks) != len(r.Fallbacks) {
+			t.Fatalf("ListRules[%d] = %+v, GetRule = %+v", i, r, got)
+		}
+		if i > 0 && page.Rules[i-1].ID >= r.ID {
+			t.Fatalf("rules not ordered by id: %+v", page.Rules)
+		}
+	}
+}

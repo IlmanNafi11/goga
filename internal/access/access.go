@@ -158,30 +158,29 @@ func (s *Store) GetUser(ctx context.Context, id int64) (User, error) {
 
 // ListUsers returns all users (console). Soft-deleted users stay visible.
 func (s *Store) ListUsers(ctx context.Context) ([]User, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM users ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, email, name, is_active, created_at, updated_at FROM users ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	var ids []int64
+	defer rows.Close()
+	out := make([]User, 0)
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
+		var u User
+		var name *string
+		var active int
+		var created, updated string
+		if err := rows.Scan(&u.ID, &u.Email, &name, &active, &created, &updated); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
-		ids = append(ids, id)
+		u.Name = name
+		u.IsActive = active == 1
+		u.CreatedAt, _ = parseTS(created)
+		u.UpdatedAt, _ = parseTS(updated)
+		out = append(out, u)
 	}
-	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-	}
-	out := make([]User, 0, len(ids))
-	for _, id := range ids {
-		u, err := s.GetUser(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, u)
 	}
 	return out, nil
 }

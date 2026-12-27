@@ -172,18 +172,18 @@ func (s *Store) ListRules(ctx context.Context, page, pageSize int) (RoutingRules
 	}
 	offset := (page - 1) * pageSize
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id FROM routing_rules ORDER BY id LIMIT ? OFFSET ?`, pageSize, offset)
+		`SELECT id, identifier, created_at, updated_at FROM routing_rules ORDER BY id LIMIT ? OFFSET ?`, pageSize, offset)
 	if err != nil {
 		return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	var ids []int64
+	rules := make([]RoutingRuleView, 0, pageSize)
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var rule RoutingRuleView
+		if err := rows.Scan(&rule.ID, &rule.Identifier, &rule.CreatedAt, &rule.UpdatedAt); err != nil {
 			rows.Close()
 			return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
-		ids = append(ids, id)
+		rules = append(rules, rule)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -191,13 +191,54 @@ func (s *Store) ListRules(ctx context.Context, page, pageSize int) (RoutingRules
 	}
 	rows.Close()
 
-	rules := make([]RoutingRuleView, 0, len(ids))
-	for _, id := range ids {
-		rule, err := s.GetRule(ctx, id)
-		if err != nil {
-			return RoutingRulesPage{}, err
+	if len(rules) > 0 {
+		placeholders := make([]string, len(rules))
+		args := make([]any, len(rules))
+		index := make(map[int64]int, len(rules))
+		for i, rule := range rules {
+			placeholders[i] = "?"
+			args[i] = rule.ID
+			index[rule.ID] = i
+			rules[i].Fallbacks = make([]RoutingHopView, 0)
 		}
-		rules = append(rules, rule)
+		hopRows, err := s.db.QueryContext(ctx, `
+			SELECT h.rule_id, h.provider_id, COALESCE(p.name, ''), p.id IS NULL, h.model
+			FROM routing_rule_hops h
+			LEFT JOIN providers p ON p.id = h.provider_id
+			WHERE h.rule_id IN (`+strings.Join(placeholders, ",")+`)
+			ORDER BY h.rule_id, h.position`, args...)
+		if err != nil {
+			return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		hasTarget := make(map[int64]bool, len(rules))
+		for hopRows.Next() {
+			var ruleID int64
+			var hop RoutingHopView
+			if err := hopRows.Scan(&ruleID, &hop.ProviderID, &hop.ProviderName, &hop.ProviderMissing, &hop.Model); err != nil {
+				hopRows.Close()
+				return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+			}
+			i, ok := index[ruleID]
+			if !ok {
+				continue
+			}
+			if !hasTarget[ruleID] {
+				rules[i].Target = hop
+				hasTarget[ruleID] = true
+				continue
+			}
+			rules[i].Fallbacks = append(rules[i].Fallbacks, hop)
+		}
+		if err := hopRows.Err(); err != nil {
+			hopRows.Close()
+			return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		hopRows.Close()
+		for _, rule := range rules {
+			if !hasTarget[rule.ID] {
+				return RoutingRulesPage{}, fmt.Errorf("%w: routing rule %d has no target hop", ErrStoreUnavailable, rule.ID)
+			}
+		}
 	}
 	return RoutingRulesPage{Rules: rules, Total: total, Page: page, PageSize: pageSize}, nil
 }

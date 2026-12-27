@@ -786,3 +786,35 @@ func TestVirtualKeyPolicyCacheBounded(t *testing.T) {
 		t.Fatalf("newest key %d missing from cache", ids[1024])
 	}
 }
+
+// ListUsers returns exactly the rows GetUser returns, one per user, in id order.
+func TestListUsersMatchesGetUser(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	for _, email := range []string{"a@example.com", "b@example.com", "c@example.com"} {
+		if _, err := s.CreateUser(ctx, email, "User "+email); err != nil {
+			t.Fatal(err)
+		}
+	}
+	users, err := s.ListUsers(ctx)
+	if err != nil {
+		t.Fatalf("ListUsers: %v", err)
+	}
+	if len(users) != 3 {
+		t.Fatalf("ListUsers = %d, want 3", len(users))
+	}
+	for i, u := range users {
+		got, err := s.GetUser(ctx, u.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.ID != u.ID || got.Email != u.Email || got.IsActive != u.IsActive ||
+			!got.CreatedAt.Equal(u.CreatedAt) || !got.UpdatedAt.Equal(u.UpdatedAt) ||
+			(got.Name == nil) != (u.Name == nil) {
+			t.Fatalf("ListUsers[%d] = %+v, GetUser = %+v", i, u, got)
+		}
+		if i > 0 && users[i-1].ID >= u.ID {
+			t.Fatalf("users not ordered by id: %+v", users)
+		}
+	}
+}
