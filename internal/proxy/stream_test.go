@@ -299,3 +299,33 @@ func TestSSEIdleTimeout(t *testing.T) {
 		t.Fatalf("log row = %v", row)
 	}
 }
+
+// A non-retryable non-200 on the stream path is relayed as-is: status, body
+// and Content-Type from the provider, not an empty 200 SSE stream.
+func TestSSENonRetryable400Relayed(t *testing.T) {
+	const upstreamBody = `{"error":{"message":"bad model","type":"invalid_request_error"}}`
+	up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		io.WriteString(w, upstreamBody)
+	}}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	e := newEnv(t)
+	e.addProvider(localURL(srv.URL)+"/v1", "sk-up-123456789")
+	base := e.serve()
+
+	resp := ssePost(t, base, streamBody, e.bearer())
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want upstream 400 relayed", resp.StatusCode)
+	}
+	if string(body) != upstreamBody {
+		t.Fatalf("body = %q, want upstream body %q", body, upstreamBody)
+	}
+	row := e.waitLog(1)[0]
+	if row["status"] != float64(400) || row["error_code"] != "invalid_request" {
+		t.Fatalf("log row = %v, want status 400 error_code invalid_request", row)
+	}
+}

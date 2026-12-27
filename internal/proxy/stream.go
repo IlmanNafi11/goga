@@ -127,8 +127,9 @@ func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, cands 
 
 // openStream performs the pre-first-byte phase: selection and failover over
 // retryable upstream responses (connect error, 401, 429, 5xx). A
-// non-retryable non-200 is relayed as-is. ok=false means the response was
-// already written and logged.
+// non-retryable non-200 is relayed as-is: status, Content-Type and body are
+// copied to the client like the non-stream path and the request is logged with
+// that status. ok=false means the response was already written and logged.
 func (p *Proxy) openStream(ctx context.Context, c fiber.Ctx, st *requestState, body []byte, cands []candidate) (*http.Response, bool) {
 	for _, cand := range cands {
 		if st.attempts >= maxAttempts {
@@ -144,6 +145,29 @@ func (p *Proxy) openStream(ctx context.Context, c fiber.Ctx, st *requestState, b
 		if retryable(resp.StatusCode, nil) {
 			resp.Body.Close()
 			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			// Non-retryable non-200: relay status, Content-Type and body like
+			// the non-stream path; do not open an SSE stream for an error.
+			payload, _ := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+			ct := resp.Header.Get("Content-Type")
+			resp.Body.Close()
+			st.status = resp.StatusCode
+			st.errCode = codeForStatus(resp.StatusCode)
+			if len(payload) > 0 {
+				ttft := int(time.Since(st.started).Milliseconds())
+				if ttft < 0 {
+					ttft = 0
+				}
+				st.ttftMS = ttft
+			}
+			p.submitLog(st)
+			if ct != "" {
+				c.Set("Content-Type", ct)
+			}
+			c.Status(resp.StatusCode)
+			_ = c.Send(payload)
+			return nil, false
 		}
 		return resp, true
 	}

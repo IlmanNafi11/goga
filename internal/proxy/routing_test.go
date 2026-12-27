@@ -402,6 +402,41 @@ func TestRoutingAllHopsUnavailable(t *testing.T) {
 	}
 }
 
+// A non-retryable non-200 (400) on the stream path is relayed as-is: the
+// fallback hop is not called and the log row records the upstream status with
+// the rule id and no resolved model.
+func TestSSETarget400RelayedWithoutFallback(t *testing.T) {
+	target, targetSrv := newRecordingProvider(t, 400)
+	fallback, fallbackSrv := newRecordingProvider(t, 200)
+
+	e := newEnv(t)
+	p1 := e.addProviderWithModels(localURL(targetSrv.URL)+"/v1", "target", "gpt-4o")
+	p2 := e.addProviderWithModels(localURL(fallbackSrv.URL)+"/v1", "fallback", "gpt-4o-mini")
+	rule := e.createRule("stream-rule-400",
+		registry.RoutingHopInput{ProviderID: p1.ID, Model: "gpt-4o"},
+		registry.RoutingHopInput{ProviderID: p2.ID, Model: "gpt-4o-mini"},
+	)
+	base := e.serve()
+
+	resp := ssePost(t, base, `{"model":"stream-rule-400","messages":[{"role":"user","content":"hi"}],"stream":true}`, e.bearer())
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 400 || !strings.Contains(string(body), "upstream") {
+		t.Fatalf("status=%d body=%q, want upstream 400 relayed", resp.StatusCode, body)
+	}
+	if got := drain(target.model); len(got) != 1 || got[0] != "gpt-4o" {
+		t.Fatalf("target models = %v, want [gpt-4o]", got)
+	}
+	if got := drain(fallback.model); len(got) != 0 {
+		t.Fatalf("fallback called %v, want no call on non-retryable 400", got)
+	}
+	row := e.waitLog(1)[0]
+	if row["status"] != float64(400) || row["attempts"] != float64(1) ||
+		row["routing_rule_id"] != float64(rule.ID) || row["resolved_model"] != nil {
+		t.Fatalf("log row = %v", row)
+	}
+}
+
 // Stream path: the same hop resolution runs before the first byte; after the
 // first byte, a mid-stream upstream error stays the existing in-band event
 // with no retry across hops (ADR-9).
