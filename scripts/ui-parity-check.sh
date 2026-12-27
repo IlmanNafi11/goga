@@ -88,4 +88,24 @@ for want in 'Create rule' 'Rule identifier' 'Routing target' 'Fallbacks' \
   grep -q "$want" "$ROUTING_JSX" && ok "Routing rules page has '$want'" || bad "Routing rules page missing '$want'"
 done
 
+# Straye parity: the Virtual keys screen carries the list + dialog labels
+# from the Straye Virtual keys artboards and specs/virtual-keys.md.
+VIRTUAL_JSX="$ROOT/internal/console/ui/src/pages/VirtualKeys.tsx"
+VIRTUAL_RATE_JSX="$ROOT/internal/console/ui/src/components/ui/rate-limit-row.tsx"
+VIRTUAL_FORMAT_TS="$ROOT/internal/console/ui/src/lib/format.ts"
+[ -f "$VIRTUAL_JSX" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_JSX"; exit 1; }
+[ -f "$VIRTUAL_RATE_JSX" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_RATE_JSX"; exit 1; }
+[ -f "$VIRTUAL_FORMAT_TS" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_FORMAT_TS"; exit 1; }
+for want in 'Create virtual key' 'Virtual key created' \
+            'Store this key now. It will not be shown again.' \
+            'Maximum tokens' 'Maximum requests' 'Maximum IPs' 'Allowed IPs'; do
+  grep -q "$want" "$VIRTUAL_JSX" && ok "Virtual keys page has '$want'" || bad "Virtual keys page missing '$want'"
+done
+for want in 'Reset period'; do
+  grep -q "$want" "$VIRTUAL_RATE_JSX" && ok "RateLimitRow has '$want'" || bad "RateLimitRow missing '$want'"
+done
+for want in 'Every 5 minutes' 'Every 6 hours'; do
+  grep -q "$want" "$VIRTUAL_FORMAT_TS" && ok "RESET_PERIODS has '$want'" || bad "RESET_PERIODS missing '$want'"
+done
+
 exit "$fail"
