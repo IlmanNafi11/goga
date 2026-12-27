@@ -427,29 +427,54 @@ func (s *Store) GetProvider(ctx context.Context, id int64) (ProviderView, error)
 	return p, rows.Err()
 }
 
-// ListProviders returns all providers (console).
+// ListProviders returns all providers (console) in two queries: the providers
+// themselves, then every connection grouped by provider.
 func (s *Store) ListProviders(ctx context.Context) ([]ProviderView, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM providers ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, name, base_url, enabled FROM providers ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	var ids []int64
+	out := make([]ProviderView, 0)
+	index := make(map[int64]int)
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var p ProviderView
+		var enabled int
+		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &enabled); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
-		ids = append(ids, id)
+		p.Enabled = enabled == 1
+		p.Connections = []ConnectionView{}
+		index[p.ID] = len(out)
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	rows.Close()
-	out := make([]ProviderView, 0, len(ids))
-	for _, id := range ids {
-		p, err := s.GetProvider(ctx, id)
-		if err != nil {
-			return nil, err
+
+	connRows, err := s.db.QueryContext(ctx,
+		`SELECT id, provider_id, api_key_prefix, enabled, weight FROM connections ORDER BY provider_id, id`)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer connRows.Close()
+	for connRows.Next() {
+		var cv ConnectionView
+		var providerID int64
+		var enabled int
+		if err := connRows.Scan(&cv.ID, &providerID, &cv.APIKeyPrefix, &enabled, &cv.Weight); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
-		out = append(out, p)
+		cv.Enabled = enabled == 1
+		if i, ok := index[providerID]; ok {
+			out[i].Connections = append(out[i].Connections, cv)
+		}
+	}
+	if err := connRows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	return out, nil
 }

@@ -717,3 +717,49 @@ func TestProbeWeightsPruned(t *testing.T) {
 		t.Fatal("active connection 3 missing from probeWeights")
 	}
 }
+
+// ListProviders returns the same rows as GetProvider, in provider id order,
+// with connections in connection id order and never a nil Connections slice.
+func TestListProvidersMatchesGetProvider(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	pa := mustProvider(t, s, "alpha",
+		conn("sk-alpha-1-123456789"), conn("sk-alpha-2-123456789"), conn("sk-alpha-3-123456789"))
+	pb := mustProvider(t, s, "beta", conn("sk-beta-1-123456789"), conn("sk-beta-2-123456789"))
+	pc := mustProvider(t, s, "gamma")
+
+	list, err := s.ListProviders(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 3 {
+		t.Fatalf("ListProviders = %d, want 3", len(list))
+	}
+	wantIDs := []int64{pa.ID, pb.ID, pc.ID}
+	for i, p := range list {
+		if p.ID != wantIDs[i] {
+			t.Fatalf("order = %d at %d, want %d", p.ID, i, wantIDs[i])
+		}
+		if p.Connections == nil {
+			t.Fatalf("provider %d Connections is nil", p.ID)
+		}
+		got, err := s.GetProvider(ctx, p.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gb, _ := json.Marshal(got)
+		lb, _ := json.Marshal(p)
+		if string(gb) != string(lb) {
+			t.Fatalf("ListProviders[%d] = %s, GetProvider = %s", p.ID, lb, gb)
+		}
+	}
+	if len(list[0].Connections) != 3 || len(list[1].Connections) != 2 || len(list[2].Connections) != 0 {
+		t.Fatalf("connection counts = %d/%d/%d, want 3/2/0",
+			len(list[0].Connections), len(list[1].Connections), len(list[2].Connections))
+	}
+	for i := 1; i < len(list[0].Connections); i++ {
+		if list[0].Connections[i-1].ID >= list[0].Connections[i].ID {
+			t.Fatalf("connections not ordered by id: %+v", list[0].Connections)
+		}
+	}
+}
