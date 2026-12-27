@@ -873,10 +873,16 @@ function VirtualKeyDialog({
                       type="date"
                       aria-label="Custom expiry date"
                       value={customDate}
+                      min={new Date().toISOString().slice(0, 10)}
                       disabled={expired}
                       aria-invalid={fieldErrors.expiresAt ? true : undefined}
                       onChange={(e) => setCustomDate(e.target.value)}
                     />
+                  )}
+                  {editing && editing.expires_at && new Date(editing.expires_at).getTime() <= Date.now() && (
+                    <p className="text-xs text-[var(--color-destructive)]">
+                      Expired keys stay rejected until you set a future date.
+                    </p>
                   )}
                   {fieldErrors.expiresAt ? (
                     <p className="text-xs text-[var(--color-destructive)]">{fieldErrors.expiresAt}</p>

@@ -15,7 +15,8 @@ is the gate. A feature marked here as mapped must be driven by a file in
 - Admin console page: `/admin/` + `/admin/static/*` — React/Vite/shadcn SPA
   with five destinations: Dashboard, Providers, Routing rules, Virtual keys,
   Logs (plus `/admin/login`).
-- OpenAI-compatible proxy: `/v1/chat/completions` (user API key).
+- OpenAI-compatible proxy: `/v1/chat/completions` and `/v1/models` (user API
+  key or scoped virtual key).
 
 ## Features
 
