@@ -469,24 +469,17 @@ func (k *Console) findProviderModelID(c fiber.Ctx, providerID int64, model strin
 	if model == "" {
 		return 0, fmt.Errorf("%w: Model not found for this provider.", access.ErrValidation)
 	}
-	for page := 1; ; page++ {
-		res, err := k.deps.Registry.ListModels(ctx, providerID, page, 100)
-		if err != nil {
-			if errors.Is(err, registry.ErrNotFound) {
-				return 0, registryError{err: registry.ErrNotFound}
-			}
-			return 0, err
+	id, err := k.deps.Registry.FindModelID(ctx, providerID, model)
+	if err != nil {
+		if errors.Is(err, registry.ErrNotFound) {
+			return 0, registryError{err: registry.ErrNotFound}
 		}
-		for _, m := range res.Models {
-			if strings.EqualFold(m.Model, model) {
-				return m.ID, nil
-			}
+		if errors.Is(err, registry.ErrModelNotFound) {
+			return 0, fmt.Errorf("%w: Model not found for this provider.", access.ErrValidation)
 		}
-		if int64(page*100) >= res.Total {
-			break
-		}
+		return 0, err
 	}
-	return 0, fmt.Errorf("%w: Model not found for this provider.", access.ErrValidation)
+	return id, nil
 }
 
 // registryError carries a Registry sentinel so renderVirtualKeyError maps it

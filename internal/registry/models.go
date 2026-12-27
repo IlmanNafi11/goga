@@ -247,6 +247,26 @@ type ModelRef struct {
 	Model      string
 }
 
+// FindModelID resolves one model name under a provider to provider_models.id
+// (case-insensitive, like the table's NOCASE unique). Unknown provider ->
+// ErrNotFound; unknown model -> ErrModelNotFound.
+func (s *Store) FindModelID(ctx context.Context, providerID int64, model string) (int64, error) {
+	if err := s.providerExists(ctx, providerID); err != nil {
+		return 0, err
+	}
+	var id int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id FROM provider_models WHERE provider_id = ? AND model = ? COLLATE NOCASE`,
+		providerID, model).Scan(&id)
+	if errors.Is(err, platform.ErrNoRows) {
+		return 0, ErrModelNotFound
+	}
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return id, nil
+}
+
 // ProviderModelRefs returns every registered provider model identity, for
 // resolving virtual key model grants (ADR-10). Lookup is by id so grants are
 // immune to model renames and treat a deleted model as dangling.

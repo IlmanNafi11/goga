@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -536,3 +537,38 @@ func TestListVirtualKeysResolvesNames(t *testing.T) {
 		}
 	}
 }
+
+// A provider can list more than one page of models (100 per page); granting a
+// model beyond the first 100 must resolve it directly instead of scanning pages.
+func TestVirtualKeyCreateModelBeyondFirst100(t *testing.T) {
+	e := newEnv(t)
+	resp, v := e.do(http.MethodPut, "/admin/api/providers/0",
+		`{"name":"big","base_url":"https://big.example.com/v1","connections":[{"api_key":"sk-big-123456789","enabled":true}]}`, "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("create provider = %d %v", resp.StatusCode, v)
+	}
+	pID := toJS(v["id"])
+	for i := 1; i <= 105; i++ {
+		resp, v := e.do(http.MethodPost, "/admin/api/providers/"+pID+"/models",
+			`{"model":"model-`+strconvItoa(i)+`"}`, "ok")
+		if resp.StatusCode != 201 {
+			t.Fatalf("add model %d = %d %v", i, resp.StatusCode, v)
+		}
+	}
+	resp, v = e.do(http.MethodPost, "/admin/api/virtual-keys",
+		vkBody("big-grant", "", `[{"provider_id":`+pID+`,"model":"model-105"}]`, "", "", ""), "ok")
+	if resp.StatusCode != 201 {
+		t.Fatalf("create with model-105 = %d %v, want 201", resp.StatusCode, v)
+	}
+	scope, _ := v["scope"].(map[string]any)
+	models, _ := scope["models"].([]any)
+	if len(models) != 1 {
+		t.Fatalf("scope.models = %v, want 1", models)
+	}
+	m, _ := models[0].(map[string]any)
+	if m["model"] != "model-105" || m["provider_missing"] != false {
+		t.Fatalf("model view = %v", m)
+	}
+}
+
+func strconvItoa(i int) string { return strconv.Itoa(i) }

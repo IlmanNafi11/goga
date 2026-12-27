@@ -818,3 +818,41 @@ func TestListUsersMatchesGetUser(t *testing.T) {
 		}
 	}
 }
+
+// VirtualKeyNames resolves a batch of ids in one query: known ids map to their
+// name, unknown ids are silently omitted.
+func TestVirtualKeyNamesBatch(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	u := mustUser(t, s)
+	mk := func(name string) IssuedVirtualKey {
+		iv, err := s.CreateVirtualKey(ctx, VirtualKeyInput{
+			UserID: u.ID, Name: name,
+			Scope: VirtualKeyScopeInput{ProviderModelIDs: []int64{1}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return iv
+	}
+	k1 := mk("first")
+	k2 := mk("second")
+	k3 := mk("third")
+
+	names, err := s.VirtualKeyNames(ctx, []int64{k1.ID, k3.ID, 999999})
+	if err != nil {
+		t.Fatalf("VirtualKeyNames: %v", err)
+	}
+	if len(names) != 2 || names[k1.ID] != "first" || names[k3.ID] != "third" {
+		t.Fatalf("names = %v, want {first, third}", names)
+	}
+	if _, ok := names[999999]; ok {
+		t.Fatalf("unknown id must be omitted: %v", names)
+	}
+	if _, ok := names[k2.ID]; ok {
+		t.Fatalf("unrequested id present: %v", names)
+	}
+	if empty, err := s.VirtualKeyNames(ctx, nil); err != nil || len(empty) != 0 {
+		t.Fatalf("VirtualKeyNames(nil) = %v, %v; want empty map", empty, err)
+	}
+}

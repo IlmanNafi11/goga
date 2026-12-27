@@ -60,9 +60,13 @@ func (k *Console) newLogNameResolver(ctx context.Context, rows []usagelog.LogRow
 			}
 		}
 	}
-	for id := range needKey {
-		if kv, err := k.deps.Access.GetVirtualKey(ctx, id); err == nil {
-			r.keys[id] = kv.Name
+	if len(needKey) > 0 {
+		ids := make([]int64, 0, len(needKey))
+		for id := range needKey {
+			ids = append(ids, id)
+		}
+		if names, err := k.deps.Access.VirtualKeyNames(ctx, ids); err == nil {
+			r.keys = names
 		}
 	}
 	return r

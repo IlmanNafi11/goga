@@ -286,6 +286,44 @@ func (s *Store) ListVirtualKeys(ctx context.Context, page, pageSize int) (Virtua
 	return VirtualKeysPage{VirtualKeys: keys, Total: total, Page: page, PageSize: pageSize}, nil
 }
 
+// VirtualKeyNames resolves a batch of api_key ids to their display names in
+// one query. Unknown ids are omitted from the returned map.
+func (s *Store) VirtualKeyNames(ctx context.Context, ids []int64) (map[int64]string, error) {
+	out := make(map[int64]string, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	placeholders := make([]string, 0, len(ids))
+	args := make([]any, 0, len(ids))
+	for _, id := range ids {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		placeholders = append(placeholders, "?")
+		args = append(args, id)
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, name FROM api_keys WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		out[id] = name
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return out, nil
+}
+
 // GetVirtualKey is O28: one key with its grants, never the plaintext.
 func (s *Store) GetVirtualKey(ctx context.Context, id int64) (VirtualKeyView, error) {
 	view, err := scanVirtualKey(s.db.QueryRowContext(ctx, `SELECT `+virtualKeyCols+` FROM api_keys WHERE id = ?`, id))
