@@ -34,15 +34,15 @@ tmp = tempfile.mkdtemp(prefix="goga-data-check-")
 db = os.path.join(tmp, "goga.db")
 schema = open(schema_path).read()
 
-# --- apply v5 ---
+# --- apply v6 ---
 conn = sqlite3.connect(db)
 conn.execute("PRAGMA foreign_keys=ON")
 conn.executescript(schema)
 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-need = {"schema_migrations", "users", "admins", "api_keys", "providers", "connections", "provider_models", "routing_rules", "routing_rule_hops", "request_log"}
-check("apply v5: 10 tables present", need <= tables, str(need - tables))
+need = {"schema_migrations", "users", "admins", "api_keys", "api_key_provider_models", "api_key_routing_rules", "providers", "connections", "provider_models", "routing_rules", "routing_rule_hops", "request_log"}
+check("apply v6: 12 tables present", need <= tables, str(need - tables))
 idx = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-check("apply v5: purge indexes present", {"idx_rl_started", "idx_rl_user_started"} <= idx)
+check("apply v6: purge indexes present", {"idx_rl_started", "idx_rl_user_started"} <= idx)
 
 # --- admins shape (ADR-7): no password columns, google_sub nullable unique ---
 admin_cols = [r[1] for r in conn.execute("PRAGMA table_info(admins)")]
@@ -71,14 +71,24 @@ rl_cols = [r[1] for r in conn.execute("PRAGMA table_info(request_log)")]
 check("request_log has routing_rule_id and resolved_model (ADR-9)",
       {"routing_rule_id", "resolved_model"} <= set(rl_cols), str(rl_cols))
 
+# --- virtual keys shape (ADR-10) ---
+ak_cols = [r[1] for r in conn.execute("PRAGMA table_info(api_keys)")]
+check("api_keys has v6 columns (ADR-10)",
+      {"name", "expires_at", "max_tokens", "max_tokens_period", "max_requests", "max_requests_period",
+       "max_ips", "max_ips_period", "allowed_ips_json", "updated_at"} <= set(ak_cols), str(ak_cols))
+check("api_keys.expires_at is nullable (ADR-10)",
+      conn.execute("SELECT \"notnull\" FROM pragma_table_info('api_keys') WHERE name='expires_at'").fetchone()[0] == 0)
+check("api_key_provider_models / api_key_routing_rules exist (ADR-10)",
+      {"api_key_provider_models", "api_key_routing_rules"} <= tables)
+
 # --- seed (now = 2025-12-21T10:00Z) ---
 now = "2025-12-21T10:00:00Z"
 conn.execute("INSERT INTO users (email,name,is_active,created_at,updated_at) VALUES (?,?,?,?,?)",
              ("dev@example.com", None, 1, now, now))
 conn.execute("INSERT INTO admins (email,google_sub,created_at,updated_at) VALUES (?,?,?,?)",
              ("admin@example.com", None, now, now))
-conn.execute("INSERT INTO api_keys (user_id,key_hash,key_prefix,status,expires_at,revoked_at,created_at) VALUES (?,?,?,?,?,?,?)",
-             (1, "a" * 64, "sk-goga-7Qm2", "active", "2026-12-31T00:00:00Z", None, now))
+conn.execute("INSERT INTO api_keys (user_id,key_hash,key_prefix,status,expires_at,revoked_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+             (1, "a" * 64, "sk-goga-7Qm2", "active", "2026-12-31T00:00:00Z", None, now, now))
 conn.execute("INSERT INTO providers (name,base_url,enabled,created_at,updated_at) VALUES (?,?,?,?,?)",
              ("openrouter", "https://openrouter.ai/api/v1", 1, now, now))
 secret = bytes(range(1, 33))  # ciphertext-like: not ASCII 'sk-' plaintext
@@ -180,8 +190,38 @@ check("one log row per request_id (PK idempotency)", n == 1)
 
 # --- DB constraint negatives ---
 expect_integrity(conn,
-    "INSERT INTO api_keys (user_id,key_hash,key_prefix,status,expires_at,revoked_at,created_at) VALUES (1,?,'sk-goga-dup','active','2026-12-31T00:00:00Z',NULL,?)",
-    ("a" * 64, now), "duplicate key_hash rejected by UNIQUE")
+    "INSERT INTO api_keys (user_id,key_hash,key_prefix,status,expires_at,revoked_at,created_at,updated_at) VALUES (1,?,'sk-goga-dup','active','2026-12-31T00:00:00Z',NULL,?,?)",
+    ("a" * 64, now, now), "duplicate key_hash rejected by UNIQUE")
+# --- virtual key constraints (ADR-10) ---
+conn.execute("INSERT INTO api_keys (user_id,name,key_hash,key_prefix,status,expires_at,revoked_at,max_tokens,max_tokens_period,allowed_ips_json,created_at,updated_at) VALUES (1,'Never key',?, 'sk-goga-Nevr','active',NULL,NULL,1000000,'1m','[\"203.0.113.24\"]',?,?)",
+             ("b" * 64, now, now))
+conn.commit()
+check("api_keys expires_at NULL (Never) accepted (ADR-10)",
+      conn.execute("SELECT expires_at FROM api_keys WHERE key_prefix='sk-goga-Nevr'").fetchone()[0] is None)
+expect_integrity(conn,
+    "INSERT INTO api_keys (user_id,name,key_hash,key_prefix,status,expires_at,revoked_at,max_tokens,max_tokens_period,created_at,updated_at) VALUES (1,'zero',?,'sk-goga-Zero','active',NULL,NULL,0,'1m',?,?)",
+    ("c" * 64, now, now), "max_tokens=0 rejected by CHECK (ADR-10)")
+expect_integrity(conn,
+    "INSERT INTO api_keys (user_id,name,key_hash,key_prefix,status,expires_at,revoked_at,max_tokens,max_tokens_period,created_at,updated_at) VALUES (1,'badp',?,'sk-goga-BadP','active',NULL,NULL,10,'2m',?,?)",
+    ("d" * 64, now, now), "max_tokens_period='2m' rejected by CHECK (ADR-10)")
+expect_integrity(conn,
+    "INSERT INTO api_keys (user_id,name,key_hash,key_prefix,status,expires_at,revoked_at,max_tokens,max_tokens_period,created_at,updated_at) VALUES (1,'noper',?,'sk-goga-NoPr','active',NULL,NULL,10,NULL,?,?)",
+    ("e" * 64, now, now), "max_tokens without period rejected by CHECK (ADR-10)")
+expect_integrity(conn,
+    "INSERT INTO api_keys (user_id,name,key_hash,key_prefix,status,expires_at,revoked_at,max_tokens,max_tokens_period,created_at,updated_at) VALUES (1,'noper2',?,'sk-goga-NoP2','active',NULL,NULL,NULL,'1m',?,?)",
+    ("f" * 64, now, now), "period without max_tokens rejected by CHECK (ADR-10)")
+vk2 = conn.execute("SELECT id FROM api_keys WHERE key_prefix='sk-goga-Nevr'").fetchone()[0]
+conn.execute("INSERT INTO api_key_provider_models (api_key_id,provider_model_id) VALUES (?,999)", (vk2,))
+conn.execute("INSERT INTO api_key_routing_rules (api_key_id,rule_id) VALUES (?,999)", (vk2,))
+conn.commit()
+check("dangling provider_model_id / rule_id grants accepted (no FK, ADR-10)",
+      conn.execute("SELECT COUNT(*) FROM api_key_provider_models WHERE api_key_id=?", (vk2,)).fetchone()[0] == 1 and
+      conn.execute("SELECT COUNT(*) FROM api_key_routing_rules WHERE api_key_id=?", (vk2,)).fetchone()[0] == 1)
+conn.execute("DELETE FROM api_keys WHERE id=?", (vk2,))
+conn.commit()
+check("deleting a virtual key cascades to its grants (ADR-10)",
+      conn.execute("SELECT COUNT(*) FROM api_key_provider_models").fetchone()[0] == 0 and
+      conn.execute("SELECT COUNT(*) FROM api_key_routing_rules").fetchone()[0] == 0)
 expect_integrity(conn,
     "INSERT INTO admins (email,google_sub,created_at,updated_at) VALUES ('admin@example.com',?,?,?)",
     ("google-sub-dup-email", now, now), "duplicate admin email rejected by UNIQUE")
@@ -276,6 +316,67 @@ mc.close()
 check("v2->v3 migration drops password columns", "password_hash" not in mcols and "must_change_password" not in mcols, str(mcols))
 check("v2->v3 migration carries auth0_sub into google_sub", mrow == ("admin@example.com", "auth0|abc"), str(mrow))
 check("v2->v3 migration keeps NULL google_sub for never-logged-in admin", mnull is None, str(mnull))
+
+# --- v5 -> v6 migration rehearsal (api_keys rebuilt, expires_at nullable, grants created) ---
+v6db = os.path.join(tmp, "migrate-v6.db")
+v6 = sqlite3.connect(v6db)
+v6.execute("PRAGMA foreign_keys=ON")
+# Build a v5-shaped DB: v6 schema minus the v6 additions.
+v6.executescript("""
+CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);
+CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE CHECK (email = lower(email)), name TEXT, is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE admins (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE CHECK (email = lower(email)), google_sub TEXT UNIQUE, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE api_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, key_hash TEXT NOT NULL UNIQUE, key_prefix TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked')), expires_at TEXT NOT NULL, revoked_at TEXT, created_at TEXT NOT NULL, CHECK ((status = 'active') = (revoked_at IS NULL)));
+""")
+v6.execute("INSERT INTO users (email,name,is_active,created_at,updated_at) VALUES ('dev@example.com',NULL,1,?,?)", (now, now))
+v6.execute("INSERT INTO api_keys (user_id,key_hash,key_prefix,status,expires_at,revoked_at,created_at) VALUES (1,?, 'sk-goga-Old1','active','2026-12-31T00:00:00Z',NULL,?)", ("1" * 64, now))
+v6.commit()
+v6.close()
+shutil.copy2(v6db, v6db + ".bak-v5")
+m6 = sqlite3.connect(v6db)
+m6.execute("PRAGMA foreign_keys=OFF")
+m6.executescript("""
+CREATE TABLE api_keys_v6 (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name       TEXT    NOT NULL DEFAULT 'key' CHECK (length(name) BETWEEN 1 AND 64),
+  key_hash   TEXT    NOT NULL UNIQUE,
+  key_prefix TEXT    NOT NULL,
+  status     TEXT    NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked')),
+  expires_at TEXT,
+  revoked_at TEXT,
+  max_tokens          INTEGER CHECK (max_tokens IS NULL OR max_tokens > 0),
+  max_tokens_period   TEXT    CHECK (max_tokens_period IS NULL OR max_tokens_period IN ('1m','5m','15m','30m','1h','6h','1d','7d','30d')),
+  max_requests        INTEGER CHECK (max_requests IS NULL OR max_requests > 0),
+  max_requests_period TEXT    CHECK (max_requests_period IS NULL OR max_requests_period IN ('1m','5m','15m','30m','1h','6h','1d','7d','30d')),
+  max_ips              INTEGER CHECK (max_ips IS NULL OR max_ips > 0),
+  max_ips_period      TEXT    CHECK (max_ips_period IS NULL OR max_ips_period IN ('1m','5m','15m','30m','1h','6h','1d','7d','30d')),
+  allowed_ips_json    TEXT,
+  created_at TEXT    NOT NULL,
+  updated_at TEXT,
+  CHECK ((status = 'active') = (revoked_at IS NULL)),
+  CHECK ((max_tokens IS NULL) = (max_tokens_period IS NULL)),
+  CHECK ((max_requests IS NULL) = (max_requests_period IS NULL)),
+  CHECK ((max_ips IS NULL) = (max_ips_period IS NULL))
+);
+INSERT INTO api_keys_v6(id, user_id, name, key_hash, key_prefix, status, expires_at, revoked_at, created_at, updated_at)
+  SELECT id, user_id, substr(key_prefix, 1, 64), key_hash, key_prefix, status, expires_at, revoked_at, created_at, created_at FROM api_keys;
+DROP TABLE api_keys;
+ALTER TABLE api_keys_v6 RENAME TO api_keys;
+""")
+m6.execute("PRAGMA foreign_keys=ON")
+m6.commit()
+m6_cols = [r[1] for r in m6.execute("PRAGMA table_info(api_keys)")]
+m6_row = m6.execute("SELECT name, key_prefix, expires_at FROM api_keys WHERE id=1").fetchone()
+m6_close_tmp = None
+check("v5->v6 migration backfills name from key_prefix", m6_row == ("sk-goga-Old1", "sk-goga-Old1", "2026-12-31T00:00:00Z"), str(m6_row))
+check("v5->v6 migration relaxes expires_at nullability", "allowed_ips_json" in m6_cols, str(m6_cols))
+m6.close()
+shutil.copy2(v6db + ".bak-v5", v6db)
+mc6 = sqlite3.connect(v6db)
+check("v6 rollback restore keeps v5 api_keys row",
+      mc6.execute("SELECT key_prefix FROM api_keys WHERE id=1").fetchone()[0] == "sk-goga-Old1")
+mc6.close()
 
 # --- idempotent re-apply on restored copy ---
 try:

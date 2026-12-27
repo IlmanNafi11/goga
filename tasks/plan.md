@@ -547,3 +547,89 @@ Rincian lengkap + asumsi A1–A6: `docs/architecture/plan.md` §Routing v5. Kepu
 | Y6 UI list/table/cards/pagination/delete/probe | L | Y5 | `go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
 | Y7 UI create/edit dialog + combobox + drag reorder | L | Y6 | `go test ./internal/console/ -run UI` |
 | Y8 e2e + harness + docs final | M | Y5, Y7 | `make verify && ./scripts/verify.sh` |
+
+## Routing v6 (2026-12-27) — Virtual keys: halaman lengkap + domain backend + UI System parity (ADR-10)
+
+Restated request: halaman Virtual keys console Goga punya semua kemampuan desain Straye (tabel keys ber-pagination, dialog create/edit dengan Name, Expired, Scope providers+models & routing rules, tiga rate limit dengan reset period masing-masing, Allowed IPs, secret block sekali tampil) dan domain virtual keys di backend Go (perluasan `api_keys` + grant scope + rate limit + allowed IPs, penegakan scope di `/v1/models` dan `/v1/chat/completions`, rate limit & allowed IP di proxy, CRUD admin), dirancang lengkap sebagai dokumen arsitektur sebelum implementasi; UI System diselaraskan dengan Straye tanpa mengubah file Straye.
+
+Rincian lengkap + asumsi A1–A7: `docs/architecture/plan.md` §Routing v6. Keputusan: [ADR-10](../docs/architecture/decisions/ADR-10-virtual-keys.md). UI blueprint: `docs/architecture/ui-system.md` §"Virtual keys page — Straye parity & backend design".
+
+Aturan urutan: satu unit maju hanya bila check-nya hijau; check merah menghentikan urutan. Satu unit = satu commit.
+
+### Z1: Schema v6 + migrasi v5→v6 + Access virtual key entity
+
+- Does: di `internal/platform/platform.go`: `schemaVersion = 6`, `migrateV5toV6()` (rebuild `api_keys` v6: `name` DEFAULT `'key'` 1..64, `expires_at` nullable, `max_tokens`/`max_tokens_period`, `max_requests`/`max_requests_period`, `max_ips`/`max_ips_period`, `allowed_ips_json`, `updated_at`; backfill dari `id/user_id/key_prefix/key_hash/status/expires_at/revoked_at/created_at`; `DROP TABLE api_keys; ALTER TABLE api_keys_v6 RENAME TO api_keys`; `CREATE TABLE IF NOT EXISTS api_key_provider_models`, `api_key_routing_rules`); `docs/architecture/schema.sql` = `internal/platform/schema.sql` byte-identik; di `internal/access`: tipe `VirtualKeyView`, `VirtualKeyScopeView`, `VirtualKeyLimitsView`, `VirtualKeyInput`, `VirtualKeyPolicy`, `ModelPair`; `CreateVirtualKey(ctx, in) (IssuedVirtualKey, error)` (hash key, prefix 12, `expires_at` nil = Never, otomatis buat user internal bila `user_id` 0, insert grant tables dalam satu transaksi), `ListVirtualKeys(ctx, page, pageSize) (VirtualKeysPage, error)` (ORDER BY id, join grants), `GetVirtualKey(ctx, id)`, `UpdateVirtualKey(ctx, id, in)` (full replace grant dalam transaksi; revoked → ErrValidation `Revoked keys cannot be changed.`), `RevokeVirtualKey(ctx, id)` (idempoten, soft revoke; sama dengan RevokeAPIKey), `VirtualKeyPolicy(ctx, apiKeyID)` (cache in-mem + `InvalidatePolicies()`), `ValidateAPIKey` tetap (kembalikan `Principal.ExpiresAt` zero saat expires_at NULL); `IssueAPIKey` lama tetap jalan (`name` default `key`, `updated_at` diisi).
+- Done before/after: `go test ./internal/platform/ ./internal/access/` hijau: `TestOpenAppliesSchemaV3` 12 tabel + v6 kolom/constraint, `TestMigrateV5toV6` (baris lama dipertahankan, nama backfill dari prefix, expires_at nullable, `.bak-6`), `TestSchemaMatchesDesign`; access tests: create virtual key → hash tersimpan, plaintext sekali; list/get/update tidak memuat plaintext; expired_at NULL valid; grant cascade saat hapus; policy cache invalidate; limit/period invalid → ErrValidation.
+- Proof: `go test ./internal/platform/ ./internal/access/ && cmp -s docs/architecture/schema.sql internal/platform/schema.sql && ./scripts/data-check.sh`
+- Touches: `internal/platform/platform.go`, `internal/platform/platform_test.go`, `internal/platform/schema.sql`, `docs/architecture/schema.sql`, `internal/access/access.go`, `internal/access/virtual_keys.go` (baru), `internal/access/access_test.go`, `scripts/data-check.sh`
+- Depends on: none. Size: L.
+
+### Z2: Proxy — penegakan policy virtual key + `/v1/models` ter-scope
+
+- Does: di `internal/proxy`: helper `checkVirtualKey(c, principal, policy) (status int, code openaiapi.Code, message string)` yang menjalankan berurutan (a) allowed IPs terhadap `c.IP()` (parse `netip.Prefix`; kosong = semua), (b) rate limiter in-mem per `Principal.APIKeyID` (`rateLimiter` map key → `{windowStart, requests, tokens, ips map[string]struct{}}`; fixed window per `period` code `1m,5m,15m,30m,1h,6h,1d,7d,30d`; `max_requests` cek sebelum request; `max_ips` cek IP baru; `max_tokens` cek total tokens field; tambah token setelah response selesai via `addTokens`), (c) scope: `policy.Scope.Restricted` (ada grant) → `model` harus cocok rule identifier granted (`registry.RoutingSnapshot()` atau lookup id→identifier) atau `(provider_id, model)` granted di `provider_models`; selain itu 403 `model_not_allowed`. Dipanggil di `Handler` setelah `authenticate` + parse body, sebelum `candidates()`; penolakan menulis log row (status 403/429, error_code sesuai, attempts 1) dan amplop error tanpa upstream. `candidates()` saat restricted: untuk model mentah yang punya grant di sebagian provider, batasi connection ke provider yang punya grant `(provider_id, model)`; rule granted tetap memakai hops rule. `ModelsHandler` memakai `policy` untuk memfilter daftar `/v1/models` (unrestricted → `ListAvailableModels()`; restricted → `ListAvailableModelsFiltered(policy)` atau filter di proxy dari `ListAvailableModels` + grant set). Tambah kode `model_not_allowed` dan `ip_not_allowed` di `pkg/openaiapi/errors.go` (Status 403, errorType invalid_request_error).
+- Done when: `go test ./internal/proxy/` hijau: key ber-scope `/v1/models` hanya menampilkan model & rule granted; chat ke model tak di-grant 403 `model_not_allowed` + 1 log row; chat ke rule tak di-grant 403; key legacy tanpa grant melihat semua; `allowed_ips` salah → 403 `ip_not_allowed`; `max_requests=2` → request ke-3 429 `rate_limited`; `max_ips=1` dengan 2 IP → IP kedua 429; `max_tokens` tercapai → request berikutnya 429; `X-Forwarded-For` palsu tidak mengubah hasil; provider tidak dipanggil saat 403/429; `TestUnsupportedEndpoint` masih mengharapkan `/v1/embeddings` 404; test `pkg/openaiapi` status kode baru.
+- Proof: `go test ./pkg/openaiapi/ ./internal/proxy/`
+- Touches: `internal/proxy/handler.go`, `internal/proxy/stream.go` (token accounting setelah stream selesai), `internal/proxy/ratelimit.go` (baru), `internal/proxy/proxy_test.go`, `internal/proxy/models_test.go`, `internal/proxy/stream_test.go`, `pkg/openaiapi/errors.go`, `pkg/openaiapi/errors_test.go`
+- Depends on: Z1. Size: L.
+
+### Z3: Console — API O26–O30 virtual keys CRUD
+
+- Does: di `internal/console`: route `/admin/api/virtual-keys` di `Handler()`; `handleVirtualKeys`: `GET` list (O26, page/page_size), `POST` create (O27, validasi grant lintas Registry: provider via `ListProviders`/`providerExists`, model via `ListModels`/query, rule via `GetRule`; optional `user_id`), `GET /{id}` (O28), `PUT /{id}` (O29), `DELETE /{id}` (O30); helper `decodeVirtualKeyInput`, `buildVirtualKeyView` (join grant Access + provider/rule names Registry; `provider_missing`), mapping error: `ErrValidation` 422, `ErrConflict` 409, `ErrNotFound`/`ErrRuleNotFound` 404 `not_found`, `ErrProviderNotFound` 404 `provider_not_found`, `ErrUserNotFound` 404 `user_not_found`; invalidasi cache policy Access setelah tulis (Access melakukannya sendiri). `failAccess`/`failRegistry` melengkapi kode.
+- Done when: `go test ./internal/console/ -run 'VirtualKey'` hijau: list pagination; create 201 dengan `api_key` sekali dan hash; create tanpa scope → 422; create model/rule/provider tak ada → 422/404; create name kosong → 422; create expired_at lewat → 422; update full replace grant + revoked → 422; delete idempoten 204 + unknown 404; list/get/update tidak membocorkan plaintext; tanpa sesi 401; grant cascade saat key dihapus.
+- Proof: `go test ./internal/console/ -run 'VirtualKey'`
+- Touches: `internal/console/console.go`, `internal/console/handlers.go`, `internal/console/virtual_keys.go` (baru), `internal/console/virtual_keys_test.go` (baru)
+- Depends on: Z1, Z2 (kode error). Size: L.
+
+### Z4: Wire consumers di `/v1/models` dan `/v1/chat/completions` + `cmd/goga`
+
+- Does: pastikan `cmd/goga/main.go` tidak perlu route baru (sudah `/v1/models` + `/admin/api/*`); `Access.VirtualKeyPolicy` dipakai proxy; `request_log` log row 403/429 melewati `submitLog` (tidak ada perubahan skema log); update `tests/e2e/e2e_test.go` atau harness `.verify/drives/f4-keys.sh` agar key lama tanpa scope tetap 200 dan key scoped diuji; dokumentasikan `GET /v1/models` untuk key scoped.
+- Done when: `go test ./...` hijau; `.verify/drives/f4-keys.sh` dan drive baru `.verify/drives/f8-virtual-keys.sh` (daftar di `.verify/smoke.sh` dan `.verify/features/README.md`) lulus; `./scripts/verify.sh` hijau.
+- Proof: `make verify && ./scripts/verify.sh`
+- Touches: `cmd/goga/main.go` (bila perlu), `test/e2e/e2e_test.go`, `.verify/drives/f4-keys.sh`, `.verify/drives/f8-virtual-keys.sh` (baru), `.verify/smoke.sh`, `.verify/features/f4-keys.md`, `.verify/features/f8-virtual-keys.md` (baru)
+- Depends on: Z2, Z3. Size: M.
+
+### Z5: UI Virtual keys — reusable components (ScopeChecklist, RateLimitRow) + types + format helpers
+
+- Does: `lib/types.ts` tambah `VirtualKeyView`, `VirtualKeysPage`, `VirtualKeyScopeView`, `VirtualKeyLimitsView`, `VirtualKeyScopeInput`, `VirtualKeyLimitsInput`, `IssuedVirtualKey`; `lib/format.ts` tambah `formatScopeSummary`, `formatLimitsSummary`, `maskedKey(prefix)`, `formatExpiry(iso)`, `formatResetPeriod(code)`; `components/ui/scope-checklist.tsx` (daftar provider + model checkbox, indeterminate provider, `Select all models`, counts `aria-live="polite"`, empty copy, max-height 240px scroll); `components/ui/rate-limit-row.tsx` (Input number + Select period 9 pilihan, disabled `—` saat kosong).
+- Done when: `cd internal/console/ui && bun run build` sukses (tsc + vite); komponen tidak di-import halaman lain selain VirtualKeys (Z6).
+- Proof: `cd internal/console/ui && bun run build`
+- Touches: `internal/console/ui/src/lib/types.ts`, `internal/console/ui/src/lib/format.ts`, `internal/console/ui/src/components/ui/scope-checklist.tsx` (baru), `internal/console/ui/src/components/ui/rate-limit-row.tsx` (baru)
+- Depends on: none. Size: M.
+
+### Z6: UI Virtual keys — list, table/cards, pagination, delete
+
+- Does: `VirtualKeys.tsx` dibangun ulang sesuai Straye/spec: hapus daftar users + banner notice; fetch O26 dengan pagination server-side; header `Virtual keys` + caption `N keys · each key sees only the models and rules in its scope` + `Create virtual key`; tabel desktop 7 kolom (Name + KeyRound, Key masked mono `sk-goga-…`, Expires `Never`/date/`In Nd`/badge `Expired`, Scope summary, Rate limits summary, Created at, Update + Ellipsis menu Delete) + stacked cards `<md`; empty/loading/error states per spec; Delete AlertDialog → O30 + toast `Virtual key deleted`; pagination; toast `Virtual key created` / `Virtual key saved`.
+- Done when: `bun run build` sukses; `go test ./internal/console/ -run UI` hijau (label baru ada di bundle; tidak ada lagi "coming from backend" untuk Virtual keys); `./scripts/ui-parity-check.sh` exit 0 (assertion VirtualKeys.tsx ditambahkan).
+- Proof: `cd internal/console/ui && bun run build && cd - && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/pages/VirtualKeys.tsx`, `internal/console/ui_test.go`, `scripts/ui-parity-check.sh`
+- Depends on: Z3, Z5. Size: L.
+
+### Z7: UI Virtual keys — create/edit dialog, scope checklists, rate limits, allowed IPs, secret block
+
+- Does: dialog 560px (`container-dialog`) / sheet full-height <768px: Name, Expired Select (`Never` default, 7/30/90 days, `Custom date…`), Scope section (Providers and models checklist dari `GET /admin/api/providers` + O14 per provider page_size 100, Routing rules checklist dari O19 page_size 100, counts, `Clear`, empty copy), Rate limits 3 baris + helper `0 or empty means unlimited`, Allowed IPs textarea mono 4 baris + validasi per baris `Line N is not a valid IP or CIDR range.`, validasi blocking sesuai spec, submit O27/O29, secret block menggantikan body setelah create (`Virtual key created`, warning, key + Copy → `Copied` 2s, scope reminder, footer `Done`), focus ke Copy.
+- Done when: `bun run build` sukses; `go test ./internal/console/ -run UI` hijau mencakup label spec (`Store this key now. It will not be shown again.`, `Maximum tokens`, `Maximum requests`, `Maximum IPs`, `Reset period`, `Every 5 minutes`, `Every 6 hours`, `Line N is not a valid IP or CIDR range.`, `No providers yet. Add a provider before creating a key.`).
+- Proof: `cd internal/console/ui && bun run build && cd - && go test ./internal/console/ -run UI`
+- Touches: `internal/console/ui/src/pages/VirtualKeys.tsx`, `internal/console/ui_test.go`
+- Depends on: Z6. Size: L.
+
+### Z8: Docs akhir + harness + e2e
+
+- Does: `docs/architecture/ui-system.md` status Virtual keys diperbarui ke implemented; `.verify/features/f4-keys.md` dan `f8-virtual-keys.md`; `scripts/verify.sh`/smoke mencakup drive baru; `tasks/todo.md` diperbarui.
+- Done when: semua command proof exit 0 dan output tercatat di commit message.
+- Proof: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh`
+- Touches: `docs/architecture/ui-system.md`, `.verify/drives/`, `.verify/features/`, `.verify/smoke.sh`, `tasks/todo.md`
+- Depends on: Z4, Z7. Size: M.
+
+**Checkpoint CP-Z (final)** — setelah Z8: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`; update `tasks/todo.md`.
+
+| Unit | Size | Depends on | Proof |
+|---|---|---|---|
+| Z1 Schema v6 + Access virtual keys | L | none | `go test ./internal/platform/ ./internal/access/ && ./scripts/data-check.sh` |
+| Z2 Proxy policy enforcement + scoped `/v1/models` | L | Z1 | `go test ./pkg/openaiapi/ ./internal/proxy/` |
+| Z3 Console CRUD O26–O30 | L | Z1, Z2 | `go test ./internal/console/ -run 'VirtualKey'` |
+| Z4 e2e + harness wiring | M | Z2, Z3 | `make verify && ./scripts/verify.sh` |
+| Z5 UI reusable components + types | M | none | `cd internal/console/ui && bun run build` |
+| Z6 UI list/table/cards/pagination/delete | L | Z3, Z5 | `go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
+| Z7 UI dialog + scope + rate limits + secret | L | Z6 | `go test ./internal/console/ -run UI` |
+| Z8 docs + harness + todos | M | Z4, Z7 | `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` |
+

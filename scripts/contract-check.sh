@@ -63,9 +63,9 @@ for b in "$TMP"/b*.json; do
     has '[.rows[] | has("api_key") or has("secret") or has("authorization")] | any' "$b" \
       && bad "log row block contains secret field"
   fi
-  if has 'has("api_key") and has("api_key_prefix")' "$b"; then
+ 	if has 'has("api_key") and has("api_key_prefix")' "$b"; then
     found_issue=1
-    has '.id and .user_id and .expires_at' "$b" || bad "issued api key response missing id/user_id/expires_at"
+    has 'has("id") and has("user_id") and has("expires_at")' "$b" || bad "issued api key response missing id/user_id/expires_at"
   fi
   if has 'has("base_url") and has("connections") and has("id")' "$b"; then
     found_provider=1

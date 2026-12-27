@@ -26,7 +26,7 @@ var schemaSQL string
 // Keep internal/platform/schema.sql byte-identical to docs/architecture/schema.sql
 // (TestSchemaMatchesDesign); a change there bumps this constant and ships as a
 // new migration step, never as an edit of an applied one.
-const schemaVersion = 5
+const schemaVersion = 6
 
 // SeedAdmin is called once after Open by the composition root: it seeds the
 // admin allowlist row from GOGA_BOOTSTRAP_ADMIN (email only, google_sub NULL).
@@ -150,6 +150,7 @@ func (d *DB) migrate() error {
 		{3, "v3-google-signin", d.migrateV2toV3},
 		{4, "v4-provider-models-weight", d.migrateV3toV4},
 		{5, "v5-routing-rules", d.migrateV4toV5},
+		{6, "v6-virtual-keys", d.migrateV5toV6},
 	}
 	if !hasData {
 		// Empty file: schema.sql already is the current shape; record every
@@ -359,6 +360,80 @@ CREATE TABLE IF NOT EXISTS routing_rule_hops (
 			if _, err := d.Exec(`ALTER TABLE request_log ADD COLUMN ` + col.name + ` ` + col.typ); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+// migrateV5toV6 is ADR-10: api_keys gains name, nullable expires_at, three
+// rate-limit pairs and allowed_ips_json; two grant tables are created. SQLite
+// cannot relax NOT NULL on an existing column, so api_keys is rebuilt
+// (expand/backfill/contract) with foreign_keys off during the swap. Idempotent:
+// a table already shaped v6 is left untouched.
+func (d *DB) migrateV5toV6() error {
+	if _, err := d.Exec(`
+CREATE TABLE IF NOT EXISTS api_key_provider_models (
+  api_key_id        INTEGER NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+  provider_model_id INTEGER NOT NULL,
+  PRIMARY KEY (api_key_id, provider_model_id)
+)`); err != nil {
+		return err
+	}
+	if _, err := d.Exec(`
+CREATE TABLE IF NOT EXISTS api_key_routing_rules (
+  api_key_id INTEGER NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+  rule_id    INTEGER NOT NULL,
+  PRIMARY KEY (api_key_id, rule_id)
+)`); err != nil {
+		return err
+	}
+	var hasAllowed int
+	if err := d.QueryRow(
+		`SELECT COUNT(*) FROM pragma_table_info('api_keys') WHERE name = 'allowed_ips_json'`,
+	).Scan(&hasAllowed); err != nil {
+		return err
+	}
+	if hasAllowed > 0 {
+		return nil
+	}
+	steps := []string{
+		`PRAGMA foreign_keys=OFF`,
+		`BEGIN IMMEDIATE`,
+		`CREATE TABLE api_keys_v6 (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name       TEXT    NOT NULL DEFAULT 'key' CHECK (length(name) BETWEEN 1 AND 64),
+  key_hash   TEXT    NOT NULL UNIQUE,
+  key_prefix TEXT    NOT NULL,
+  status     TEXT    NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked')),
+  expires_at TEXT,
+  revoked_at TEXT,
+  max_tokens          INTEGER CHECK (max_tokens IS NULL OR max_tokens > 0),
+  max_tokens_period   TEXT    CHECK (max_tokens_period IS NULL OR max_tokens_period IN ('1m','5m','15m','30m','1h','6h','1d','7d','30d')),
+  max_requests        INTEGER CHECK (max_requests IS NULL OR max_requests > 0),
+  max_requests_period TEXT    CHECK (max_requests_period IS NULL OR max_requests_period IN ('1m','5m','15m','30m','1h','6h','1d','7d','30d')),
+  max_ips              INTEGER CHECK (max_ips IS NULL OR max_ips > 0),
+  max_ips_period      TEXT    CHECK (max_ips_period IS NULL OR max_ips_period IN ('1m','5m','15m','30m','1h','6h','1d','7d','30d')),
+  allowed_ips_json    TEXT,
+  created_at TEXT    NOT NULL,
+  updated_at TEXT,
+  CHECK ((status = 'active') = (revoked_at IS NULL)),
+  CHECK ((max_tokens IS NULL) = (max_tokens_period IS NULL)),
+  CHECK ((max_requests IS NULL) = (max_requests_period IS NULL)),
+  CHECK ((max_ips IS NULL) = (max_ips_period IS NULL))
+)`,
+		`INSERT INTO api_keys_v6(id, user_id, name, key_hash, key_prefix, status, expires_at, revoked_at, created_at, updated_at)
+		 SELECT id, user_id, substr(key_prefix, 1, 64), key_hash, key_prefix, status, expires_at, revoked_at, created_at, created_at FROM api_keys`,
+		`DROP TABLE api_keys`,
+		`ALTER TABLE api_keys_v6 RENAME TO api_keys`,
+		`COMMIT`,
+		`PRAGMA foreign_keys=ON`,
+	}
+	for _, s := range steps {
+		if _, err := d.Exec(s); err != nil {
+			_, _ = d.Exec(`ROLLBACK`)
+			_, _ = d.Exec(`PRAGMA foreign_keys=ON`)
+			return err
 		}
 	}
 	return nil

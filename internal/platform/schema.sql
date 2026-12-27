@@ -1,8 +1,8 @@
--- Goga schema v5 — 2026-12-27 (ADR-9: routing_rules, routing_rule_hops; tambahan dari v4 ADR-8).
+-- Goga schema v6 — 2026-12-27 (ADR-10: virtual keys = api_keys diperluas + grant scope; tambahan dari v5 ADR-9).
 -- Sumber kebenaran bentuk: docs/architecture/data.md.
--- Owner: Access = users, api_keys, admins; Provider Registry = providers, connections, provider_models,
--- routing_rules, routing_rule_hops; Usage Log = request_log. platform membaca tabel
--- schema_migrations; tidak ada yang lain menulisnya.
+-- Owner: Access = users, api_keys, api_key_provider_models, api_key_routing_rules, admins;
+-- Provider Registry = providers, connections, provider_models, routing_rules, routing_rule_hops;
+-- Usage Log = request_log. platform membaca tabel schema_migrations; tidak ada yang lain menulisnya.
 -- Semua timestamp TEXT RFC3339 UTC berakhiran 'Z' (millisecond untuk started_at).
 -- platform memasang: journal_mode=WAL, busy_timeout=5000, foreign_keys=ON, synchronous=NORMAL.
 
@@ -33,16 +33,47 @@ CREATE TABLE IF NOT EXISTS admins (
   updated_at TEXT    NOT NULL
 );
 
+-- Virtual key (ADR-10) = api_keys yang diperluas: name, expires_at nullable (NULL = Never),
+-- tiga rate limit + reset period (NULL = unlimited; CHECK pasangan limit/period), dan allowed_ips_json.
+-- Grants ada di api_key_provider_models / api_key_routing_rules di bawah; key tanpa grant = legacy unrestricted.
 CREATE TABLE IF NOT EXISTS api_keys (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name       TEXT    NOT NULL DEFAULT 'key' CHECK (length(name) BETWEEN 1 AND 64), -- nama virtual key; v6 backfill dari key_prefix
   key_hash   TEXT    NOT NULL UNIQUE,             -- hex sha-256 raw key; plaintext tidak pernah disimpan
   key_prefix TEXT    NOT NULL,                    -- 12 karakter pertama, untuk tampilan console
   status     TEXT    NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked')),
-  expires_at TEXT    NOT NULL,                    -- berlaku divalidasi saat request, bukan saat insert
+  expires_at TEXT,                                -- NULL = Never (ADR-10); selain itu RFC3339 UTC
   revoked_at TEXT,                                -- NULL: belum revoked
+  max_tokens          INTEGER CHECK (max_tokens IS NULL OR max_tokens > 0),
+  max_tokens_period   TEXT    CHECK (max_tokens_period IS NULL OR max_tokens_period IN ('1m','5m','15m','30m','1h','6h','1d','7d','30d')),
+  max_requests        INTEGER CHECK (max_requests IS NULL OR max_requests > 0),
+  max_requests_period TEXT    CHECK (max_requests_period IS NULL OR max_requests_period IN ('1m','5m','15m','30m','1h','6h','1d','7d','30d')),
+  max_ips              INTEGER CHECK (max_ips IS NULL OR max_ips > 0),
+  max_ips_period      TEXT    CHECK (max_ips_period IS NULL OR max_ips_period IN ('1m','5m','15m','30m','1h','6h','1d','7d','30d')),
+  allowed_ips_json    TEXT,                       -- NULL = semua IP; array JSON string IP/CIDR
   created_at TEXT    NOT NULL,
-  CHECK ((status = 'active') = (revoked_at IS NULL))  -- active <=> belum revoked (dua arah), data.md
+  updated_at TEXT,                                  -- NULL = belum pernah diubah sejak dibuat; backfill v6 = created_at (ADR-10)
+  CHECK ((status = 'active') = (revoked_at IS NULL)),  -- active <=> belum revoked (dua arah), data.md
+  CHECK ((max_tokens IS NULL) = (max_tokens_period IS NULL)),    -- limit tanpa period tidak representable
+  CHECK ((max_requests IS NULL) = (max_requests_period IS NULL)),
+  CHECK ((max_ips IS NULL) = (max_ips_period IS NULL))
+);
+
+-- Grant scope virtual key ke provider model (ADR-10). provider_model_id tanpa FK ke
+-- provider_models (milik Registry) agar hapus provider/model tidak menyentuh tabel Access;
+-- grant yatim dianggap tidak ada saat resolusi. Divalidasi Console saat tulis.
+CREATE TABLE IF NOT EXISTS api_key_provider_models (
+  api_key_id        INTEGER NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+  provider_model_id INTEGER NOT NULL,
+  PRIMARY KEY (api_key_id, provider_model_id)
+);
+
+-- Grant scope virtual key ke routing rule (ADR-10). rule_id tanpa FK ke routing_rules (milik Registry).
+CREATE TABLE IF NOT EXISTS api_key_routing_rules (
+  api_key_id INTEGER NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+  rule_id    INTEGER NOT NULL,
+  PRIMARY KEY (api_key_id, rule_id)
 );
 
 CREATE TABLE IF NOT EXISTS providers (

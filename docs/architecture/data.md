@@ -1,6 +1,8 @@
 # Data — Goga
 
-Skema: [schema.sql](schema.sql) (v5, 2026-12-27 — [ADR-9](decisions/ADR-9-routing-rules.md), di atas v4 [ADR-8](decisions/ADR-8-provider-models-weight-probe.md) dan v3 [ADR-7](decisions/ADR-7-google-signin-only.md)). Kontrak bentuk: [contracts.md](contracts.md). Semua keputusan di file ini mengikuti constraint stack (SQLite tunggal, tanpa service lain).
+Skema: [schema.sql](schema.sql) (v6, 2026-12-27 — [ADR-10](decisions/ADR-10-virtual-keys.md), di atas v5 [ADR-9](decisions/ADR-9-routing-rules.md), v4 [ADR-8](decisions/ADR-8-provider-models-weight-probe.md) dan v3 [ADR-7](decisions/ADR-7-google-signin-only.md)). Kontrak bentuk: [contracts.md](contracts.md). Semua keputusan di file ini mengikuti constraint stack (SQLite tunggal, tanpa service lain).
+
+Perubahan v5 → v6 (ADR-10): `api_keys` mendapat `name` (DEFAULT `'key'`, 1..64), `expires_at` menjadi **nullable** (NULL = `Never`), tiga pasang kolom rate limit (`max_tokens`/`max_tokens_period`, `max_requests`/`max_requests_period`, `max_ips`/`max_ips_period`, periode ∈ 9 nilai, limit > 0, pasangan limit/period harus sama-sama NULL atau terisi), `allowed_ips_json` (NULL = semua IP), dan `updated_at`; dua tabel grant baru `api_key_provider_models(api_key_id → api_keys ON DELETE CASCADE, provider_model_id)` dan `api_key_routing_rules(api_key_id → api_keys ON DELETE CASCADE, rule_id)` tanpa FK ke tabel Registry (sengaja). Tabel lain tidak berubah.
 
 Perubahan v4 → v5 (ADR-9): tabel baru `routing_rules` (alias client-facing `identifier` unik NOCASE, lowercase, 1..48) dan `routing_rule_hops` (hop target posisi 0 + fallback posisi 1..N, PK `(rule_id, position)`, FK `rule_id` cascade, `provider_id` tanpa FK). `request_log` mendapat dua kolom nullable: `routing_rule_id` (NULL = tanpa rule) dan `resolved_model` (NULL = tidak ada hop yang menjawab). Tabel lain tidak berubah.
 
@@ -14,7 +16,7 @@ Perubahan v2 → v3 (ADR-7): `admins` menjadi allowlist Google-only — hanya `i
 |---|---|---|
 | `users` | Access | Admin Console (via API Access) |
 | `admins` | Access | — |
-| `api_keys` | Access | Usage Log (FK cascade baca-saja via join, tidak pernah menulis) |
+| `api_keys`, `api_key_provider_models`, `api_key_routing_rules` | Access | Usage Log (FK cascade baca-saja via join, tidak pernah menulis); Proxy membaca policy lewat API Access (`VirtualKeyPolicy`), tidak pernah menulis |
 | `providers`, `connections`, `provider_models`, `routing_rules`, `routing_rule_hops` | Provider Registry | Proxy (Snapshot in-mem untuk providers/connections/routing rules), Admin Console (via API Registry) |
 | `request_log` | Usage Log | Admin Console (query read), Proxy tidak pernah membaca log |
 | `schema_migrations` | platform (satu-satunya penulis, saat startup) | semua (baca versi) |
@@ -27,7 +29,9 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 |---|---|---|
 | `users` | `id` PK autoincrement, `email` unique lowercase | `name` NULL = belum diisi admin (v2: tanpa kolom IdP — user murni pendataan customer, ADR-6) |
 | `admins` | `email` unique lowercase, `google_sub` unique opsional | `google_sub` NULL = admin allowlisted (lewat seed `GOGA_BOOTSTRAP_ADMIN`) yang belum pernah login Google; terisi saat login Google pertama sukses dan tidak berubah setelahnya (ADR-7) |
-| `api_keys` | `key_hash` unique (hex sha-256), `key_prefix`, `status('active'\|'revoked')`, `expires_at` | `revoked_at` NULL = belum dicabut; CHECK: `status='active'` ⇒ `revoked_at` NULL |
+| `api_keys` | `key_hash` unique (hex sha-256), `key_prefix`, `name` (1..64, default `'key'`), `status('active'\|'revoked')`, `expires_at`, `max_tokens`/`max_tokens_period`, `max_requests`/`max_requests_period`, `max_ips`/`max_ips_period`, `allowed_ips_json` | `expires_at` NULL = `Never` (ADR-10; selain itu waktu habis); `revoked_at` NULL = belum dicabut; `max_*` NULL = unlimited, non-NULL > 0 dan period terisi salah satu dari `1m,5m,15m,30m,1h,6h,1d,7d,30d`; `allowed_ips_json` NULL = semua IP; CHECK: `status='active'` ⇔ `revoked_at` NULL, `(max_x IS NULL) = (max_x_period IS NULL)` |
+| `api_key_provider_models` | `api_key_id` FK cascade, `provider_model_id` (tanpa FK) | grant scope per provider model; `provider_model_id` yatim = grant tidak berlaku saat resolusi (hapus provider/model tidak menyentuh Access) |
+| `api_key_routing_rules` | `api_key_id` FK cascade, `rule_id` (tanpa FK) | grant scope per routing rule; `rule_id` yatim = grant tidak berlaku saat resolusi |
 | `providers` | `name` unique NOCASE, `base_url` (https atau localhost http) | — |
 | `connections` | `provider_id` FK, `secret_enc` (AES-256-GCM), `secret_fingerprint` unique per provider, `weight` 1..100 default 10 | — (`weight` NOT NULL; default 10 diisi saat insert bila klien tidak mengirim) |
 | `provider_models` | `provider_id` FK cascade, `model` (unique per provider, NOCASE, 1..200), `context_tokens`, `input_cost_usd`, `output_cost_usd`, `cache_read_usd`, `cache_write_usd` | `context_tokens` NULL = `-` (tidak diketahui); `*_usd` NULL = `-` (tidak diisi); `0` adalah nilai nyata (gratis/mis. cache write gratis). Biaya dalam micro-USD per 1M token (integer; 1 USD = 1.000.000 micro-USD) agar tidak ada float untuk uang |
@@ -64,6 +68,10 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 | Biaya model tersimpan sebagai integer micro-USD, bukan teks/float | DB (kolom INTEGER) + kode Registry (parse desimal tanpa float) | data-check: nilai 2500000 dibaca kembali 2500000; negatif ditolak CHECK |
 | `provider_models` ikut terhapus saat provider dihapus | DB (FK `ON DELETE CASCADE`) | data-check: hapus provider → 0 baris model tersisa |
 | `routing_rules.identifier` unik global case-insensitive, lowercase, 1..48, non-kosong | DB (UNIQUE + COLLATE NOCASE + CHECK length/lower) + kode Registry (regex `^[a-z0-9][a-z0-9.-]{0,47}$`) | data-check: duplikat `FAST-CHAT`, uppercase `Fast-Chat`, dan string kosong ditolak; test registry 422 untuk format salah |
+| Rate limit virtual key selalu pasangan lengkap dan valid: `max_* > 0`, period salah satu dari 9 nilai, limit tanpa period tidak mungkin | DB (CHECK `max_x IS NULL OR max_x > 0`, CHECK `max_x_period IN (…)`, CHECK `(max_x IS NULL) = (max_x_period IS NULL)`) + kode Access | data-check negatif: limit 0 ditolak, period `'2m'` ditolak, limit tanpa period ditolak, period tanpa limit ditolak; test access 422 |
+| `expires_at` virtual key boleh NULL (`Never`); `status='active'` tetap ⇔ belum revoked | DB (kolom nullable) + kode Access (`ValidateAPIKey` hanya cek expiry bila `expires_at` non-NULL) | data-check: insert `expires_at NULL` diterima; test access: key tanpa expiry valid; key revoked tetap 401 |
+| Grant scope ikut terhapus saat virtual key dihapus; hapus provider/model/rule tidak menyentuh grant tables | DB (FK `api_key_id ON DELETE CASCADE`; tanpa FK ke `provider_models`/`routing_rules`) | data-check: hapus key → 0 grant tersisa; insert grant dengan `provider_model_id`/`rule_id` yang tidak ada diterima |
+| Validasi target grant dilakukan saat tulis (Console memanggil Registry): provider/model/rule yang tidak ada ditolak | kode Console (O27/O29) + Access menyimpan grant apa adanya | test console: grant ke provider/model/rule tak ada → 404/422 |
 | Satu rule punya tepat satu target (position 0) dan fallback berurutan (1..N); tidak ada posisi negatif/duplikat | DB (PK `(rule_id, position)`, CHECK `position >= 0`) + kode Registry (selalu insert pos 0..N dalam satu transaksi) | data-check: duplikat `(rule_id, position)` dan position -1 ditolak; test registry: jumlah hop = 1 + jumlah fallback dan tersimpan urut |
 | Menghapus routing rule menghapus semua hop-nya | DB (FK `rule_id ON DELETE CASCADE`) | data-check: hapus rule → 0 hop tersisa |
 | Menghapus provider tidak menghapus routing rule; hop yang provider/modelnya hilang dianggap gagal saat resolusi | tidak ada FK di `provider_id` (disengaja) + kode proxy/registry | data-check: insert hop dengan `provider_id` yang tidak ada diterima; test proxy: rule dengan target provider terhapus jatuh ke fallback |
@@ -80,6 +88,20 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 - **Read-your-writes untuk cache Registry**: generation bump saat `Invalidate()`; reload single-flight; bila reload gagal, proxy memakai snapshot sebelumnya. Staleness terburuk = 1 request, dan nilainya adalah snapshot valid terakhir, bukan data kosong.
 - **Eventual, stated lag ≤ 250 ms** untuk `request_log`: antrean batch flush tiap 250 ms; konsekuensi user-visible: log permintaan yang baru selesai bisa belum terlihat di console maksimal 250 ms; crash dapat kehilangan baris log beberapa ratus ms terakhir (diterima di quality-attributes rank 2; response client tidak pernah ikut hilang).
 - Lag punya bound dan reconciler: flush timer + fallback insert sinkron saat antrean penuh; tidak ada jalur "eventual tanpa batas".
+
+## Migration v5 → v6 (ADR-10)
+
+Perluasan `api_keys` + dua tabel grant baru. `platform.Open` menyalin DB ke `goga.db.bak-6` sebelum langkah pertama bila versi 6 belum tercatat, lalu menjalankan langkah ini (idempoten). SQLite tidak mengubah nullability kolom yang sudah ada lewat `ALTER COLUMN`, jadi `api_keys` dibangun ulang dengan pola expand/contract di dalam satu transaksi (foreign_keys OFF selama swap, sama seperti migrasi v1→v2):
+
+| Step | Ships alone | What it does | Verified by | Rollback |
+|---|---|---|---|---|
+| 1 expand | ya | `CREATE TABLE api_keys_v6` dengan bentuk `schema.sql` v6 (`name` DEFAULT `'key'`, `expires_at` nullable, 6 kolom limit/period + 3 CHECK pasangan, `allowed_ips_json`, `updated_at`) | tabel ada | `DROP TABLE api_keys_v6` |
+| 2 backfill | ya | `INSERT INTO api_keys_v6(id, user_id, name, key_hash, key_prefix, status, expires_at, revoked_at, created_at, updated_at) SELECT id, user_id, substr(key_prefix,1,64), key_hash, key_prefix, status, expires_at, revoked_at, created_at, created_at FROM api_keys` — id/prefix/hash/status/expiry dipertahankan, `name` diisi dari `key_prefix` | `COUNT(api_keys_v6)` = `COUNT(api_keys)` lama; setiap `key_hash` lama ada | idempoten / abaikan |
+| 3 contract | ya | `PRAGMA foreign_keys=OFF; DROP TABLE api_keys; ALTER TABLE api_keys_v6 RENAME TO api_keys; PRAGMA foreign_keys=ON`; FK `request_log.api_key_id`/`user_id` sudah merujuk nama `api_keys` dan validasi ulang dengan `PRAGMA foreign_key_check` = 0 baris | `PRAGMA table_info(api_keys)` = 14 kolom v6; `PRAGMA foreign_key_check` kosong; `schema_migrations` v6 = 1 | restore `goga.db.bak-6` |
+| 4 expand grants | ya | `CREATE TABLE IF NOT EXISTS api_key_provider_models (...)`, `api_key_routing_rules (...)` sesuai `schema.sql` | `sqlite_master` punya kedua tabel | `DROP TABLE` atau restore `.bak-6` |
+| 5 record | ya | `schema_migrations` versi 6 dicatat (`v6-virtual-keys`) | `SELECT COUNT(*) FROM schema_migrations WHERE version = 6` = 1 | hapus row versi 6 (lalu ulangi) atau restore `.bak-6` |
+
+Karena langkah 1–4 hanya menambah/mengganti bentuk dengan backfill langsung, tidak ada dual write. Rehearsal: `scripts/data-check.sh` menerapkan skema v6, menegakkan constraint virtual key (limit 0 ditolak, period `'2m'` ditolak, limit tanpa period ditolak, period tanpa limit ditolak, `expires_at` NULL diterima, grant cascade saat key dihapus, grant yatim diterima), dan `internal/platform/platform_test.go` `TestMigrateV5toV6` mengulang migrasi v5→v6 lewat `platform.Open` + backup `.bak-6` dengan baris `api_keys` lama dipertahankan.
 
 ## Migration v4 → v5 (ADR-9)
 
