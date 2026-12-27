@@ -420,3 +420,35 @@ func TestVirtualKeyRateLimitWindowReset(t *testing.T) {
 		t.Fatal("request after window reset rejected")
 	}
 }
+
+// Rate limiter state must not be retained forever for keys that stopped
+// sending traffic: entries idle for more than the longest window (30d) are
+// evicted when the next request is evaluated.
+func TestRateLimiterEvictsIdleKeys(t *testing.T) {
+	rl := newRateLimiter()
+	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	rl.now = func() time.Time { return now }
+	lim := access.VirtualKeyLimitsView{MaxRequests: new(int64(5)), MaxRequestsPeriod: new("1m")}
+
+	for id := int64(1); id <= 3; id++ {
+		if !rl.take(id, "203.0.113.1", lim) {
+			t.Fatalf("key %d first request rejected", id)
+		}
+	}
+	if len(rl.windows) != 3 {
+		t.Fatalf("windows = %d, want 3", len(rl.windows))
+	}
+
+	now = now.Add(31 * 24 * time.Hour)
+	if !rl.take(4, "203.0.113.1", lim) {
+		t.Fatal("key 4 first request rejected")
+	}
+	for id := int64(1); id <= 3; id++ {
+		if _, ok := rl.windows[id]; ok {
+			t.Errorf("idle key %d still retained after 31 days", id)
+		}
+	}
+	if _, ok := rl.windows[4]; !ok {
+		t.Fatal("active key 4 missing from windows")
+	}
+}

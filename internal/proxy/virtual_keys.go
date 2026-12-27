@@ -55,7 +55,13 @@ func windowStart(now time.Time, period time.Duration) int64 {
 	return now.UnixNano() / int64(period)
 }
 
+// rateLimiterIdleTTL is the longest rate-limit window (30d): an entry not
+// touched for longer than this can no longer affect any window and is dropped
+// on the next take.
+const rateLimiterIdleTTL = 30 * 24 * time.Hour
+
 type limitWindow struct {
+	lastUsed  time.Time
 	reqBucket int64
 	requests  int64
 	ipsBucket int64
@@ -74,6 +80,16 @@ func newRateLimiter() *rateLimiter {
 	return &rateLimiter{windows: make(map[int64]*limitWindow), now: time.Now}
 }
 
+// pruneLocked drops entries idle for longer than rateLimiterIdleTTL. Caller
+// holds rl.mu.
+func (rl *rateLimiter) pruneLocked(now time.Time) {
+	for id, w := range rl.windows {
+		if now.Sub(w.lastUsed) > rateLimiterIdleTTL {
+			delete(rl.windows, id)
+		}
+	}
+}
+
 // take evaluates the three limits for one incoming request and reserves the
 // request + peer IP when allowed. Token spend is added later by addTokens once
 // the provider reports usage (the in-flight request is never cut).
@@ -84,6 +100,7 @@ func (rl *rateLimiter) take(keyID int64, ip string, lim access.VirtualKeyLimitsV
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	now := rl.now()
+	rl.pruneLocked(now)
 	w := rl.windows[keyID]
 	if w == nil {
 		w = &limitWindow{ips: make(map[string]struct{})}
@@ -92,6 +109,7 @@ func (rl *rateLimiter) take(keyID int64, ip string, lim access.VirtualKeyLimitsV
 	if w.ips == nil {
 		w.ips = make(map[string]struct{})
 	}
+	w.lastUsed = now
 	if lim.MaxRequests != nil {
 		b := windowStart(now, periodDuration(*lim.MaxRequestsPeriod))
 		if w.reqBucket != b || w.requests == 0 {
@@ -128,6 +146,7 @@ func (rl *rateLimiter) take(keyID int64, ip string, lim access.VirtualKeyLimitsV
 	if lim.MaxIPs != nil {
 		w.ips[ip] = struct{}{}
 	}
+	w.lastUsed = now
 	return true
 }
 
@@ -149,6 +168,7 @@ func (rl *rateLimiter) addTokens(keyID int64, lim access.VirtualKeyLimitsView, t
 		w.tokBucket, w.tokens = b, 0
 	}
 	w.tokens += int64(tokens)
+	w.lastUsed = now
 }
 
 // ipAllowed checks the peer socket IP against the policy's allowed IP/CIDR
