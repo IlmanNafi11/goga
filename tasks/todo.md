@@ -119,7 +119,7 @@ Checklist dari `plan.md §Routing v8`. Unit maju hanya bila proof command exit 0
 - [x] A3 — Proxy/Access: hapus jalur scope `ModelPairs` mati (temuan 1.3) (S, none)
 - [x] A4 — Console: pesan error validasi tanpa prefix sentinel internal (temuan 1.4) (S, none)
 - [x] A5 — UI/Console: email admin di menu akun via `/admin/api/me` (temuan 1.5) (S, none)
-- [ ] A6 — Proxy: eviction state rate limiter per key (temuan 2.1) (S, none)
+- [x] A6 — Proxy: eviction state rate limiter per key (temuan 2.1) (S, none)
 - [ ] A7 — Proxy/Registry: prune `failover.weights` dan `probeWeights` (temuan 2.2) (S, none)
 - [ ] A8 — Proxy/UI/Access: idle timer stream, trim cursors, batas cache policy (temuan 2.3, 2.4, 2.5) (M, none)
 - [ ] A9 — Registry: `ListProviders` dua query JOIN (temuan 3.1) (S, none)
