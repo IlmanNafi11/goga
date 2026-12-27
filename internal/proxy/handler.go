@@ -175,9 +175,10 @@ func (p *Proxy) Handler() fiber.Handler {
 			p.submitLog(st)
 			return writeError(c, st.id, code, msg)
 		}
+		rules, _ := p.registry.RoutingSnapshot()
 		if st.policy.Scope.Restricted {
 			refs := p.registry.ProviderModelRefs()
-			allowed, matchedRule, providers := p.scopeDecision(st.policy, st.model, refs)
+			allowed, matchedRule, providers := p.scopeDecision(st.policy, st.model, refs, rules)
 			if !allowed {
 				st.status, st.errCode = 403, string(openaiapi.CodeModelNotAllowed)
 				p.submitLog(st)
@@ -190,7 +191,7 @@ func (p *Proxy) Handler() fiber.Handler {
 		}
 
 		conns, _ := p.registry.Snapshot()
-		candidates := p.candidates(st, conns)
+		candidates := p.candidates(st, conns, rules)
 		if len(candidates) == 0 {
 			st.status, st.errCode = 503, string(openaiapi.CodeNoProviderConfigured)
 			p.submitLog(st)
@@ -221,8 +222,7 @@ type candidate struct {
 // candidates, so the proxy naturally moves to the next hop. When no rule
 // matches, every enabled connection is a candidate with no model rewrite
 // (current behaviour unchanged).
-func (p *Proxy) candidates(st *requestState, conns []registry.Connection) []candidate {
-	rules, _ := p.registry.RoutingSnapshot()
+func (p *Proxy) candidates(st *requestState, conns []registry.Connection, rules []registry.RoutingRule) []candidate {
 	want := strings.ToLower(strings.TrimSpace(st.model))
 	for _, rule := range rules {
 		if strings.ToLower(rule.Identifier) != want {
@@ -305,7 +305,8 @@ func (p *Proxy) ModelsHandler() fiber.Handler {
 		}
 		var ids []string
 		if pol.Scope.Restricted {
-			ids = p.scopedModelIDs(pol, p.registry.ProviderModelRefs())
+			rules, _ := p.registry.RoutingSnapshot()
+			ids = p.scopedModelIDs(pol, p.registry.ProviderModelRefs(), rules)
 		} else {
 			ids, err = p.registry.ListAvailableModels()
 			if err != nil {
