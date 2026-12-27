@@ -76,5 +76,6 @@ revoked key stays listed with status `revoked` and no plaintext.
 - `expires_at` must be in the future or the issue is refused.
 - The backend's `status` column is only `active`/`revoked`; "Expired" is
   computed client-side from `expires_at` in the console.
-- The UI's scope/rate-limit/allowed-IP fields are disabled coming-from-backend
-  placeholders (ADR-8); the real API surface is exactly the routes above.
+- The legacy O5/O6 user-key path is kept (F4); scoped virtual keys with
+  scope/rate limits/allowed IPs are driven separately by F8
+  (`.verify/drives/f8-virtual-keys.sh`, ADR-10) through `/admin/api/virtual-keys`.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -94,6 +95,15 @@ func newEnv(t *testing.T, opts ...Option) *testEnv {
 	env := &testEnv{t: t, db: db, access: acc, registry: reg, usagelog: ul, userID: u.ID, rawKey: issued.APIKey}
 	env.proxy = New(acc, reg, ul, opts...)
 	env.app = fiber.New()
+	// The in-memory test connection always reports peer 0.0.0.0; tests that
+	// exercise the allowed-IPs policy pass the intended socket peer via this
+	// header, mirroring a real TCP connection from that address.
+	env.app.Use(func(c fiber.Ctx) error {
+		if ip := c.Get("X-Test-Remote-IP"); ip != "" {
+			c.RequestCtx().SetRemoteAddr(&net.TCPAddr{IP: net.ParseIP(ip), Port: 12345})
+		}
+		return c.Next()
+	})
 	env.app.All("/v1/chat/completions", env.proxy.Handler())
 	env.app.All("/v1/models", env.proxy.ModelsHandler())
 	env.app.All("/*", env.proxy.Handler())

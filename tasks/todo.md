@@ -79,3 +79,18 @@ Checklist dari [plan.md §Routing v5](plan.md) dan ADR-9. Unit maju hanya bila p
 ^- [x] Y7 — UI create/edit dialog + combobox + drag reorder + validation (L, Y6)
 ^- [x] Y8 — e2e + harness + docs final (M, Y5, Y7)
 ^- [x] **CP-Y** — final gate: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`
+
+## v6 — Virtual keys: halaman lengkap + domain backend + UI System parity ([plan.md §Routing v6](plan.md))
+
+Checklist dari [plan.md §Routing v6](plan.md) dan ADR-10. Unit maju hanya bila proof command exit 0; satu unit = satu commit.
+
+- [x] D-V6-0 ADR-10 + schema v6 + contracts O26–O31 + data-check + domain/building-blocks/fitness + flow-virtual-key-request.svg + ui-system Virtual keys (design)
+- [x] Z1 — schema v6 + migrasi v5→v6 + Access virtual key entity (L, none)
+- [x] Z2 — proxy policy enforcement (allowed IP, rate limit, scope) + `/v1/models` ter-scope (L, Z1)
+- [x] Z3 — console CRUD O26–O30 virtual keys (L, Z1, Z2)
+- [x] Z4 — e2e + harness wiring (M, Z2, Z3)
+- [x] Z5 — UI reusable ScopeChecklist + RateLimitRow + types/format (M, none)
+- [x] Z6 — UI list/table/cards/pagination/delete (L, Z3, Z5)
+- [x] Z7 — UI create/edit dialog + scope + rate limits + secret block (L, Z6)
+- [x] Z8 — docs + harness + todos final (M, Z4, Z7)
+- [x] **CP-Z** — final gate: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`

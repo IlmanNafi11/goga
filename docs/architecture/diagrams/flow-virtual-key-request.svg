@@ -1,0 +1,180 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1220" height="1090" viewBox="0 0 1220 1090" font-family="Helvetica, Arial, sans-serif">
+  <title>Flow for enforcing a virtual key on a client request</title>
+  <desc>Fifteen steps. A client sends POST /v1/chat/completions (or GET /v1/models) with Bearer sk-goga-&lt;virtual key&gt;. The proxy authenticates the key (Access O2), then loads the key's policy (allowed IPs, three rate limits, scope grants). It rejects a peer IP outside the allowlist (403 ip_not_allowed), a key over max_requests / max_ips / max_tokens (429 rate_limited), and a restricted key asking for a model or rule identifier it was not granted (403 model_not_allowed), each with one request_log row and no upstream attempt. An unrestricted legacy key (no grants) and a granted restricted key both build candidates from enabled weighted connections (rule hops for a granted rule identifier, granted provider models otherwise), forward to the provider with maxAttempts=3 failover, and write one log row with the answer or 502 provider_unavailable.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#334155"/>
+    </marker>
+  </defs>
+
+  <g class="step" data-step="1" id="s1">
+    <rect x="440" y="20" width="340" height="64" rx="6" fill="#dbeafe" stroke="#334155" stroke-width="2"/>
+    <text x="610" y="46" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">1. Client sends request</text>
+    <text x="610" y="64" font-size="11" text-anchor="middle" fill="#475569">Bearer sk-goga-… · POST /v1/chat/completions</text>
+  </g>
+
+  <g class="step decision" data-step="2" id="s2">
+    <rect x="440" y="120" width="340" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="610" y="146" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">2. API key valid? (O2)</text>
+    <text x="610" y="164" font-size="11" text-anchor="middle" fill="#475569">hash lookup · active user · not revoked · not expired</text>
+  </g>
+
+  <g class="step decision" data-step="3" id="s3">
+    <rect x="440" y="220" width="340" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="610" y="246" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">3. Peer IP allowed?</text>
+    <text x="610" y="264" font-size="11" text-anchor="middle" fill="#475569">allowed IPs empty or c.IP() inside a CIDR · XFF ignored</text>
+  </g>
+
+  <g class="step decision" data-step="4" id="s4">
+    <rect x="440" y="320" width="340" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="610" y="346" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">4. Rate limits within window?</text>
+    <text x="610" y="364" font-size="11" text-anchor="middle" fill="#475569">max_requests · max_ips (distinct) · max_tokens (in-mem)</text>
+  </g>
+
+  <g class="step decision" data-step="5" id="s5">
+    <rect x="440" y="420" width="340" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="610" y="446" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">5. Scope restricted?</text>
+    <text x="610" y="464" font-size="11" text-anchor="middle" fill="#475569">any grant in api_key_provider_models / _routing_rules</text>
+  </g>
+
+  <g class="step decision" data-step="6" id="s6">
+    <rect x="440" y="520" width="340" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="610" y="546" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">6. model granted?</text>
+    <text x="610" y="564" font-size="11" text-anchor="middle" fill="#475569">granted rule identifier OR granted (provider_id, model)</text>
+  </g>
+
+  <g class="step" data-step="7" id="s7">
+    <rect x="440" y="620" width="340" height="64" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="610" y="646" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">7. Build candidate list</text>
+    <text x="610" y="664" font-size="11" text-anchor="middle" fill="#475569">rule hops (granted rule) or granted provider models · weighted</text>
+  </g>
+
+  <g class="step decision" data-step="8" id="s8">
+    <rect x="440" y="720" width="340" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="610" y="746" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">8. Provider answered 200?</text>
+    <text x="610" y="764" font-size="11" text-anchor="middle" fill="#475569">retryable error (401/429/5xx/timeout) &amp; attempts &lt; 3 (O1)</text>
+  </g>
+
+  <g class="step" data-step="9" id="s9">
+    <rect x="60" y="420" width="300" height="64" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="210" y="446" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">9. Legacy unrestricted path</text>
+    <text x="210" y="464" font-size="11" text-anchor="middle" fill="#475569">no grants · all enabled connections · model verbatim</text>
+  </g>
+
+  <g class="step" data-step="10" data-terminal="true" id="s10">
+    <rect x="820" y="620" width="360" height="64" rx="6" fill="#dcfce7" stroke="#334155" stroke-width="2"/>
+    <text x="1000" y="646" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">10. Relay response + write log row</text>
+    <text x="1000" y="664" font-size="11" text-anchor="middle" fill="#475569">status 200 · token counter updated after completion</text>
+  </g>
+
+  <g class="step" data-step="11" data-terminal="true" id="s11">
+    <rect x="30" y="120" width="310" height="64" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="185" y="146" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">11. 401 invalid_api_key / expired</text>
+    <text x="185" y="164" font-size="11" text-anchor="middle" fill="#475569">no log row (key not valid)</text>
+  </g>
+
+  <g class="step" data-step="12" data-terminal="true" id="s12">
+    <rect x="820" y="220" width="360" height="64" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="1000" y="246" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">12. 403 ip_not_allowed + log row</text>
+    <text x="1000" y="264" font-size="11" text-anchor="middle" fill="#475569">no upstream attempt</text>
+  </g>
+
+  <g class="step" data-step="13" data-terminal="true" id="s13">
+    <rect x="820" y="320" width="360" height="64" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="1000" y="346" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">13. 429 rate_limited + log row</text>
+    <text x="1000" y="364" font-size="11" text-anchor="middle" fill="#475569">max tokens / requests / IPs exceeded in window</text>
+  </g>
+
+  <g class="step" data-step="14" data-terminal="true" id="s14">
+    <rect x="820" y="520" width="360" height="64" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="1000" y="546" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">14. 403 model_not_allowed + log row</text>
+    <text x="1000" y="564" font-size="11" text-anchor="middle" fill="#475569">model/rule not in the key's scope</text>
+  </g>
+
+  <g class="step" data-step="15" data-terminal="true" id="s15">
+    <rect x="820" y="720" width="360" height="64" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="1000" y="746" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">15. 502 provider_unavailable + log row</text>
+    <text x="1000" y="764" font-size="11" text-anchor="middle" fill="#475569">attempts exhausted · resolved_model NULL</text>
+  </g>
+
+  <g class="edge" id="f1-2" data-from="1" data-to="2">
+    <title>authenticate</title>
+    <line x1="610" y1="84" x2="610" y2="118" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="620" y="104" font-size="11" fill="#334155">authenticate</text>
+  </g>
+  <g class="edge" id="f2-11" data-from="2" data-to="11">
+    <title>invalid or expired</title>
+    <line x1="440" y1="152" x2="342" y2="152" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="346" y="144" font-size="11" fill="#334155">invalid or expired</text>
+  </g>
+  <g class="edge" id="f2-3" data-from="2" data-to="3">
+    <title>valid key</title>
+    <line x1="610" y1="184" x2="610" y2="218" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="620" y="204" font-size="11" fill="#334155">valid key</text>
+  </g>
+  <g class="edge" id="f3-12" data-from="3" data-to="12">
+    <title>IP not in allowlist</title>
+    <line x1="780" y1="252" x2="818" y2="252" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="786" y="244" font-size="11" fill="#334155">IP not in allowlist</text>
+  </g>
+  <g class="edge" id="f3-4" data-from="3" data-to="4">
+    <title>allowed / empty</title>
+    <line x1="610" y1="284" x2="610" y2="318" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="620" y="304" font-size="11" fill="#334155">allowed / empty</text>
+  </g>
+  <g class="edge" id="f4-13" data-from="4" data-to="13">
+    <title>limit exceeded</title>
+    <line x1="780" y1="352" x2="818" y2="352" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="786" y="344" font-size="11" fill="#334155">limit exceeded</text>
+  </g>
+  <g class="edge" id="f4-5" data-from="4" data-to="5">
+    <title>within limits</title>
+    <line x1="610" y1="384" x2="610" y2="418" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="620" y="404" font-size="11" fill="#334155">within limits</text>
+  </g>
+  <g class="edge" id="f5-9" data-from="5" data-to="9">
+    <title>no (legacy key)</title>
+    <line x1="440" y1="452" x2="362" y2="452" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="366" y="444" font-size="11" fill="#334155">no (legacy key)</text>
+  </g>
+  <g class="edge" id="f5-6" data-from="5" data-to="6">
+    <title>yes (restricted)</title>
+    <line x1="610" y1="484" x2="610" y2="518" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="620" y="504" font-size="11" fill="#334155">yes (restricted)</text>
+  </g>
+  <g class="edge" id="f6-14" data-from="6" data-to="14">
+    <title>not granted</title>
+    <line x1="780" y1="552" x2="818" y2="552" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="786" y="544" font-size="11" fill="#334155">not granted</text>
+  </g>
+  <g class="edge" id="f6-7" data-from="6" data-to="7">
+    <title>granted</title>
+    <line x1="610" y1="584" x2="610" y2="618" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="620" y="604" font-size="11" fill="#334155">granted</text>
+  </g>
+  <g class="edge" id="f9-7" data-from="9" data-to="7">
+    <title>candidates = all enabled</title>
+    <line x1="360" y1="452" x2="438" y2="640" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="330" y="580" font-size="11" fill="#334155">candidates = all enabled</text>
+  </g>
+  <g class="edge" id="f7-8" data-from="7" data-to="8">
+    <title>forward request</title>
+    <line x1="610" y1="684" x2="610" y2="718" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="620" y="704" font-size="11" fill="#334155">forward request</text>
+  </g>
+  <g class="edge" id="f8-10" data-from="8" data-to="10">
+    <title>yes: 200 answered</title>
+    <line x1="780" y1="742" x2="818" y2="652" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="786" y="700" font-size="11" fill="#334155">yes: 200 answered</text>
+  </g>
+  <g class="edge" id="f8-7" data-from="8" data-to="7">
+    <title>no: retry next candidate</title>
+    <line x1="440" y1="752" x2="392" y2="660" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="300" y="720" font-size="11" fill="#334155">no: retry next candidate</text>
+  </g>
+  <g class="edge" id="f8-15" data-from="8" data-to="15">
+    <title>no: attempts exhausted</title>
+    <line x1="780" y1="762" x2="818" y2="752" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="786" y="790" font-size="11" fill="#334155">no: attempts exhausted</text>
+  </g>
+</svg>

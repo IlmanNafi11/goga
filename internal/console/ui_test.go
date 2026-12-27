@@ -110,6 +110,31 @@ func TestUIPageServed(t *testing.T) {
 		"Status", "Time range", "Reset filters", "Request details",
 		"No routing rules yet.", "Create rule", "Create virtual key",
 		"Store this key now. It will not be shown again.", "Allowed IPs",
+		// Virtual keys list/cards (Z6, ADR-10 / O26-O30)
+		"No virtual keys yet.", "Create a key to let a client call your providers and rules.",
+		"Could not load virtual keys.",
+		"each key sees only the models and rules in its scope",
+		"Delete virtual key ", "Clients using this key stop working immediately. This cannot be undone.",
+		"Virtual key deleted", "Virtual key saved", "Virtual key created",
+		// Virtual key create/edit dialog (Z7, ADR-10 / O27/O29)
+		"Edit virtual key", "The key only sees the providers, models and rules you choose",
+		"A label you will recognise, e.g. Claude Code — laptop.",
+		"Expired keys are rejected by the gateway but stay listed.",
+		"Unselected items are hidden from /models",
+		"No providers yet. Add a provider before creating a key.",
+		"Select all models", "Routing rules", " selected",
+		"RATE LIMITS", "0 or empty means unlimited",
+		"Maximum tokens", "Maximum requests", "Maximum IPs", "Reset period",
+		"Every minute", "Every 5 minutes", "Every 15 minutes", "Every 30 minutes",
+		"Hourly", "Every 6 hours", "Daily", "Weekly", "Monthly",
+		"One IP address or CIDR range per line. Empty allows every IP.",
+		"is not a valid IP or CIDR range.",
+		"Name is required.", "Choose at least one model or routing rule.",
+		"Expiry date must be today or later.",
+		"must be a whole number.",
+		"Virtual key created",
+		"Allowed: ", "Rate limits apply as configured.",
+		"Revoked keys cannot be changed.", "Done", "Create key",
 		// Routing rules list (Y6, ADR-9 / O19-O24)
 		"Rule identifier", "Target", "Fallbacks", "Created at", "Update",
 		"Probe rule ", "Open actions for ", "Could not load routing rules.",
@@ -253,6 +278,9 @@ func TestUIProvidersCapabilities(t *testing.T) {
 		// Routing rules placeholder shell is gone now that O19-O24 are live.
 		"Routing rules are coming from the backend.",
 		"The backend has no routing-rule endpoint yet.",
+		// Virtual keys placeholder shell is gone now that O26-O30 are live.
+		"Scope, rate limits and allowed IPs are coming from the backend",
+		"Scope and rate limits · coming from backend",
 	} {
 		if strings.Contains(js, gone) {
 			t.Errorf("built JS still contains old mock text %q", gone)

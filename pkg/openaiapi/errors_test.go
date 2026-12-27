@@ -46,6 +46,8 @@ func TestCodeStatusClosedList(t *testing.T) {
 		CodeInvalidRequest:         400,
 		CodeUnsupportedEndpoint:    404,
 		CodeRateLimited:            429,
+		CodeModelNotAllowed:        403,
+		CodeIPNotAllowed:           403,
 		CodeProviderUnavailable:    502,
 		CodeNoProviderConfigured:   503,
 		CodeAPIKeyStoreUnavailable: 503,

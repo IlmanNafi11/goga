@@ -146,3 +146,80 @@ export interface RuleProbeResult {
   answered: RuleProbeAnswered | null
   hops: RuleProbeHop[]
 }
+
+/** Virtual keys (contracts.md O26-O30, ADR-10). */
+export interface VirtualKeyScopeProviderView {
+  provider_id: number
+  provider_name: string
+  provider_missing: boolean
+  models: string[]
+}
+
+export interface VirtualKeyScopeModelView {
+  provider_id: number
+  provider_name: string
+  provider_missing: boolean
+  model: string
+}
+
+export interface VirtualKeyScopeRuleView {
+  id: number
+  identifier: string
+}
+
+export interface VirtualKeyScopeView {
+  providers: VirtualKeyScopeProviderView[]
+  models: VirtualKeyScopeModelView[]
+  routing_rules: VirtualKeyScopeRuleView[]
+}
+
+export interface VirtualKeyLimitsView {
+  max_tokens: number | null
+  max_tokens_period: string | null
+  max_requests: number | null
+  max_requests_period: string | null
+  max_ips: number | null
+  max_ips_period: string | null
+}
+
+export interface VirtualKeyView {
+  id: number
+  user_id: number
+  name: string
+  api_key_prefix: string
+  status: "active" | "revoked"
+  expires_at: string | null
+  revoked_at: string | null
+  scope: VirtualKeyScopeView
+  limits: VirtualKeyLimitsView
+  allowed_ips: string[]
+  created_at: string
+  updated_at: string
+}
+
+export interface VirtualKeysPage {
+  virtual_keys: VirtualKeyView[]
+  total: number
+  page: number
+  page_size: number
+}
+
+export interface VirtualKeyScopeInput {
+  provider_models: { provider_id: number; model: string }[]
+  routing_rules: number[]
+}
+
+export type VirtualKeyLimitsInput = VirtualKeyLimitsView
+
+export interface IssuedVirtualKey {
+  id: number
+  user_id: number
+  name: string
+  api_key: string
+  api_key_prefix: string
+  expires_at: string | null
+  scope: VirtualKeyScopeView
+  limits: VirtualKeyLimitsView
+  allowed_ips: string[]
+  created_at: string
+}
