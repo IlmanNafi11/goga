@@ -131,7 +131,7 @@ Checklist dari `plan.md §Routing v8`. Unit maju hanya bila proof command exit 0
 - [x] A15 — Proxy: helper request upstream bersama + simplifikasi auth (temuan 4.5, 5.5) (S, A7)
 - [x] A16 — Backend: hapus dead code dan simplify (temuan 5.4–5.7, 6) (M, A15)
 - [x] A17 — Frontend: hapus dead code (temuan 6) (M, A8)
-- [ ] A18 — Console: helper routing bersama (temuan 4.1, 5.2) (M, A16)
+- [x] A18 — Console: helper routing bersama (temuan 4.1, 5.2) (M, A16)
 - [ ] A19 — Platform/Access/Registry: `IsUniqueViolation`, `TSLayout`, `SaveProvider` terpecah (temuan 4.6, 4.7, 5.1) (M, A18)
 - [ ] A20 — UI: shared helpers dan DRY (temuan 4.2–4.5, 4.8–4.10, 4.12) (M, A17)
 - [ ] A21 — UI: pecah halaman besar (temuan 5.3) (M, A20)
