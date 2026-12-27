@@ -361,3 +361,162 @@ func TestConnectionWeight(t *testing.T) {
 		t.Fatalf("updated = %+v, want weight kept at 25", updated.Connections)
 	}
 }
+
+func strPtr(v string) *string { return &v }
+func i64Ptr(v int64) *int64   { return &v }
+
+// provider_models CRUD: add, list with pagination, update, delete, uniqueness
+// case-insensitive per provider, cascade on provider delete (O14-O17, ADR-8).
+func TestProviderModelsCRUD(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	p := mustProvider(t, s, "models", conn("sk-a-123456789"))
+	other := mustProvider(t, s, "models-other", conn("sk-b-123456789"))
+
+	m, err := s.AddModel(ctx, p.ID, ModelInput{
+		Model: "gpt-4o", ContextTokens: i64Ptr(128000),
+		InputCost: strPtr("2.5"), OutputCost: strPtr("10"), CacheReadCost: strPtr("1.25"),
+	})
+	if err != nil {
+		t.Fatalf("AddModel: %v", err)
+	}
+	if m.ID == 0 || m.ProviderID != p.ID || m.Model != "gpt-4o" {
+		t.Fatalf("model view = %+v", m)
+	}
+	if m.ContextTokens == nil || *m.ContextTokens != 128000 {
+		t.Fatalf("context = %v", m.ContextTokens)
+	}
+	if m.InputCost == nil || *m.InputCost != CostUSD(2500000) || m.OutputCost == nil || *m.OutputCost != CostUSD(10000000) ||
+		m.CacheReadCost == nil || *m.CacheReadCost != CostUSD(1250000) || m.CacheWriteCost != nil {
+		t.Fatalf("costs = %+v", m)
+	}
+	if m.CreatedAt == "" || m.UpdatedAt == "" {
+		t.Fatalf("timestamps missing: %+v", m)
+	}
+
+	// A second model on the same provider and the same model id on another
+	// provider is allowed; duplicate name on the same provider (case
+	// insensitive) is a conflict.
+	m2, err := s.AddModel(ctx, p.ID, ModelInput{Model: "o3-mini"})
+	if err != nil {
+		t.Fatalf("AddModel second: %v", err)
+	}
+	if _, err := s.AddModel(ctx, other.ID, ModelInput{Model: "gpt-4o"}); err != nil {
+		t.Fatalf("same model on another provider: %v", err)
+	}
+	if _, err := s.AddModel(ctx, p.ID, ModelInput{Model: "GPT-4O"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate model: %v, want ErrConflict", err)
+	}
+
+	// Two more models for pagination: total 4, page size 2.
+	for _, name := range []string{"m3", "m4"} {
+		if _, err := s.AddModel(ctx, p.ID, ModelInput{Model: name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err := s.ListModels(ctx, p.ID, 1, 2)
+	if err != nil {
+		t.Fatalf("ListModels: %v", err)
+	}
+	if page.Total != 4 || page.Page != 1 || page.PageSize != 2 || len(page.Models) != 2 {
+		t.Fatalf("page 1 = %+v", page)
+	}
+	if page.Models[0].ID != m.ID || page.Models[1].ID != m2.ID {
+		t.Fatalf("page 1 order = %d,%d", page.Models[0].ID, page.Models[1].ID)
+	}
+	page2, err := s.ListModels(ctx, p.ID, 2, 2)
+	if err != nil || len(page2.Models) != 2 || page2.Models[0].Model != "m3" {
+		t.Fatalf("page 2 = %+v, %v", page2, err)
+	}
+
+	// Update replaces all fields; omitted costs become NULL, 0 is a real value.
+	upd, err := s.UpdateModel(ctx, p.ID, m.ID, ModelInput{
+		Model: "gpt-4o-mini", ContextTokens: i64Ptr(200000),
+		InputCost: strPtr("0"), CacheWriteCost: strPtr("0.000001"),
+	})
+	if err != nil {
+		t.Fatalf("UpdateModel: %v", err)
+	}
+	if upd.Model != "gpt-4o-mini" || upd.OutputCost != nil || upd.CacheReadCost != nil {
+		t.Fatalf("updated = %+v", upd)
+	}
+	if upd.InputCost == nil || *upd.InputCost != 0 || upd.CacheWriteCost == nil || *upd.CacheWriteCost != CostUSD(1) {
+		t.Fatalf("updated costs = %+v", upd)
+	}
+	// Update to a name already used by another model on the same provider -> conflict.
+	if _, err := s.UpdateModel(ctx, p.ID, m.ID, ModelInput{Model: "O3-MINI"}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("update duplicate: %v, want ErrConflict", err)
+	}
+
+	// Unknown model / provider.
+	if _, err := s.UpdateModel(ctx, p.ID, 99999, ModelInput{Model: "x"}); !errors.Is(err, ErrModelNotFound) {
+		t.Fatalf("update unknown model: %v, want ErrModelNotFound", err)
+	}
+	if _, err := s.AddModel(ctx, 99999, ModelInput{Model: "x"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("add to unknown provider: %v, want ErrNotFound", err)
+	}
+	if _, err := s.ListModels(ctx, 99999, 1, 10); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("list unknown provider: %v, want ErrNotFound", err)
+	}
+
+	// Delete: one-time, second delete is ErrModelNotFound.
+	if err := s.DeleteModel(ctx, p.ID, m2.ID); err != nil {
+		t.Fatalf("DeleteModel: %v", err)
+	}
+	if err := s.DeleteModel(ctx, p.ID, m2.ID); !errors.Is(err, ErrModelNotFound) {
+		t.Fatalf("delete again: %v, want ErrModelNotFound", err)
+	}
+
+	// Deleting the provider cascades to its models.
+	if err := s.DeleteProvider(ctx, p.ID); err != nil {
+		t.Fatalf("DeleteProvider: %v", err)
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM provider_models WHERE provider_id = ?`, p.ID).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("models after provider delete = %d (err %v), want 0", n, err)
+	}
+}
+
+// Model validation: name 1..200 after trim, context > 0, costs >= 0 with at
+// most 6 decimals (smallest unit 0.000001 USD); errors are ErrValidation.
+func TestProviderModelValidation(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	p := mustProvider(t, s, "v", conn("sk-a-123456789"))
+
+	bad := []struct {
+		name string
+		in   ModelInput
+	}{
+		{"empty model", ModelInput{Model: "   "}},
+		{"model over 200 chars", ModelInput{Model: strings.Repeat("a", 201)}},
+		{"context zero", ModelInput{Model: "m", ContextTokens: i64Ptr(0)}},
+		{"context negative", ModelInput{Model: "m", ContextTokens: i64Ptr(-5)}},
+		{"negative input", ModelInput{Model: "m", InputCost: strPtr("-1")}},
+		{"negative output", ModelInput{Model: "m", OutputCost: strPtr("-0.1")}},
+		{"7 decimals input", ModelInput{Model: "m", InputCost: strPtr("1.2345678")}},
+		{"7 decimals cache write", ModelInput{Model: "m", CacheWriteCost: strPtr("0.0000001")}},
+		{"not a number", ModelInput{Model: "m", InputCost: strPtr("abc")}},
+		{"empty cost", ModelInput{Model: "m", InputCost: strPtr("")}},
+	}
+	for _, c := range bad {
+		t.Run(c.name, func(t *testing.T) {
+			if _, err := s.AddModel(ctx, p.ID, c.in); !errors.Is(err, ErrValidation) {
+				t.Fatalf("AddModel(%s) = %v, want ErrValidation", c.name, err)
+			}
+		})
+	}
+	// Exactly 200 chars and 6 decimals is accepted.
+	if _, err := s.AddModel(ctx, p.ID, ModelInput{
+		Model: strings.Repeat("a", 200), InputCost: strPtr("0.000001"),
+	}); err != nil {
+		t.Fatalf("boundary model rejected: %v", err)
+	}
+
+	// List pagination validation.
+	for _, tc := range []struct{ page, size int }{{0, 10}, {-1, 10}, {1, 0}, {1, 101}} {
+		if _, err := s.ListModels(ctx, p.ID, tc.page, tc.size); !errors.Is(err, ErrValidation) {
+			t.Fatalf("ListModels(%d,%d) = %v, want ErrValidation", tc.page, tc.size, err)
+		}
+	}
+}
