@@ -141,6 +141,10 @@ func TestUIPageServed(t *testing.T) {
 		"clients call the rule identifier instead of a model id",
 		"Delete rule ", "will get a \"model not found\" error until they",
 		"Probing rule ", "Probe passed via fallback — ",
+		// Dashboard & Logs Straye parity (DA6/DA7, ADR-11)
+		"Last 24 hours · updated", "View all logs", "Newest first · 10 per page",
+		"No data for yesterday", "vs yesterday", "View logs",
+		"Could not refresh. Check the connection and retry.",
 		// Routing rule create/edit dialog (Y7, ADR-9 / O20/O22/O18)
 		"Routing target", "Add fallback",
 		"No fallbacks. The target is the only model tried.",
