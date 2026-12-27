@@ -7,6 +7,7 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -133,7 +134,7 @@ func (p *Proxy) Handler() fiber.Handler {
 			return writeErrorBody(c, fiber.StatusMethodNotAllowed, openaiapi.NewError(st.id, openaiapi.CodeInvalidRequest, "metode tidak didukung; gunakan POST"))
 		}
 
-		principal, ok := p.authenticate(c, st)
+		principal, ok := p.authenticateFor(c, st.id)
 		if !ok {
 			return nil // response already written; nothing to log (no user row exists for it)
 		}
@@ -291,7 +292,7 @@ func (p *Proxy) ModelsHandler() fiber.Handler {
 			c.Status(fiber.StatusMethodNotAllowed)
 			return writeErrorBody(c, fiber.StatusMethodNotAllowed, openaiapi.NewError(id, openaiapi.CodeInvalidRequest, "metode tidak didukung; gunakan GET"))
 		}
-		principal, _, ok := p.authenticateFor(c, id)
+		principal, ok := p.authenticateFor(c, id)
 		if !ok {
 			return nil // response already written
 		}
@@ -332,34 +333,28 @@ func requestID(c fiber.Ctx) string {
 	return openaiapi.NewRequestID()
 }
 
-// authenticate validates the bearer Goga key and writes the 401/503 on failure.
-func (p *Proxy) authenticate(c fiber.Ctx, st *requestState) (access.Principal, bool) {
-	principal, _, ok := p.authenticateFor(c, st.id)
-	return principal, ok
-}
-
 // authenticateFor is the shared API-key auth path for O1 and O25: it writes
 // the 401/503 envelope on failure and returns the principal on success.
-func (p *Proxy) authenticateFor(c fiber.Ctx, id string) (access.Principal, int, bool) {
+func (p *Proxy) authenticateFor(c fiber.Ctx, id string) (access.Principal, bool) {
 	h := c.Get("Authorization")
 	raw, ok := strings.CutPrefix(h, "Bearer ")
 	if !ok || raw == "" {
 		writeError(c, id, openaiapi.CodeInvalidAPIKey, "API key tidak valid atau sudah kedaluwarsa")
-		return access.Principal{}, 401, false
+		return access.Principal{}, false
 	}
 	principal, err := p.access.ValidateAPIKey(c.Context(), raw)
 	switch {
 	case err == nil:
-		return principal, 200, true
+		return principal, true
 	case errors.Is(err, access.ErrKeyExpired), errors.Is(err, access.ErrKeyRevoked):
 		writeError(c, id, openaiapi.CodeAPIKeyExpired, "API key sudah kedaluwarsa atau dicabut")
-		return access.Principal{}, 401, false
+		return access.Principal{}, false
 	case errors.Is(err, access.ErrStoreUnavailable):
 		writeError(c, id, openaiapi.CodeAPIKeyStoreUnavailable, "penyimpanan apikey tidak tersedia")
-		return access.Principal{}, 503, false
+		return access.Principal{}, false
 	default:
 		writeError(c, id, openaiapi.CodeInvalidAPIKey, "API key tidak valid atau sudah kedaluwarsa")
-		return access.Principal{}, 401, false
+		return access.Principal{}, false
 	}
 }
 
@@ -382,6 +377,33 @@ func retryable(status int, err error) bool {
 	return status == 401 || status == 429 || status >= 500
 }
 
+// buildUpstreamRequest builds the provider request for one candidate:
+// POST <base_url>/chat/completions, model rewritten only when the candidate
+// came from a routing rule hop, bearer provider secret, content type, the
+// client User-Agent (when present), X-Request-Id, and Accept for streams.
+func buildUpstreamRequest(ctx context.Context, st *requestState, body []byte, cand candidate, stream bool) (*http.Request, error) {
+	conn := cand.conn
+	url := strings.TrimRight(conn.BaseURL, "/") + "/chat/completions"
+	payload := body
+	if cand.model != "" {
+		payload = rewriteModel(body, cand.model)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+conn.Secret)
+	req.Header.Set("Content-Type", "application/json")
+	if st.userAgent != "" {
+		req.Header.Set("User-Agent", st.userAgent)
+	}
+	req.Header.Set("X-Request-Id", st.id)
+	if stream {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+	return req, nil
+}
+
 // attempt sends the request to one candidate connection, rewriting only the
 // model field when the candidate came from a routing rule hop. Only errors
 // happen here; the caller decides failover from the status.
@@ -389,21 +411,10 @@ func (p *Proxy) attempt(c fiber.Ctx, st *requestState, body []byte, cand candida
 	conn := cand.conn
 	st.attempts++
 	st.conn = &conn
-	url := strings.TrimRight(conn.BaseURL, "/") + "/chat/completions"
-	payload := body
-	if cand.model != "" {
-		payload = rewriteModel(body, cand.model)
-	}
-	req, err := http.NewRequestWithContext(c.Context(), http.MethodPost, url, bytes.NewReader(payload))
+	req, err := buildUpstreamRequest(c.Context(), st, body, cand, false)
 	if err != nil {
 		return upstreamResult{conn: conn, err: err}
 	}
-	req.Header.Set("Authorization", "Bearer "+conn.Secret)
-	req.Header.Set("Content-Type", "application/json")
-	if ua := c.Get("User-Agent"); ua != "" {
-		req.Header.Set("User-Agent", ua)
-	}
-	req.Header.Set("X-Request-Id", st.id)
 
 	resp, err := p.client.Do(req)
 	if err != nil {

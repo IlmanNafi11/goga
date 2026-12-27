@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
@@ -183,22 +182,10 @@ func (p *Proxy) streamAttempt(ctx context.Context, c fiber.Ctx, st *requestState
 	conn := cand.conn
 	st.attempts++
 	st.conn = &conn
-	url := strings.TrimRight(conn.BaseURL, "/") + "/chat/completions"
-	payload := body
-	if cand.model != "" {
-		payload = rewriteModel(body, cand.model)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	req, err := buildUpstreamRequest(ctx, st, body, cand, true)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+conn.Secret)
-	req.Header.Set("Content-Type", "application/json")
-	if ua := c.Get("User-Agent"); ua != "" {
-		req.Header.Set("User-Agent", ua)
-	}
-	req.Header.Set("X-Request-Id", st.id)
-	req.Header.Set("Accept", "text/event-stream")
 
 	resp, err := p.client.Do(req)
 	if err != nil {
