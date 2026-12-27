@@ -638,3 +638,105 @@ func TestProviderModelsAPI(t *testing.T) {
 		t.Fatalf("models without session = %d %v", resp.StatusCode, v)
 	}
 }
+
+// O18: POST /admin/api/providers/{id}/probe reuses the closed error codes inside
+// a 200 body, writes no request_log row, and returns the envelope for invalid
+// requests (ADR-8).
+func TestProviderProbeAPI(t *testing.T) {
+	status := 200
+	body := `{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	}))
+	defer up.Close()
+	base := strings.Replace(up.URL, "127.0.0.1", "localhost", 1) + "/v1"
+
+	e := newEnv(t)
+	resp, v := e.do(http.MethodPut, "/admin/api/providers/0",
+		`{"name":"probe","base_url":"`+base+`","connections":[{"api_key":"sk-probe-secret-123456","enabled":true}]}`, "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("create provider = %d %v", resp.StatusCode, v)
+	}
+	pid := toJS(v["id"])
+	probe := "/admin/api/providers/" + pid + "/probe"
+
+	// Model does not exist yet -> 404 not_found, no probe sent.
+	resp, v = e.do(http.MethodPost, probe, `{"model":"gpt-4o"}`, "ok")
+	if resp.StatusCode != 404 || errorCode(t, v) != "not_found" {
+		t.Fatalf("probe unknown model = %d %v", resp.StatusCode, v)
+	}
+	// Unknown provider -> 404 provider_not_found.
+	resp, v = e.do(http.MethodPost, "/admin/api/providers/9999/probe", `{"model":"gpt-4o"}`, "ok")
+	if resp.StatusCode != 404 || errorCode(t, v) != "provider_not_found" {
+		t.Fatalf("probe unknown provider = %d %v", resp.StatusCode, v)
+	}
+	// Empty/missing model -> 422 validation_failed; malformed body -> 400.
+	for _, bad := range []string{`{"model":""}`, `{}`, `{"model":"   "}`} {
+		resp, v = e.do(http.MethodPost, probe, bad, "ok")
+		if resp.StatusCode != 422 || errorCode(t, v) != "validation_failed" {
+			t.Fatalf("probe bad model %s = %d %v", bad, resp.StatusCode, v)
+		}
+	}
+	resp, v = e.do(http.MethodPost, probe, `{bad`, "ok")
+	if resp.StatusCode != 400 || errorCode(t, v) != "invalid_request" {
+		t.Fatalf("probe malformed body = %d %v", resp.StatusCode, v)
+	}
+	// Non-numeric provider id -> 422.
+	resp, v = e.do(http.MethodPost, "/admin/api/providers/abc/probe", `{"model":"gpt-4o"}`, "ok")
+	if resp.StatusCode != 422 || errorCode(t, v) != "validation_failed" {
+		t.Fatalf("probe non-numeric provider = %d %v", resp.StatusCode, v)
+	}
+	// Unauthenticated -> 401.
+	resp, v = e.do(http.MethodPost, probe, `{"model":"gpt-4o"}`, "")
+	if resp.StatusCode != 401 || errorCode(t, v) != "unauthorized_admin" {
+		t.Fatalf("probe without session = %d %v", resp.StatusCode, v)
+	}
+
+	// Add the model, then probe success.
+	resp, v = e.do(http.MethodPost, "/admin/api/providers/"+pid+"/models", `{"model":"gpt-4o"}`, "ok")
+	if resp.StatusCode != 201 {
+		t.Fatalf("add model = %d %v", resp.StatusCode, v)
+	}
+	before := e.logCount(t)
+	resp, v = e.do(http.MethodPost, probe, `{"model":"gpt-4o"}`, "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("probe success = %d %v", resp.StatusCode, v)
+	}
+	if v["ok"] != true || v["model"] != "gpt-4o" || v["http_status"] != float64(200) || v["error_code"] != "" || v["message"] != "OK" {
+		t.Fatalf("probe success body = %v", v)
+	}
+	if _, ok := v["ttft_ms"].(float64); !ok {
+		t.Fatalf("probe success missing ttft_ms: %v", v)
+	}
+	if _, ok := v["latency_ms"].(float64); !ok {
+		t.Fatalf("probe success missing latency_ms: %v", v)
+	}
+	if e.logCount(t) != before {
+		t.Fatalf("probe wrote a request_log row: %d -> %d", before, e.logCount(t))
+	}
+
+	// Upstream 401 -> 200 ok:false with invalid_api_key (not an envelope).
+	status = 401
+	resp, v = e.do(http.MethodPost, probe, `{"model":"gpt-4o"}`, "ok")
+	if resp.StatusCode != 200 || v["ok"] != false || v["http_status"] != float64(401) || v["error_code"] != "invalid_api_key" {
+		t.Fatalf("probe upstream 401 = %d %v", resp.StatusCode, v)
+	}
+	if strings.Contains(toJS(v["message"]), "sk-probe-secret") {
+		t.Fatalf("probe message leaked secret: %v", v["message"])
+	}
+	if e.logCount(t) != before {
+		t.Fatalf("failed probe wrote a request_log row")
+	}
+}
+
+// logCount returns the number of request_log rows in the test DB.
+func (e *env) logCount(t *testing.T) int {
+	t.Helper()
+	e.logs.Flush()
+	var n int
+	if err := e.db.QueryRow(`SELECT COUNT(*) FROM request_log`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}

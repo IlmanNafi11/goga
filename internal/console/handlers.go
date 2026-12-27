@@ -1,6 +1,7 @@
 package console
 
 import (
+	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -158,9 +159,32 @@ func (k *Console) handleAPIKeys(c fiber.Ctx, rest string) error {
 }
 
 // handleProviders: GET /providers, PUT /providers/{id} is O7 (id 0 = create),
-// plus the O14-O17 model sub-resources under /providers/{id}/models.
+// plus the O14-O17 model sub-resources under /providers/{id}/models and the
+// O18 probe under /providers/{id}/probe.
 func (k *Console) handleProviders(c fiber.Ctx, rest string) error {
 	trimmed := strings.Trim(rest, "/")
+	// /providers/{id}/probe — O18.
+	if parts := strings.Split(trimmed, "/"); len(parts) == 2 && parts[1] == "probe" {
+		id, err := strconv.ParseInt(parts[0], 10, 64)
+		if err != nil {
+			return k.fail(c, 422, openaiapi.CodeValidationFailed, "id provider tidak valid")
+		}
+		if c.Method() != fiber.MethodPost {
+			return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+		}
+		var body struct {
+			Model string `json:"model"`
+		}
+		raw := strings.TrimSpace(string(c.Body()))
+		if raw == "" || raw[0] != '{' || json.Unmarshal(c.Body(), &body) != nil {
+			return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON probe yang valid")
+		}
+		res, err := k.deps.Registry.ProbeModel(c.Context(), id, body.Model)
+		if err != nil {
+			return k.failRegistry(c, err)
+		}
+		return c.JSON(res)
+	}
 	// /providers/{id}/models[/{model_id}] — O14-O17.
 	if parts := strings.Split(trimmed, "/"); len(parts) >= 2 && parts[1] == "models" {
 		id, err := strconv.ParseInt(parts[0], 10, 64)

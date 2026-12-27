@@ -77,6 +77,10 @@ type Store struct {
 	lastErr       error
 	reloadTimeout time.Duration
 	reload        sync.Mutex // single-flight: one reload at a time
+
+	probeTimeout time.Duration
+	probeMu      sync.Mutex
+	probeWeights map[int64]int
 }
 
 // New builds the Registry. key is GOGA_SECRET_KEY (32 bytes).
@@ -85,7 +89,7 @@ func New(db *platform.DB, key []byte) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, aead: a, dirty: true, reloadTimeout: defaultReloadTimeout}, nil
+	return &Store{db: db, aead: a, dirty: true, reloadTimeout: defaultReloadTimeout, probeTimeout: defaultProbeTimeout}, nil
 }
 
 // Invalidate marks the snapshot stale and bumps the generation. Called by the

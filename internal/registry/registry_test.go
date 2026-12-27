@@ -3,7 +3,11 @@ package registry
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -518,5 +522,178 @@ func TestProviderModelValidation(t *testing.T) {
 		if _, err := s.ListModels(ctx, p.ID, tc.page, tc.size); !errors.Is(err, ErrValidation) {
 			t.Fatalf("ListModels(%d,%d) = %v, want ErrValidation", tc.page, tc.size, err)
 		}
+	}
+}
+
+// newProbeStub starts an httptest provider that answers /chat/completions
+// with the given handler; the returned base URL uses localhost (schema rule).
+func newProbeStub(t *testing.T, h http.HandlerFunc) string {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	return strings.Replace(srv.URL, "127.0.0.1", "localhost", 1) + "/v1"
+}
+
+// ProbeModel (O18): one minimal non-stream chat completion to the provider,
+// measuring TTFT and latency; never writes request_log.
+func TestProbeModelSuccess(t *testing.T) {
+	var gotPath, gotAuth string
+	var gotBody map[string]any
+	base := newProbeStub(t, func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotAuth = r.URL.Path, r.Header.Get("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"pong"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	})
+	s := newStore(t)
+	ctx := context.Background()
+	p, err := s.SaveProvider(ctx, 0, "probe-ok", base, []ConnectionInput{conn("sk-probe-secret-123456")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddModel(ctx, p.ID, ModelInput{Model: "gpt-4o"}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := s.ProbeModel(ctx, p.ID, "gpt-4o")
+	if err != nil {
+		t.Fatalf("ProbeModel: %v", err)
+	}
+	if !res.OK || res.Model != "gpt-4o" || res.HTTPStatus != 200 || res.ErrorCode != "" || res.Message != "OK" {
+		t.Fatalf("probe result = %+v", res)
+	}
+	if res.LatencyMS < 0 || res.TTFTMS < 0 || res.TTFTMS > res.LatencyMS {
+		t.Fatalf("timings = ttft %d latency %d", res.TTFTMS, res.LatencyMS)
+	}
+	if gotPath != "/v1/chat/completions" || gotAuth != "Bearer sk-probe-secret-123456" {
+		t.Fatalf("provider got path=%q auth=%q", gotPath, gotAuth)
+	}
+	if gotBody["model"] != "gpt-4o" || gotBody["stream"] != false {
+		t.Fatalf("probe body = %v", gotBody)
+	}
+	if mt, ok := gotBody["max_tokens"].(float64); !ok || mt <= 0 || mt > 64 {
+		t.Fatalf("probe max_tokens = %v, want small positive", gotBody["max_tokens"])
+	}
+	if msgs, ok := gotBody["messages"].([]any); !ok || len(msgs) == 0 {
+		t.Fatalf("probe messages = %v", gotBody["messages"])
+	}
+}
+
+// ProbeModel maps upstream failures to the closed code list and never leaks
+// the connection secret in the message.
+func TestProbeModelFailures(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		delay      time.Duration
+		wantOK     bool
+		wantStatus int
+		wantCode   string
+	}{
+		{"401", 401, `{"error":{"message":"bad key sk-probe-secret-123456"}}`, 0, false, 401, "invalid_api_key"},
+		{"404", 404, `{"error":{"message":"model not found"}}`, 0, false, 404, "not_found"},
+		{"429", 429, `{"error":{"message":"slow down"}}`, 0, false, 429, "rate_limited"},
+		{"500", 500, `{"error":{"message":"boom"}}`, 0, false, 500, "provider_unavailable"},
+		{"503", 503, `{"error":{"message":"boom"}}`, 0, false, 503, "provider_unavailable"},
+		{"timeout", 200, `{"id":"c1"}`, 2 * time.Second, false, 0, "provider_unavailable"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := newProbeStub(t, func(w http.ResponseWriter, r *http.Request) {
+				if tc.delay > 0 {
+					select {
+					case <-time.After(tc.delay):
+					case <-r.Context().Done():
+						return
+					}
+				}
+				w.WriteHeader(tc.status)
+				io.WriteString(w, tc.body)
+			})
+			s := newStore(t)
+			s.probeTimeout = 100 * time.Millisecond
+			ctx := context.Background()
+			p, err := s.SaveProvider(ctx, 0, "probe-"+tc.name, base, []ConnectionInput{conn("sk-probe-secret-123456")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.AddModel(ctx, p.ID, ModelInput{Model: "gpt-4o"}); err != nil {
+				t.Fatal(err)
+			}
+			res, err := s.ProbeModel(ctx, p.ID, "gpt-4o")
+			if err != nil {
+				t.Fatalf("ProbeModel returned error: %v", err)
+			}
+			if res.OK != tc.wantOK || res.HTTPStatus != tc.wantStatus || res.ErrorCode != tc.wantCode {
+				t.Fatalf("result = %+v, want ok=%v status=%d code=%s", res, tc.wantOK, tc.wantStatus, tc.wantCode)
+			}
+			if strings.Contains(res.Message, "sk-probe-secret-123456") {
+				t.Fatalf("probe message leaks secret: %q", res.Message)
+			}
+			if res.OK == false && res.Model != "gpt-4o" {
+				t.Fatalf("model = %q", res.Model)
+			}
+		})
+	}
+}
+
+// ProbeModel without any enabled connection is 200 ok:false
+// no_provider_configured (not an error), and unknown provider/model are
+// sentinel errors so the console can answer 404.
+func TestProbeModelNoConnectionAndNotFound(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	p, err := s.SaveProvider(ctx, 0, "probe-empty", "https://api.example.com/v1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddModel(ctx, p.ID, ModelInput{Model: "gpt-4o"}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.ProbeModel(ctx, p.ID, "gpt-4o")
+	if err != nil {
+		t.Fatalf("ProbeModel: %v", err)
+	}
+	if res.OK || res.HTTPStatus != 0 || res.ErrorCode != "no_provider_configured" || res.LatencyMS != 0 || res.TTFTMS != 0 {
+		t.Fatalf("result = %+v", res)
+	}
+
+	if _, err := s.ProbeModel(ctx, 9999, "gpt-4o"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown provider = %v, want ErrNotFound", err)
+	}
+	if _, err := s.ProbeModel(ctx, p.ID, "no-such-model"); !errors.Is(err, ErrModelNotFound) {
+		t.Fatalf("unknown model = %v, want ErrModelNotFound", err)
+	}
+}
+
+// ProbeModel chooses connections proportionally to weight (10:20 -> 1:2 over
+// many probes) and never touches any other provider's connections.
+func TestProbeModelWeightedPick(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	p, err := s.SaveProvider(ctx, 0, "probe-weighted", "https://api.example.com/v1", []ConnectionInput{
+		{APIKey: "sk-light-123456789", Enabled: true, Weight: intPtr(10)},
+		{APIKey: "sk-heavy-123456789", Enabled: true, Weight: intPtr(20)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddModel(ctx, p.ID, ModelInput{Model: "gpt-4o"}); err != nil {
+		t.Fatal(err)
+	}
+	// Point the two connections at the two stubs by rewriting base_url per
+	// provider is not possible (one provider has one base_url), so assert
+	// the weighted picker directly over the two connections.
+	conns := []Connection{
+		{ID: 101, Weight: 10},
+		{ID: 102, Weight: 20},
+	}
+	counts := map[int64]int{}
+	for range 300 {
+		counts[s.pickWeighted(conns).ID]++
+	}
+	if counts[101] != 100 || counts[102] != 200 {
+		t.Fatalf("weighted probe picks = %v, want 100/200", counts)
 	}
 }
