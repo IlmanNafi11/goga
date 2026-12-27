@@ -10,7 +10,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,7 +18,6 @@ import (
 )
 
 var (
-	ErrQueueFull        = errors.New("usagelog: queue full")
 	ErrStoreUnavailable = errors.New("usagelog: store unavailable")
 	ErrValidation       = errors.New("usagelog: validation failed")
 )
@@ -218,13 +216,6 @@ func (s *Store) Flush() {
 		}
 		_ = s.insertBatch(context.Background(), batch)
 	}
-}
-
-// Dropped counts events lost even after the synchronous fallback.
-func (s *Store) Dropped() int64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.dropped
 }
 
 func (s *Store) writeLoop() {
@@ -483,10 +474,6 @@ func (s *Store) Query(ctx context.Context, f QueryFilter) (Page, error) {
 // requests, successful requests, average latency (over all in-window rows,
 // 0 when none), total tokens (NULL tokens count as 0), p95 latency
 // (nearest-rank) and the prompt/completion token split (ADR-11).
-func (s *Store) Summary(ctx context.Context, from time.Time) (Summary, error) {
-	return s.SummaryWindow(ctx, from, time.Time{})
-}
-
 // SummaryWindow is Summary over the half-open window [from, to): started_at
 // >= from and, when to is non-zero, started_at < to. A zero bound is open.
 func (s *Store) SummaryWindow(ctx context.Context, from, to time.Time) (Summary, error) {
@@ -576,6 +563,3 @@ func decodeCursor(c string) (string, string, error) {
 	}
 	return ts, id, nil
 }
-
-// FormatID is a small helper for opaque numeric ids in the console.
-func FormatID(id int64) string { return strconv.FormatInt(id, 10) }

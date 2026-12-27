@@ -263,7 +263,7 @@ func TestSummaryLast24h(t *testing.T) {
 	}
 	s.Flush()
 
-	sum, err := s.Summary(ctx, now.Add(-24*time.Hour))
+	sum, err := s.SummaryWindow(ctx, now.Add(-24*time.Hour), time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +281,7 @@ func TestSummaryLast24h(t *testing.T) {
 		t.Errorf("avg latency = %d, want 500", sum.AvgLatencyMS)
 	}
 
-	empty, err := s.Summary(ctx, now.Add(time.Hour))
+	empty, err := s.SummaryWindow(ctx, now.Add(time.Hour), time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +462,7 @@ func TestSummaryWindowP95SplitAndCount(t *testing.T) {
 		t.Fatalf("p95 = %d, want 1000", sum.P95LatencyMS)
 	}
 	// Summary (open-ended) includes the old row too: 11 values -> rank ceil(10.45) = 11 -> 99999.
-	all, err := s.Summary(ctx, now.Add(-48*time.Hour))
+	all, err := s.SummaryWindow(ctx, now.Add(-48*time.Hour), time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}

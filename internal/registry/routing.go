@@ -440,12 +440,10 @@ func (s *Store) reloadRoutingOnce() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
-		s.lastErr = err
 		s.routingDirty = false // keep the last valid snapshot; next Invalidate retries
 		return
 	}
 	s.routingSnapshot = rules
-	s.lastErr = nil
 	s.routingDirty = false
 }
 

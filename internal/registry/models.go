@@ -37,15 +37,6 @@ func (c CostUSD) MarshalJSON() ([]byte, error) {
 	return []byte(out), nil
 }
 
-func (c *CostUSD) UnmarshalJSON(b []byte) error {
-	n, err := strconv.ParseInt(string(b), 10, 64)
-	if err != nil {
-		return err
-	}
-	*c = CostUSD(n)
-	return nil
-}
-
 // ModelView is the console-facing provider model (O14-O16 output).
 type ModelView struct {
 	ID             int64    `json:"id"`

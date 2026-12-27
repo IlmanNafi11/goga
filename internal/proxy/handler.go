@@ -52,11 +52,6 @@ func WithIdleTimeout(d time.Duration) Option {
 	return func(p *Proxy) { p.idleTimeout = d }
 }
 
-// WithCooldown overrides how long a failed connection stays out of rotation.
-func WithCooldown(d time.Duration) Option {
-	return func(p *Proxy) { p.fo.cooldownT = d }
-}
-
 // Proxy is the gateway handler with its selection state.
 type Proxy struct {
 	access   *access.Store

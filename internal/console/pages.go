@@ -19,22 +19,17 @@ import (
 //go:embed static
 var staticFS embed.FS
 
-// UI serves the console page and its assets.
-type UI struct{}
-
-func (k *Console) ui() *UI { return &UI{} }
-
 // UIPage serves the embedded console page at /admin and /admin/ (and, via
 // the catch-all route in cmd, deep links like /admin/providers).
-func (k *Console) UIPage() fiber.Handler { return k.ui().Page() }
+func (k *Console) UIPage() fiber.Handler { return uiPage() }
 
 // UIStatic serves the page's assets at /admin/static/<file>.
-func (k *Console) UIStatic() fiber.Handler { return k.ui().Static() }
+func (k *Console) UIStatic() fiber.Handler { return uiStatic() }
 
 // Page serves the embedded index page. The catch-all route also serves SPA
 // deep links (/admin/providers); a path whose last segment looks like a file
 // (e.g. a normalized traversal to /admin/console.go) is 404, never the page.
-func (u *UI) Page() fiber.Handler {
+func uiPage() fiber.Handler {
 	return func(c fiber.Ctx) error {
 		p := c.Path()
 		if !strings.HasPrefix(p, "/admin/static/") {
@@ -54,7 +49,7 @@ func (u *UI) Page() fiber.Handler {
 
 // Static serves /admin/static/<file> from the embedded FS, refusing any path
 // that escapes static/ (no directory listing, no traversal).
-func (u *UI) Static() fiber.Handler {
+func uiStatic() fiber.Handler {
 	return func(c fiber.Ctx) error {
 		rel := strings.TrimPrefix(c.Path(), "/admin/static/")
 		clean := path.Clean("/" + rel)

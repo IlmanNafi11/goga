@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -487,7 +486,6 @@ func (k *Console) findProviderModelID(c fiber.Ctx, providerID int64, model strin
 type registryError struct{ err error }
 
 func (e registryError) Error() string { return e.err.Error() }
-func (e registryError) Unwrap() error { return e.err }
 
 func (k *Console) renderVirtualKeyError(c fiber.Ctx, err error) error {
 	var re registryError
@@ -507,5 +505,3 @@ func parseID(s string) (int64, error) {
 	}
 	return n, nil
 }
-
-var _ = http.MethodGet

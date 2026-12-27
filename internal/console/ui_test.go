@@ -54,8 +54,8 @@ func assetPaths(t *testing.T, html string) []string {
 func TestUIPageServed(t *testing.T) {
 	k := mounted(t)
 	app := fiber.New()
-	app.Get("/admin/", k.ui().Page())
-	app.Get("/admin/static/*", k.ui().Static())
+	app.Get("/admin/", k.UIPage())
+	app.Get("/admin/static/*", k.UIStatic())
 	code, body, ct := get(t, app, "/admin/")
 	if code != 200 || !strings.Contains(ct.Get("Content-Type"), "text/html") {
 		t.Fatalf("= %d %s", code, ct.Get("Content-Type"))
@@ -187,8 +187,8 @@ func TestUIPageServed(t *testing.T) {
 func TestUIStaticServed(t *testing.T) {
 	k := mounted(t)
 	app := fiber.New()
-	app.Get("/admin/", k.ui().Page())
-	app.Get("/admin/static/*", k.ui().Static())
+	app.Get("/admin/", k.UIPage())
+	app.Get("/admin/static/*", k.UIStatic())
 	_, body, _ := get(t, app, "/admin/")
 	for _, a := range assetPaths(t, body) {
 		code, b, _ := get(t, app, a)
@@ -202,7 +202,7 @@ func TestUIStaticServed(t *testing.T) {
 func TestUIStaticNotFound(t *testing.T) {
 	k := mounted(t)
 	app := fiber.New()
-	app.Get("/admin/static/*", k.ui().Static())
+	app.Get("/admin/static/*", k.UIStatic())
 	for _, p := range []string{"/admin/static/../console.go", "/admin/static/", "/admin/static/nope.js"} {
 		code, _, _ := get(t, app, p)
 		if code != 404 {
@@ -216,8 +216,8 @@ func TestUIStaticNotFound(t *testing.T) {
 func TestUINoTokenPrompt(t *testing.T) {
 	k := mounted(t)
 	app := fiber.New()
-	app.Get("/admin/", k.ui().Page())
-	app.Get("/admin/static/*", k.ui().Static())
+	app.Get("/admin/", k.UIPage())
+	app.Get("/admin/static/*", k.UIStatic())
 	_, body, _ := get(t, app, "/admin/")
 	all := body
 	for _, a := range assetPaths(t, body) {
@@ -236,8 +236,8 @@ func TestUINoTokenPrompt(t *testing.T) {
 func TestUIHiddenAttributeNeutralized(t *testing.T) {
 	k := mounted(t)
 	app := fiber.New()
-	app.Get("/admin/", k.ui().Page())
-	app.Get("/admin/static/*", k.ui().Static())
+	app.Get("/admin/", k.UIPage())
+	app.Get("/admin/static/*", k.UIStatic())
 	_, body, _ := get(t, app, "/admin/")
 	var allCSS string
 	for _, a := range assetPaths(t, body) {
@@ -257,8 +257,8 @@ func TestUIHiddenAttributeNeutralized(t *testing.T) {
 func TestUIProvidersCapabilities(t *testing.T) {
 	k := mounted(t)
 	app := fiber.New()
-	app.Get("/admin/", k.ui().Page())
-	app.Get("/admin/static/*", k.ui().Static())
+	app.Get("/admin/", k.UIPage())
+	app.Get("/admin/static/*", k.UIStatic())
 	_, body, _ := get(t, app, "/admin/")
 	var js string
 	for _, a := range assetPaths(t, body) {

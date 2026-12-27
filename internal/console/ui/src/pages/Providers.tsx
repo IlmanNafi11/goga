@@ -839,7 +839,6 @@ export function Providers() {
                       size="sm"
                       className="h-9 border-[var(--color-input)] bg-[var(--color-card)]"
                       disabled
-                      onClick={() => toast.info("Fetching models from the provider is not available yet.")}
                     >
                       <RefreshCw className="size-4" aria-hidden="true" />
                       Refresh models

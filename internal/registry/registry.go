@@ -78,7 +78,6 @@ type Store struct {
 	dirty           bool
 	routingDirty    bool
 	modelRefsDirty  bool
-	lastErr         error
 	reloadTimeout   time.Duration
 	reload          sync.Mutex // single-flight: one reload at a time
 	routingReload   sync.Mutex // single-flight: one routing reload at a time
@@ -126,13 +125,6 @@ func (s *Store) Snapshot() ([]Connection, uint64) {
 	return out, gen
 }
 
-// LastReloadError returns the most recent reload failure, if any.
-func (s *Store) LastReloadError() error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.lastErr
-}
-
 // reloadOnce is single-flight: concurrent callers that need a reload wait for
 // the one in progress and then use its result.
 func (s *Store) reloadOnce() {
@@ -153,13 +145,11 @@ func (s *Store) reloadOnce() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
-		// Keep the last valid snapshot; report the error for the log.
-		s.lastErr = err
+		// Keep the last valid snapshot.
 		s.dirty = false // do not retry on every request; next Invalidate retries
 		return
 	}
 	s.snapshot = conns
-	s.lastErr = nil
 	s.dirty = false
 }
 
