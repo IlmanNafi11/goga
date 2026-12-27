@@ -115,7 +115,7 @@ Checklist dari [plan.md §Routing v7](plan.md) dan ADR-11. Unit maju hanya bila 
 Checklist dari `plan.md §Routing v8`. Unit maju hanya bila proof command exit 0; satu unit = satu commit. Nomor temuan merujuk laporan audit sesi.
 
 - [x] A1 — Platform: pragma SQLite per koneksi pool (temuan 1.1, kritis) (S, none)
-- [ ] A2 — Proxy: relay status/body upstream non-retryable non-200 pada stream (temuan 1.2) (S, none)
+- [x] A2 — Proxy: relay status/body upstream non-retryable non-200 pada stream (temuan 1.2) (S, none)
 - [ ] A3 — Proxy/Access: hapus jalur scope `ModelPairs` mati (temuan 1.3) (S, none)
 - [ ] A4 — Console: pesan error validasi tanpa prefix sentinel internal (temuan 1.4) (S, none)
 - [ ] A5 — UI/Console: email admin di menu akun via `/admin/api/me` (temuan 1.5) (S, none)
