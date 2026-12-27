@@ -49,6 +49,7 @@ export interface ConnectionView {
   id: number
   api_key_prefix: string
   enabled: boolean
+  weight: number
 }
 
 export interface ProviderView {

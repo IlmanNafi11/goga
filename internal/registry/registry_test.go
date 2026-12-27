@@ -318,3 +318,46 @@ func TestDeleteProvider(t *testing.T) {
 		t.Fatalf("unknown delete = %v, want ErrNotFound", err)
 	}
 }
+
+func intPtr(v int) *int { return &v }
+
+// connection weight is persisted, defaults to 10, must be 1..100, and reaches
+// the proxy snapshot (ADR-8).
+func TestConnectionWeight(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	p, err := s.SaveProvider(ctx, 0, "w", "https://api.example.com/v1", []ConnectionInput{
+		{APIKey: "sk-default-123456789", Enabled: true},
+		{APIKey: "sk-heavy-123456789", Enabled: true, Weight: intPtr(25)},
+	})
+	if err != nil {
+		t.Fatalf("SaveProvider: %v", err)
+	}
+	if p.Connections[0].Weight != 10 || p.Connections[1].Weight != 25 {
+		t.Fatalf("weights = %d/%d, want 10/25", p.Connections[0].Weight, p.Connections[1].Weight)
+	}
+	snap, _ := s.Snapshot()
+	if len(snap) != 2 || snap[0].Weight != 10 || snap[1].Weight != 25 {
+		t.Fatalf("snapshot weights = %+v", snap)
+	}
+	for _, bad := range []int{-1, 0, 101, 1000} {
+		_, err := s.SaveProvider(ctx, 0, "bad", "https://api.example.com/v1", []ConnectionInput{
+			{APIKey: "sk-bad-123456789", Enabled: true, Weight: intPtr(bad)},
+		})
+		if !errors.Is(err, ErrValidation) {
+			t.Fatalf("weight %d: err = %v, want ErrValidation", bad, err)
+		}
+	}
+	// Updating an existing connection without sending weight keeps the stored
+	// weight instead of resetting it to the default.
+	id := p.Connections[1].ID
+	updated, err := s.SaveProvider(ctx, p.ID, "w", "https://api.example.com/v1", []ConnectionInput{
+		{ID: id, Enabled: true},
+	})
+	if err != nil {
+		t.Fatalf("update: %v", err)
+	}
+	if len(updated.Connections) != 1 || updated.Connections[0].Weight != 25 {
+		t.Fatalf("updated = %+v, want weight kept at 25", updated.Connections)
+	}
+}

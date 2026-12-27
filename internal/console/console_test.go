@@ -453,3 +453,55 @@ func TestProviderLifecycle(t *testing.T) {
 		t.Fatalf("snapshot after delete = %d, want 0", len(snap))
 	}
 }
+
+// O7 carries connection weight: omitted defaults to 10, explicit weight is
+// echoed, and out-of-range weight is 422 validation_failed (ADR-8).
+func TestO7ConnectionWeight(t *testing.T) {
+	e := newEnv(t)
+	resp, v := e.do(http.MethodPut, "/admin/api/providers/0",
+		`{"name":"weighted","base_url":"https://api.example.com/v1","connections":[{"api_key":"sk-a-123456789","enabled":true},{"api_key":"sk-b-123456789","enabled":true,"weight":25}]}`, "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("create = %d %v", resp.StatusCode, v)
+	}
+	conns, _ := v["connections"].([]any)
+	c0, _ := conns[0].(map[string]any)
+	c1, _ := conns[1].(map[string]any)
+	if c0["weight"] != float64(10) {
+		t.Fatalf("default weight = %v, want 10", c0["weight"])
+	}
+	if c1["weight"] != float64(25) {
+		t.Fatalf("explicit weight = %v, want 25", c1["weight"])
+	}
+	pid := toJS(v["id"])
+	// Validation: 0 is rejected, not treated as "omitted".
+	for _, bad := range []string{`0`, `101`, `-1`} {
+		body := `{"name":"bad","base_url":"https://api.example.com/v1","connections":[{"api_key":"sk-bad-123456789","enabled":true,"weight":` + bad + `}]}`
+		resp, v = e.do(http.MethodPut, "/admin/api/providers/0", body, "ok")
+		if resp.StatusCode != 422 || errorCode(t, v) != "validation_failed" {
+			t.Fatalf("weight %s = %d %v, want 422 validation_failed", bad, resp.StatusCode, v)
+		}
+	}
+	// Updating an existing connection without weight keeps the stored value;
+	// sending a new weight updates it.
+	cid := toJS(c1["id"])
+	upd := `{"name":"weighted","base_url":"https://api.example.com/v1","connections":[{"id":` + cid + `,"enabled":true}]}`
+	resp, v = e.do(http.MethodPut, "/admin/api/providers/"+pid, upd, "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("update without weight = %d %v", resp.StatusCode, v)
+	}
+	conns, _ = v["connections"].([]any)
+	c0, _ = conns[0].(map[string]any)
+	if c0["weight"] != float64(25) {
+		t.Fatalf("stored weight after update without weight = %v, want 25", c0["weight"])
+	}
+	upd = `{"name":"weighted","base_url":"https://api.example.com/v1","connections":[{"id":` + cid + `,"enabled":true,"weight":40}]}`
+	resp, v = e.do(http.MethodPut, "/admin/api/providers/"+pid, upd, "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("update with weight = %d %v", resp.StatusCode, v)
+	}
+	conns, _ = v["connections"].([]any)
+	c0, _ = conns[0].(map[string]any)
+	if c0["weight"] != float64(40) {
+		t.Fatalf("updated weight = %v, want 40", c0["weight"])
+	}
+}

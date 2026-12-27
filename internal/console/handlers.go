@@ -208,6 +208,7 @@ func (k *Console) putProvider(c fiber.Ctx, id int64) error {
 			ID      int64  `json:"id"`
 			APIKey  string `json:"api_key"`
 			Enabled bool   `json:"enabled"`
+			Weight  *int   `json:"weight"`
 		} `json:"connections"`
 	}
 	if err := c.Bind().Body(&body); err != nil {
@@ -215,7 +216,7 @@ func (k *Console) putProvider(c fiber.Ctx, id int64) error {
 	}
 	conns := make([]registry.ConnectionInput, 0, len(body.Connections))
 	for _, in := range body.Connections {
-		conns = append(conns, registry.ConnectionInput{ID: in.ID, APIKey: in.APIKey, Enabled: in.Enabled})
+		conns = append(conns, registry.ConnectionInput{ID: in.ID, APIKey: in.APIKey, Enabled: in.Enabled, Weight: in.Weight})
 	}
 	view, err := k.deps.Registry.SaveProvider(c.Context(), id, body.Name, body.BaseURL, conns, body.Enabled == nil || *body.Enabled)
 	if err != nil {
