@@ -268,20 +268,9 @@ func (k *Console) handleRoutingRules(c fiber.Ctx, rest string) error {
 	if trimmed == "" {
 		switch c.Method() {
 		case fiber.MethodGet:
-			page, pageSize := 1, 10
-			if raw := c.Query("page"); raw != "" {
-				n, err := strconv.Atoi(raw)
-				if err != nil || n < 1 {
-					return k.fail(c, 422, openaiapi.CodeValidationFailed, "page harus >= 1")
-				}
-				page = n
-			}
-			if raw := c.Query("page_size"); raw != "" {
-				n, err := strconv.Atoi(raw)
-				if err != nil || n < 1 || n > 100 {
-					return k.fail(c, 422, openaiapi.CodeValidationFailed, "page_size harus 1-100")
-				}
-				pageSize = n
+			page, pageSize, msg := parsePageQuery(c)
+			if msg != "" {
+				return k.fail(c, 422, openaiapi.CodeValidationFailed, msg)
 			}
 			out, err := k.deps.Registry.ListRules(c.Context(), page, pageSize)
 			if err != nil {
@@ -313,9 +302,9 @@ func (k *Console) handleRoutingRules(c fiber.Ctx, rest string) error {
 	if len(parts) > 2 {
 		return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
 	}
-	ruleID, err := strconv.ParseInt(parts[0], 10, 64)
+	ruleID, err := parseIDParam(parts[0], "routing rule")
 	if err != nil {
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, "id routing rule tidak valid")
+		return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
 	}
 
 	// POST /routing-rules/{id}/probe (O24).
@@ -490,20 +479,9 @@ func (k *Console) handleProviderModels(c fiber.Ctx, providerID int64, modelIDStr
 	if modelIDStr == "" {
 		switch c.Method() {
 		case fiber.MethodGet:
-			page, pageSize := 1, 10
-			if raw := c.Query("page"); raw != "" {
-				n, err := strconv.Atoi(raw)
-				if err != nil || n < 1 {
-					return k.fail(c, 422, openaiapi.CodeValidationFailed, "page harus >= 1")
-				}
-				page = n
-			}
-			if raw := c.Query("page_size"); raw != "" {
-				n, err := strconv.Atoi(raw)
-				if err != nil || n < 1 || n > 100 {
-					return k.fail(c, 422, openaiapi.CodeValidationFailed, "page_size harus 1-100")
-				}
-				pageSize = n
+			page, pageSize, msg := parsePageQuery(c)
+			if msg != "" {
+				return k.fail(c, 422, openaiapi.CodeValidationFailed, msg)
 			}
 			out, err := k.deps.Registry.ListModels(c.Context(), providerID, page, pageSize)
 			if err != nil {
@@ -532,9 +510,9 @@ func (k *Console) handleProviderModels(c fiber.Ctx, providerID int64, modelIDStr
 	}
 
 	// Item: PUT update (O16), DELETE (O17).
-	modelID, err := strconv.ParseInt(modelIDStr, 10, 64)
+	modelID, err := parseIDParam(modelIDStr, "model")
 	if err != nil {
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, "model_id tidak valid")
+		return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
 	}
 	switch c.Method() {
 	case fiber.MethodPut:

@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -102,9 +101,9 @@ func (k *Console) handleVirtualKeys(c fiber.Ctx, rest string) error {
 	if len(parts) != 1 {
 		return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
 	}
-	id, err := parseID(parts[0])
+	id, err := parseIDParam(parts[0], "virtual key")
 	if err != nil {
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, "id virtual key tidak valid")
+		return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
 	}
 	switch c.Method() {
 	case fiber.MethodGet:
@@ -126,20 +125,9 @@ func (k *Console) handleVirtualKeys(c fiber.Ctx, rest string) error {
 }
 
 func (k *Console) listVirtualKeys(c fiber.Ctx) error {
-	page, pageSize := 1, 10
-	if raw := c.Query("page"); raw != "" {
-		n, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || n < 1 {
-			return k.fail(c, 422, openaiapi.CodeValidationFailed, "page harus >= 1")
-		}
-		page = int(n)
-	}
-	if raw := c.Query("page_size"); raw != "" {
-		n, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || n < 1 || n > 100 {
-			return k.fail(c, 422, openaiapi.CodeValidationFailed, "page_size harus 1-100")
-		}
-		pageSize = int(n)
+	page, pageSize, msg := parsePageQuery(c)
+	if msg != "" {
+		return k.fail(c, 422, openaiapi.CodeValidationFailed, msg)
 	}
 	keys, err := k.deps.Access.ListVirtualKeys(c.Context(), page, pageSize)
 	if err != nil {
@@ -496,12 +484,4 @@ func (k *Console) renderVirtualKeyError(c fiber.Ctx, err error) error {
 		return k.failRegistry(c, err)
 	}
 	return k.failAccess(c, err)
-}
-
-func parseID(s string) (int64, error) {
-	n, err := strconv.ParseInt(s, 10, 64)
-	if err != nil || n <= 0 {
-		return 0, fmt.Errorf("not a positive integer")
-	}
-	return n, nil
 }

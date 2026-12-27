@@ -883,3 +883,40 @@ func TestMeEndpoint(t *testing.T) {
 		t.Fatalf("GET /me without session = %d %v, want 401 unauthorized_admin", resp.StatusCode, v)
 	}
 }
+
+// parsePageQuery is the one place paging query parameters are parsed:
+// defaults page=1 page_size=10, rejects page < 1 and page_size outside 1..100.
+func TestParsePageQuery(t *testing.T) {
+	cases := []struct {
+		query string
+		page  int
+		size  int
+		msg   string
+	}{
+		{"", 1, 10, ""},
+		{"page=2&page_size=50", 2, 50, ""},
+		{"page=0", 0, 0, "page harus >= 1"},
+		{"page=abc", 0, 0, "page harus >= 1"},
+		{"page_size=0", 0, 0, "page_size harus 1-100"},
+		{"page_size=101", 0, 0, "page_size harus 1-100"},
+		{"page_size=abc", 0, 0, "page_size harus 1-100"},
+	}
+	app := fiber.New()
+	var gotPage, gotSize int
+	var gotMsg string
+	app.Get("/", func(c fiber.Ctx) error {
+		gotPage, gotSize, gotMsg = parsePageQuery(c)
+		return nil
+	})
+	for _, tc := range cases {
+		gotPage, gotSize, gotMsg = 0, 0, ""
+		req := httptest.NewRequest(http.MethodGet, "/?"+tc.query, nil)
+		if _, err := app.Test(req); err != nil {
+			t.Fatal(err)
+		}
+		if gotPage != tc.page || gotSize != tc.size || gotMsg != tc.msg {
+			t.Errorf("parsePageQuery(%q) = (%d, %d, %q), want (%d, %d, %q)",
+				tc.query, gotPage, gotSize, gotMsg, tc.page, tc.size, tc.msg)
+		}
+	}
+}
