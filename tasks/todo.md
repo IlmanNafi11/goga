@@ -116,7 +116,7 @@ Checklist dari `plan.md §Routing v8`. Unit maju hanya bila proof command exit 0
 
 - [x] A1 — Platform: pragma SQLite per koneksi pool (temuan 1.1, kritis) (S, none)
 - [x] A2 — Proxy: relay status/body upstream non-retryable non-200 pada stream (temuan 1.2) (S, none)
-- [ ] A3 — Proxy/Access: hapus jalur scope `ModelPairs` mati (temuan 1.3) (S, none)
+- [x] A3 — Proxy/Access: hapus jalur scope `ModelPairs` mati (temuan 1.3) (S, none)
 - [ ] A4 — Console: pesan error validasi tanpa prefix sentinel internal (temuan 1.4) (S, none)
 - [ ] A5 — UI/Console: email admin di menu akun via `/admin/api/me` (temuan 1.5) (S, none)
 - [ ] A6 — Proxy: eviction state rate limiter per key (temuan 2.1) (S, none)
