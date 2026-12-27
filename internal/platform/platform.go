@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -85,7 +86,7 @@ func Open(cfg Config) (*DB, error) {
 			return nil, fmt.Errorf("platform: create db dir: %w", err)
 		}
 	}
-	sqldb, err := sql.Open("sqlite", cfg.Path)
+	sqldb, err := sql.Open("sqlite", sqliteDSN(cfg.Path))
 	if err != nil {
 		return nil, fmt.Errorf("platform: open %s: %w", cfg.Path, err)
 	}
@@ -94,10 +95,6 @@ func Open(cfg Config) (*DB, error) {
 	sqldb.SetMaxIdleConns(4)
 
 	db := &DB{DB: sqldb, path: cfg.Path}
-	if err := db.prepare(); err != nil {
-		sqldb.Close()
-		return nil, err
-	}
 	if err := db.migrate(); err != nil {
 		sqldb.Close()
 		return nil, err
@@ -105,19 +102,24 @@ func Open(cfg Config) (*DB, error) {
 	return db, nil
 }
 
-func (d *DB) prepare() error {
+// sqliteDSN builds the modernc.org/sqlite DSN so every pooled connection
+// applies the pragmas on open, not just the one prepare() ran on. The path
+// is encoded as a file: URI so relative and spaced paths stay intact.
+func sqliteDSN(path string) string {
+	u := url.URL{Scheme: "file", Path: path}
+	q := url.Values{}
 	for _, p := range []string{
-		`PRAGMA journal_mode=WAL`,
-		`PRAGMA busy_timeout=5000`,
-		`PRAGMA foreign_keys=ON`,
-		`PRAGMA synchronous=NORMAL`,
+		"busy_timeout(5000)",
+		"foreign_keys(1)",
+		"journal_mode(WAL)",
+		"synchronous(NORMAL)",
 	} {
-		if _, err := d.Exec(p); err != nil {
-			return fmt.Errorf("platform: %s: %w", p, err)
-		}
+		q.Add("_pragma", p)
 	}
-	return nil
+	u.RawQuery = q.Encode()
+	return u.String()
 }
+
 
 // migrationStep is one schema step; run is only called when its version is
 // not yet recorded in schema_migrations.

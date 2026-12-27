@@ -136,6 +136,45 @@ func TestPragmasV2(t *testing.T) {
 	}
 }
 
+// Every connection in the pool must carry the pragmas, not just whichever
+// one prepare() happened to run on. Four parallel db.Conn calls force four
+// connections; each must report foreign_keys=1 and busy_timeout=5000.
+func TestPragmasApplyToEveryPoolConnection(t *testing.T) {
+	db := open(t, filepath.Join(t.TempDir(), "goga.db"))
+	defer db.Close()
+
+	ctx := context.Background()
+	conns := make([]*sql.Conn, 0, 4)
+	for i := 0; i < 4; i++ {
+		c, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatalf("Conn %d: %v", i, err)
+		}
+		conns = append(conns, c)
+	}
+	defer func() {
+		for _, c := range conns {
+			c.Close()
+		}
+	}()
+	for i, c := range conns {
+		var fk int
+		if err := c.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&fk); err != nil {
+			t.Fatalf("conn %d foreign_keys: %v", i, err)
+		}
+		if fk != 1 {
+			t.Errorf("conn %d foreign_keys = %d, want 1", i, fk)
+		}
+		var busy int
+		if err := c.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&busy); err != nil {
+			t.Fatalf("conn %d busy_timeout: %v", i, err)
+		}
+		if busy != 5000 {
+			t.Errorf("conn %d busy_timeout = %d, want 5000", i, busy)
+		}
+	}
+}
+
 // Opening twice must not error nor duplicate the migration row (schema is
 // CREATE ... IF NOT EXISTS and the version insert is conditional).
 func TestOpenIdempotent(t *testing.T) {
