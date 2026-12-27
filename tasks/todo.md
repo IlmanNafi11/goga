@@ -121,7 +121,7 @@ Checklist dari `plan.md §Routing v8`. Unit maju hanya bila proof command exit 0
 - [x] A5 — UI/Console: email admin di menu akun via `/admin/api/me` (temuan 1.5) (S, none)
 - [x] A6 — Proxy: eviction state rate limiter per key (temuan 2.1) (S, none)
 - [x] A7 — Proxy/Registry: prune `failover.weights` dan `probeWeights` (temuan 2.2) (S, none)
-- [ ] A8 — Proxy/UI/Access: idle timer stream, trim cursors, batas cache policy (temuan 2.3, 2.4, 2.5) (M, none)
+- [x] A8 — Proxy/UI/Access: idle timer stream, trim cursors, batas cache policy (temuan 2.3, 2.4, 2.5) (M, none)
 - [ ] A9 — Registry: `ListProviders` dua query JOIN (temuan 3.1) (S, none)
 - [ ] A10 — Console: lookup referensi `listVirtualKeys` sekali per request (temuan 3.1) (S, A9)
 - [ ] A11 — Access/Registry: `ListUsers` dan `ListRules` satu query (temuan 3.2, 3.3) (S, A9)
