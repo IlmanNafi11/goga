@@ -120,7 +120,6 @@ func sqliteDSN(path string) string {
 	return u.String()
 }
 
-
 // migrationStep is one schema step; run is only called when its version is
 // not yet recorded in schema_migrations.
 type migrationStep struct {

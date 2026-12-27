@@ -32,13 +32,6 @@ const (
 	virtualKeyInternalUserPrefix = "virtual-key+"
 )
 
-// ModelPair binds a provider model to its provider and model name. It is the
-// resolved form of a provider_models grant.
-type ModelPair struct {
-	ProviderID int64
-	Model      string
-}
-
 // VirtualKeyScopeView is the stored grant set of one virtual key: ids from
 // api_key_provider_models (provider_models.id) and api_key_routing_rules.
 type VirtualKeyScopeView struct {
@@ -132,7 +125,6 @@ type VirtualKeyInput struct {
 type VirtualKeyScope struct {
 	Restricted       bool
 	ProviderModelIDs []int64
-	ModelPairs       []ModelPair
 	RuleIDs          []int64
 }
 
@@ -474,7 +466,6 @@ func clonePolicy(p VirtualKeyPolicy) VirtualKeyPolicy {
 	out := p
 	out.Scope.ProviderModelIDs = append([]int64(nil), p.Scope.ProviderModelIDs...)
 	out.Scope.RuleIDs = append([]int64(nil), p.Scope.RuleIDs...)
-	out.Scope.ModelPairs = append([]ModelPair(nil), p.Scope.ModelPairs...)
 	out.AllowedIPs = append([]netip.Prefix(nil), p.AllowedIPs...)
 	out.Limits.MaxTokens = cloneI64(p.Limits.MaxTokens)
 	out.Limits.MaxTokensPeriod = cloneStr(p.Limits.MaxTokensPeriod)

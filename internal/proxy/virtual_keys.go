@@ -195,18 +195,25 @@ func (p *Proxy) checkVirtualKey(c fiber.Ctx, apiKeyID int64, policy access.Virtu
 	return 0, "", ""
 }
 
+// modelPair binds a provider model to its provider and model name. It is the
+// resolved form of a provider_models grant.
+type modelPair struct {
+	ProviderID int64
+	Model      string
+}
+
 // grantedProviderModels resolves the policy's provider_model_id grants through
 // the registry's current provider model list. Dangling grants are dropped.
-func (p *Proxy) grantedProviderModels(policy access.VirtualKeyPolicy) []access.ModelPair {
+func (p *Proxy) grantedProviderModels(policy access.VirtualKeyPolicy) []modelPair {
 	if len(policy.Scope.ProviderModelIDs) == 0 {
 		return nil
 	}
 	refs := p.registry.ProviderModelRefs()
-	byID := make(map[int64]access.ModelPair, len(refs))
+	byID := make(map[int64]modelPair, len(refs))
 	for _, r := range refs {
-		byID[r.ID] = access.ModelPair{ProviderID: r.ProviderID, Model: r.Model}
+		byID[r.ID] = modelPair{ProviderID: r.ProviderID, Model: r.Model}
 	}
-	out := make([]access.ModelPair, 0, len(policy.Scope.ProviderModelIDs))
+	out := make([]modelPair, 0, len(policy.Scope.ProviderModelIDs))
 	for _, id := range policy.Scope.ProviderModelIDs {
 		if pair, ok := byID[id]; ok {
 			out = append(out, pair)
@@ -245,11 +252,6 @@ func (p *Proxy) scopeDecision(policy access.VirtualKeyPolicy, model string) (all
 	}
 
 	providers = make(map[int64]struct{})
-	for _, pair := range policy.Scope.ModelPairs {
-		if strings.ToLower(pair.Model) == want {
-			providers[pair.ProviderID] = struct{}{}
-		}
-	}
 	for _, pair := range p.grantedProviderModels(policy) {
 		if strings.ToLower(pair.Model) == want {
 			providers[pair.ProviderID] = struct{}{}
