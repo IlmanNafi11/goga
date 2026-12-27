@@ -31,7 +31,8 @@ Kode v2 yang dihapus bersama password flow: `invalid_credentials`, `password_req
 | O2 `Access.ValidateAPIKey` | Gateway Proxy | Access | Tidak ada (internal, satu caller) | `arch-check.sh` R3: hanya `internal/proxy`/`internal/console` yang boleh import Access |
 | O3 `Registry.Snapshot` | Gateway Proxy | Provider Registry | Admin Console (via CRUD, bukan Snapshot) | sama — R3 |
 | O4 `UsageLog.Submit` | Gateway Proxy | Usage Log | Tidak ada (internal, satu caller) | sama — R3 |
-| O5–O18 `/admin/api/*` | Admin Console (UI) | Access / Provider Registry / Usage Log | Tidak ada (single binary, tidak ada API publik admin) | R3 + binding hanya di `internal/console` |
+| O5–O24 `/admin/api/*` | Admin Console (UI) | Access / Provider Registry / Usage Log | Tidak ada (single binary, tidak ada API publik admin) | R3 + binding hanya di `internal/console` |
+| O25 `GET /v1/models` | Client coding eksternal (opencode, claude code, codex) | Gateway Proxy | Unknown (client publik) — sama dengan O1 | `request_log` menyimpan user-agent; discovery = query distinct user-agent sebelum perubahan breaking apa pun |
 
 Belum ada konsumen produksi (greenfield, repo kosong). `request_log` retensi 1 hari membatasi discovery window; untuk perubahan breaking `/v1` yang dipertanyakan, discovery dilakukan dengan query log sebelum perubahan, dan default-nya perubahan breaking ditolak — tambah operasi baru alih-alih mengubah yang lama.
 
@@ -85,12 +86,12 @@ Setiap operasi: 7 field wajib + satu contoh request dan satu contoh response.
 
 | Field | Isi |
 |---|---|
-| **Intent** | Meneruskan satu permintaan chat OpenAI-compatible dari Client coding ke satu connection provider, streaming atau non-streaming, dengan failover transparan sebelum first byte |
-| **Input** | Header `Authorization: Bearer <goga-apikey>`, `X-Request-Id` opsional (dibuat Goga bila absen). Body OpenAI chat completions: `model` (string, wajib), `messages` (array non-kosong, wajib), `stream` (bool opsional, default false), field OpenAI lain (`temperature`, `max_tokens`, `tools`, …) diteruskan verbatim ke provider |
+| **Intent** | Meneruskan satu permintaan chat OpenAI-compatible dari Client coding ke satu connection provider, streaming atau non-streaming, dengan failover transparan sebelum first byte. Bila `model` cocok dengan `routing_rules.identifier` (ADR-9), proxy me-resolve rule ke hop berurutan (target lalu fallback 1..N) dan mengirim model konkret tiap hop ke provider |
+| **Input** | Header `Authorization: Bearer <goga-apikey>`, `X-Request-Id` opsional (dibuat Goga bila absen). Body OpenAI chat completions: `model` (string, wajib; bisa berupa model biasa atau rule identifier), `messages` (array non-kosong, wajib), `stream` (bool opsional, default false), field OpenAI lain (`temperature`, `max_tokens`, `tools`, …) diteruskan verbatim ke provider |
 | **Output** | Non-stream: objek `chat.completion` OpenAI (id, object, created, model, choices[].message, usage.prompt_tokens/completion_tokens/total_tokens). Stream: `Content-Type: text/event-stream`, event `data: <chat.completion.chunk>`, diakhiri `data: [DONE]`. `X-Request-Id` selalu ada di response |
-| **Failures** | `invalid_api_key`/`api_key_expired` → 401 (jangan retry); `invalid_request`/`unsupported_endpoint` → 400/404 (perbaiki); `provider_unavailable` → 502 setelah failover habis (retry backoff); `no_provider_configured` → 503 (retry setelah admin konfigurasi); `apikey_store_unavailable` → 503 (retry backoff); `internal_error` → 500; gagal setelah first byte → SSE error event + `[DONE]` (jangan retry otomatis) |
+| **Failures** | `invalid_api_key`/`api_key_expired` → 401 (jangan retry); `invalid_request`/`unsupported_endpoint` → 400/404 (perbaiki); `provider_unavailable` → 502 setelah failover habis (termasuk semua hop rule gagal) (retry backoff); `no_provider_configured` → 503 (retry setelah admin konfigurasi); `apikey_store_unavailable` → 503 (retry backoff); `internal_error` → 500; gagal setelah first byte → SSE error event + `[DONE]` (jangan retry otomatis) |
 | **Idempotency** | Tidak idempoten (biaya token); tidak ada idempotency key; caller tidak boleh retry setelah first byte; retry sebelum first byte aman dilakukan Goga sendiri (maks 3 percobaan) |
-| **Timeout & retry** | Client timeout milik client; Goga: connect/header timeout provider 10 s, idle stream 120 s; failover error-only pada 401/429/5xx/timeout ke connection lain maks 3 percobaan total, hanya sebelum first byte; cooldown in-mem per connection, tanpa prober |
+| **Timeout & retry** | Client timeout milik client; Goga: connect/header timeout provider 10 s, idle stream 120 s; failover error-only pada 401/429/5xx/timeout ke connection/hop lain maks 3 percobaan total, hanya sebelum first byte; cooldown in-mem per connection, tanpa prober; untuk routing rule, hop dicoba target lalu fallback 1..N, hop yang provider/modelnya tidak ada/disabled dianggap gagal tanpa memakai percobaan upstream |
 | **Volume** | Puncak 50 SSE stream paralel + 20 rps non-stream; payload request ≥ 1 KB, response hingga beberapa MB (stream di-buffer per chunk, bukan per response) |
 
 Contoh request:
@@ -177,9 +178,9 @@ Contoh output:
 
 | Field | Isi |
 |---|---|
-| **Intent** | Memberikan salinan read-only semua connection aktif (provider enabled, connection enabled) beserta generation cache untuk keputusan pemilihan connection di proxy; `Weight` dipakai proxy untuk membagi traffic antar key milik provider yang sama |
-| **Input** | Tidak ada (snapshot in-mem; generation di-bump oleh `Invalidate()` saat Admin Console mengubah provider/connection) |
-| **Output** | `[]Connection{ID int64, ProviderID int64, BaseURL string, Secret string, Enabled bool, Weight int}` + `generation uint64`. `Secret` hanya untuk header upstream, tidak pernah keluar ke response/log. `Weight` = integer 1..100 (default 10, `connections.weight`, ADR-8); selection memilih connection enabled secara proporsional terhadap weight |
+| **Intent** | Memberikan salinan read-only semua connection aktif (provider enabled, connection enabled) beserta generation cache untuk keputusan pemilihan connection di proxy; `Weight` dipakai proxy untuk membagi traffic antar key milik provider yang sama. Sejak ADR-9, Provider Registry juga menyediakan `RoutingSnapshot() ([]RoutingRule, uint64)` (semua rule + hop berurutan) yang di-invalidate oleh perubahan provider, model, maupun rule |
+| **Input** | Tidak ada (snapshot in-mem; generation di-bump oleh `Invalidate()` saat Admin Console mengubah provider/connection/model/rule) |
+| **Output** | `[]Connection{ID int64, ProviderID int64, BaseURL string, Secret string, Enabled bool, Weight int}` + `generation uint64`. `Secret` hanya untuk header upstream, tidak pernah keluar ke response/log. `Weight` = integer 1..100 (default 10, `connections.weight`, ADR-8); selection memilih connection enabled secara proporsional terhadap weight. `RoutingSnapshot()` mengembalikan `[]RoutingRule{ID int64, Identifier string, Hops []RouteHop{Position int, ProviderID int64, Model string}}` urut `position` ascending |
 | **Failures** | Tidak ada error di hot path; snapshot kosong = proxy menjawab `no_provider_configured` 503; reload gagal setelah `Invalidate()` → proxy memakai snapshot terakhir dan mencatat `internal_error` di log (tidak memblokir traffic) |
 | **Idempotency** | Aman di-retry (read-only, snapshot immutable) |
 | **Timeout & retry** | In-mem, < 1 ms; tanpa retry; reload dari SQLite dijaga single-flight, timeout 2 s |
@@ -208,7 +209,7 @@ Contoh output:
 | Field | Isi |
 |---|---|
 | **Intent** | Mencatat tepat satu baris per Client request yang selesai (retry internal dicatat di field `attempts`, bukan baris baru), di luar jalur kritis response |
-| **Input** | `LogEvent{RequestID string (wajib, unik), UserID, APIKeyID, ProviderID, ConnectionID int64, Endpoint string, Model string, Status int (HTTP ke client), ErrorCode string (kosong bila sukses; di tengah stream SSE status tetap 200 dengan ErrorCode terisi), Attempts int, PromptTokens, CompletionTokens int (NULL bila provider tidak melaporkan usage), LatencyMS int (sentinel 0 hanya untuk error di tengah stream SSE — first byte sudah terkirim), UserAgent string (NULL bila client tidak mengirim), StartedAt time.Time (UTC)}`. Tidak pernah memuat pesan chat, apikey, atau secret connection. Bentuk kolom DB: `schema.sql` |
+| **Input** | `LogEvent{RequestID string (wajib, unik), UserID, APIKeyID, ProviderID, ConnectionID int64, Endpoint string, Model string, Status int (HTTP ke client), ErrorCode string (kosong bila sukses; di tengah stream SSE status tetap 200 dengan ErrorCode terisi), Attempts int, PromptTokens, CompletionTokens int (NULL bila provider tidak melaporkan usage), LatencyMS int (sentinel 0 hanya untuk error di tengah stream SSE — first byte sudah terkirim), UserAgent string (NULL bila client tidak mengirim), StartedAt time.Time (UTC), RoutingRuleID int64 (0 = NULL: tanpa routing rule), ResolvedModel string ("" = NULL: tidak ada hop yang menjawab; selain itu model provider konkret yang menjawab)}`. Tidak pernah memuat pesan chat, apikey, atau secret connection. Bentuk kolom DB: `schema.sql` |
 | **Output** | `error` nil bila event masuk antrean (atau tersimpan lewat fallback sinkron); non-nil hanya bila baris tidak bisa dipastikan tersimpan |
 | **Failures** | `ErrQueueFull` (buffer penuh > 10 ms) → Usage Log melakukan insert sinkron sekali; gagal juga → `ErrStoreUnavailable` → proxy mencatat `request_id` di stderr terstruktur dan tetap menyelesaikan response client (log tidak boleh menggagalkan request, rank 2) |
 | **Idempotency** | Idempoten per `RequestID` (unique index; duplikat diabaikan) — aman bila proxy mengirim ulang event yang sama |
@@ -352,7 +353,7 @@ Contoh response (200):
 |---|---|
 | **Intent** | Membaca log request dengan filter dan pagination cursor untuk konsol admin |
 | **Input** | Query opsional: `user_id` (int64), `model` (string), `status` (int), `status_group` (`success` = status 200 dan `error_code` kosong; `error` = sisanya termasuk 200 mid-stream; nilai lain 422), `error_code` (string), `from`/`to` (RFC3339), `cursor` (opaque, dari response sebelumnya), `limit` (1–200, default 50) |
-| **Output** | 200: `{"rows": [LogEvent…], "next_cursor": string|null}`; baris punya field sama dengan input O4, urut `started_at` menurun |
+| **Output** | 200: `{"rows": [LogEvent…], "next_cursor": string|null}`; baris punya field sama dengan input O4 (termasuk field additive `routing_rule_id` dan `resolved_model`, keduanya nullable, ADR-9), urut `started_at` menurun |
 | **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `validation_failed` 422 (filter tak valid, limit di luar 1–200); `internal_error` 500 |
 | **Idempotency** | Aman di-retry (read-only) |
 | **Timeout & retry** | p95 ≤ 200 ms; aman retry |
@@ -388,7 +389,9 @@ Contoh response (200):
       "completion_tokens": 2,
       "latency_ms": 412,
       "user_agent": "opencode/1.0",
-      "started_at": "2026-12-21T10:00:00Z"
+      "started_at": "2026-12-21T10:00:00Z",
+      "routing_rule_id": 3,
+      "resolved_model": "gpt-4o"
     }
   ],
   "next_cursor": null
@@ -767,6 +770,320 @@ Pemetaan alasan error yang ditampilkan UI (spec `specs/providers.md` Probe behav
 | Timeout | 0 | `provider_unavailable` | `No response within 30s` |
 | Tanpa connection enabled | 0 | `no_provider_configured` | `No enabled connection on this provider` |
 
+### O19 — `GET /admin/api/routing-rules` (Admin Console → Provider Registry)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Membaca daftar routing rule dengan pagination halaman (server-side) untuk tabel Routing rules di console |
+| **Input** | Sesi admin (`goga_session` cookie); query `page` (int ≥ 1, default 1), `page_size` (int 1–100, default 10) |
+| **Output** | 200: `{"rules": [RuleView…], "total": int, "page": int, "page_size": int}` urut `id ASC` deterministik. `RuleView = {"id": int64, "identifier": string, "target": RuleHopView, "fallbacks": [RuleHopView…], "created_at": string, "updated_at": string}`; `RuleHopView = {"provider_id": int64, "provider_name": string, "provider_missing": bool, "model": string}`. `provider_name` di-resolve via LEFT JOIN ke `providers`; provider yang sudah dihapus → `provider_name: ""`, `provider_missing: true` (hop tetap ditampilkan, ADR-9). `fallbacks` selalu array (bukan null), urut posisi 1..N |
+| **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `validation_failed` 422 (`page` < 1, `page_size` di luar 1–100); `internal_error` 500 |
+| **Idempotency** | Read-only — aman di-retry |
+| **Timeout & retry** | p95 ≤ 50 ms; aman retry |
+| **Volume** | ≤ 5 rps; payload ≤ 200 KB |
+
+Contoh request (parameter):
+
+```json
+{
+  "page": 1,
+  "page_size": 10
+}
+```
+
+Contoh response (200):
+
+```json
+{
+  "rules": [
+    {
+      "id": 3,
+      "identifier": "fast-chat",
+      "target": { "provider_id": 2, "provider_name": "openai-prod", "provider_missing": false, "model": "gpt-4o" },
+      "fallbacks": [
+        { "provider_id": 4, "provider_name": "azure-east", "provider_missing": false, "model": "gpt-4o-mini" },
+        { "provider_id": 5, "provider_name": "groq-cloud", "provider_missing": false, "model": "llama-3.3-70b" }
+      ],
+      "created_at": "2026-12-26T10:00:00Z",
+      "updated_at": "2026-12-26T10:00:00Z"
+    }
+  ],
+  "total": 6,
+  "page": 1,
+  "page_size": 10
+}
+```
+
+### O20 — `POST /admin/api/routing-rules` (Admin Console → Provider Registry)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Membuat routing rule baru: alias `identifier` dengan satu target dan fallback berurutan; menambah entry ke snapshot proxy |
+| **Input** | Sesi admin; body `{"identifier": string (wajib, `^[a-z0-9][a-z0-9.-]{0,47}$`, unik global case-insensitive), "target": {"provider_id": int64, "model": string} (wajib; provider ada dan model ada di `provider_models` provider itu), "fallbacks": [{"provider_id": int64, "model": string}] (opsional, default []; maks 9 baris; tiap baris harus lengkap dan valid; duplikat pair diizinkan)}` |
+| **Output** | 201: `RuleView` (bentuk sama dengan elemen `rules` O19) |
+| **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `invalid_request` 400 (body bukan JSON); `validation_failed` 422 (identifier format salah/kosong, model kosong, model tidak ada di `provider_models` provider itu, `provider_id` ≤ 0, fallback > 9, fallback tidak lengkap); `provider_not_found` 404 (provider_id tidak ada); `conflict` 409 (identifier sudah dipakai, case-insensitive); `internal_error` 500 |
+| **Idempotency** | Tidak idempoten — POST kedua dengan identifier sama → 409 `conflict` |
+| **Timeout & retry** | p95 ≤ 100 ms; aman retry hanya setelah cek 409 |
+| **Volume** | ≤ 1 rps; payload ≤ 16 KB |
+
+Contoh request:
+
+```json
+{
+  "identifier": "fast-chat",
+  "target": { "provider_id": 2, "model": "gpt-4o" },
+  "fallbacks": [
+    { "provider_id": 4, "model": "gpt-4o-mini" },
+    { "provider_id": 5, "model": "llama-3.3-70b" }
+  ]
+}
+```
+
+Contoh response (201):
+
+```json
+{
+  "id": 3,
+  "identifier": "fast-chat",
+  "target": { "provider_id": 2, "provider_name": "openai-prod", "provider_missing": false, "model": "gpt-4o" },
+  "fallbacks": [
+    { "provider_id": 4, "provider_name": "azure-east", "provider_missing": false, "model": "gpt-4o-mini" },
+    { "provider_id": 5, "provider_name": "groq-cloud", "provider_missing": false, "model": "llama-3.3-70b" }
+  ],
+  "created_at": "2026-12-26T10:00:00Z",
+  "updated_at": "2026-12-26T10:00:00Z"
+}
+```
+
+### O21 — `GET /admin/api/routing-rules/{id}` (Admin Console → Provider Registry)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Membaca satu routing rule lengkap (target + fallback) untuk dialog Edit |
+| **Input** | Path `id` (int64, wajib), sesi admin |
+| **Output** | 200: `RuleView` sama dengan O19 |
+| **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `validation_failed` 422 (id bukan angka); `not_found` 404 (id tidak ada); `internal_error` 500 |
+| **Idempotency** | Read-only — aman di-retry |
+| **Timeout & retry** | p95 ≤ 50 ms; aman retry |
+| **Volume** | ≤ 5 rps |
+
+Contoh request (parameter):
+
+```json
+{
+  "id": 3
+}
+```
+
+Contoh response (200):
+
+```json
+{
+  "id": 3,
+  "identifier": "fast-chat",
+  "target": { "provider_id": 2, "provider_name": "openai-prod", "provider_missing": false, "model": "gpt-4o" },
+  "fallbacks": [
+    { "provider_id": 4, "provider_name": "azure-east", "provider_missing": false, "model": "gpt-4o-mini" }
+  ],
+  "created_at": "2026-12-26T10:00:00Z",
+  "updated_at": "2026-12-26T10:00:00Z"
+}
+```
+
+### O22 — `PUT /admin/api/routing-rules/{id}` (Admin Console → Provider Registry)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Mengganti penuh satu routing rule: identifier, target, dan seluruh daftar fallback (urutan = urutan array); menambah entry ke snapshot proxy |
+| **Input** | Path `id` (int64), sesi admin; body sama dengan O20 `{"identifier", "target", "fallbacks"}` — field yang tidak dikirim dianggap kosong (full replace) |
+| **Output** | 200: `RuleView` hasil akhir |
+| **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `invalid_request` 400; `validation_failed` 422 (aturan sama dengan O20); `provider_not_found` 404 (provider_id hop tidak ada); `not_found` 404 (rule id tidak ada); `conflict` 409 (identifier baru sudah dipakai rule lain, case-insensitive); `internal_error` 500 |
+| **Idempotency** | Idempoten per isi body (PUT penuh) |
+| **Timeout & retry** | p95 ≤ 100 ms; aman retry |
+| **Volume** | ≤ 1 rps; payload ≤ 16 KB |
+
+Contoh request:
+
+```json
+{
+  "identifier": "fast-chat",
+  "target": { "provider_id": 2, "model": "gpt-4o" },
+  "fallbacks": [
+    { "provider_id": 5, "model": "llama-3.3-70b" },
+    { "provider_id": 4, "model": "gpt-4o-mini" }
+  ]
+}
+```
+
+Contoh response (200):
+
+```json
+{
+  "id": 3,
+  "identifier": "fast-chat",
+  "target": { "provider_id": 2, "provider_name": "openai-prod", "provider_missing": false, "model": "gpt-4o" },
+  "fallbacks": [
+    { "provider_id": 5, "provider_name": "groq-cloud", "provider_missing": false, "model": "llama-3.3-70b" },
+    { "provider_id": 4, "provider_name": "azure-east", "provider_missing": false, "model": "gpt-4o-mini" }
+  ],
+  "created_at": "2026-12-26T10:00:00Z",
+  "updated_at": "2026-12-26T10:05:00Z"
+}
+```
+
+### O23 — `DELETE /admin/api/routing-rules/{id}` (Admin Console → Provider Registry)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Menghapus satu routing rule beserta seluruh hop-nya (ON DELETE CASCADE) dan meng-invalidate snapshot proxy |
+| **Input** | Path `id` (int64), sesi admin |
+| **Output** | 204 tanpa body |
+| **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `validation_failed` 422 (id bukan angka); `not_found` 404 (id tidak ada); `internal_error` 500 |
+| **Idempotency** | Tidak idempoten — panggilan kedua 404 `not_found` (sama dengan O13/O17) |
+| **Timeout & retry** | p95 ≤ 100 ms; jangan retry tanpa cek 404 |
+| **Volume** | ≤ 1 rps |
+
+Contoh request (parameter):
+
+```json
+{
+  "id": 3
+}
+```
+
+Contoh response (204, body kosong):
+
+```json
+{
+  "deleted": true
+}
+```
+
+### O24 — `POST /admin/api/routing-rules/{id}/probe` (Admin Console → Provider Registry)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Operator menekan Probe pada baris rule: Goga mencoba hop berurutan (target lalu fallback 1..N) dengan satu chat completion non-stream minimal per hop sampai satu hop menjawab HTTP 200, mengukur TTFT + latency tiap hop, dan melaporkan hasil per hop. Tidak menulis `request_log`, tidak menyentuh cooldown proxy, bukan health-check berkala (ADR-3, ADR-9) |
+| **Input** | Path `id` (int64 rule), sesi admin; tanpa body |
+| **Output** | 200: `{"ok": bool, "rule_id": int64, "identifier": string, "answered": {"hop": int, "role": "target"\|"fallback", "provider_id": int64, "provider_name": string, "model": string} \| null, "hops": [{"hop": int, "role": "target"\|"fallback", "provider_id": int64, "provider_name": string, "model": string, "ok": bool, "ttft_ms": int, "latency_ms": int, "http_status": int, "error_code": string, "message": string}]}`. `hop` = posisi di rule (0 = target, 1..N = fallback); `hops` urut hop sampai hop yang menjawab (atau semua bila tidak ada yang menjawab). Hop yang provider/modelnya tidak ada, disabled, atau tanpa enabled connection → `ok:false` dengan `error_code` `not_found`/`provider_not_found`/`no_provider_configured`, `http_status` 0, tanpa panggilan upstream. `ok:true` bila ada hop yang menjawab 200 (`answered` = hop tersebut); `ok:false` + `answered:null` bila semua gagal. `error_code` per hop memakai daftar tertutup O18 (`invalid_api_key`, `not_found`, `rate_limited`, `provider_unavailable`, `no_provider_configured`). `message` ringkas tanpa secret dan tanpa body mentah upstream |
+| **Failures** | Amplop biasa untuk request tidak valid: `unauthorized_admin` 401; `forbidden_admin` 403; `validation_failed` 422 (id bukan angka); `not_found` 404 (rule tidak ada); `internal_error` 500. Kegagalan operasional upstream per hop dijawab 200 dengan hasil hop |
+| **Idempotency** | Tidak idempoten — tiap hop yang bisa menghubungi provider mengonsumsi token provider; tanpa retry otomatis |
+| **Timeout & retry** | Timeout server 30 s per hop; UI memakai timeout per call = 30 s × (1 + jumlah fallback) (maks 10 hop = 300 s); tanpa retry otomatis; p95 per hop ≤ 30 s |
+| **Volume** | ≤ 1 rps; satu probe rule dari UI; payload ≤ 8 KB |
+
+Contoh request (parameter):
+
+```json
+{
+  "id": 3
+}
+```
+
+Contoh response (200, sukses via fallback):
+
+```json
+{
+  "ok": true,
+  "rule_id": 3,
+  "identifier": "fast-chat",
+  "answered": {
+    "hop": 1,
+    "role": "fallback",
+    "provider_id": 4,
+    "provider_name": "azure-east",
+    "model": "gpt-4o-mini"
+  },
+  "hops": [
+    {
+      "hop": 0,
+      "role": "target",
+      "provider_id": 2,
+      "provider_name": "openai-prod",
+      "model": "gpt-4o",
+      "ok": false,
+      "ttft_ms": 0,
+      "latency_ms": 870,
+      "http_status": 502,
+      "error_code": "provider_unavailable",
+      "message": "Upstream returned 502."
+    },
+    {
+      "hop": 1,
+      "role": "fallback",
+      "provider_id": 4,
+      "provider_name": "azure-east",
+      "model": "gpt-4o-mini",
+      "ok": true,
+      "ttft_ms": 420,
+      "latency_ms": 1240,
+      "http_status": 200,
+      "error_code": "",
+      "message": "OK"
+    }
+  ]
+}
+```
+
+Contoh response (200, semua hop gagal):
+
+```json
+{
+  "ok": false,
+  "rule_id": 3,
+  "identifier": "fast-chat",
+  "answered": null,
+  "hops": [
+    {
+      "hop": 0,
+      "role": "target",
+      "provider_id": 2,
+      "provider_name": "openai-prod",
+      "model": "gpt-4o",
+      "ok": false,
+      "ttft_ms": 0,
+      "latency_ms": 0,
+      "http_status": 0,
+      "error_code": "no_provider_configured",
+      "message": "No enabled connection on this provider."
+    }
+  ]
+}
+```
+
+### O25 — `GET /v1/models` (Client → Gateway Proxy)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Memberikan daftar model yang bisa dipanggil Client lewat API key: semua rule identifier (alias routing rule) dan semua model terdaftar di `provider_models`, dalam bentuk list OpenAI-compatible. Saat ini tidak ada scope per virtual key (ADR virtual key berikutnya), jadi semua rule dan model yang terdaftar dikembalikan untuk API key valid mana pun |
+| **Input** | Header `Authorization: Bearer <goga-apikey>`; opsional `X-Request-Id` (sama dengan O1) |
+| **Output** | 200 `Content-Type: application/json`: `{"object": "list", "data": [{"id": string, "object": "model", "created": int64, "owned_by": "goga"}]}`. `id` = semua rule identifier (urut ascending) diikuti semua `provider_models.model` (urut ascending), deduplikasi (identifier yang sama dengan model id muncul sekali). `created` = unix timestamp saat response dibuat. `X-Request-Id` selalu ada di response |
+| **Failures** | `invalid_api_key` 401 / `api_key_expired` 401 (sama dengan O1, jangan retry); `apikey_store_unavailable` 503 (retry backoff); `internal_error` 500; method selain GET → 405 dengan amplop `invalid_request` (konsisten dengan O1) |
+| **Idempotency** | Read-only — aman di-retry; tidak menulis `request_log` (bukan traffic model) |
+| **Timeout & retry** | Goga: auth p99 ≤ 20 ms + baca daftar dari Registry (single query, < 10 ms); tanpa retry internal |
+| **Volume** | Puncak 20 rps; payload ≤ 100 KB (ratusan model + rule) |
+
+Contoh request:
+
+```json
+{
+  "authorization": "Bearer sk-goga-7Qm2Xr9Tk4Lb1Nc8Vd3F"
+}
+```
+
+Contoh response (200):
+
+```json
+{
+  "object": "list",
+  "data": [
+    { "id": "fast-chat", "object": "model", "created": 1766300000, "owned_by": "goga" },
+    { "id": "smart-code", "object": "model", "created": 1766300000, "owned_by": "goga" },
+    { "id": "gpt-4o", "object": "model", "created": 1766300000, "owned_by": "goga" },
+    { "id": "gpt-4o-mini", "object": "model", "created": 1766300000, "owned_by": "goga" }
+  ]
+}
+```
+
 ## Aturan perubahan (breaking change)
 
 - **Additive only, tanpa nomor versi** untuk `/v1` dan `/admin/api`: producer menambah field hanya sebagai opsional; consumer JSON mengabaikan field tak dikenal (Go: jangan pakai `DisallowUnknownFields`); producer tidak pernah memakai ulang nama field dengan makna baru.
@@ -782,6 +1099,7 @@ Pemetaan alasan error yang ditampilkan UI (spec `specs/providers.md` Probe behav
   - Menambah O9 `auth/login`, O10 `auth/password`, cookie sesi `goga_session`, kode `invalid_credentials`/`password_required`/`weak_password` → **non-breaking** (operasi/field baru; caller lama mengabaikan). (Kemudian dihapus oleh ADR-7 di bawah.)
   - **ADR-7 (2026-12-26)**: mengganti O9 `POST /admin/api/auth/login` dan O10 `POST /admin/api/auth/password` dengan O9 `GET /admin/api/auth/google` dan O10 `GET /admin/api/auth/callback`; menghapus kode `invalid_credentials`, `password_required`, `weak_password`; menambah `oauth_state_invalid`, `oauth_denied`; menghapus Auth0 Bearer. Klasifikasi: **breaking** untuk O9/O10 dan daftar kode error (endpoint/token dihapus) — diizinkan karena belum ada consumer produksi (single binary, rilis v0.1.0 pra-publik, admin operator hanya UI bawaan) sesuai [ADR-7](decisions/ADR-7-google-signin-only.md). `goga_session` cookie tetap nama dan bentuknya (token HMAC berubah ke 3 field `<id>.<exp>.<sig>`).
   - **ADR-8 (2026-12-26)**: menambah field opsional `weight` (1..100, default 10) pada connection di O7 dan pada output `ConnectionView`, menambah `Weight` pada O3 snapshot, dan menambah ops baru O14–O18 (`GET/POST /admin/api/providers/{id}/models`, `PUT/DELETE /admin/api/providers/{id}/models/{model_id}`, `POST /admin/api/providers/{id}/probe`). Klasifikasi: **non-breaking** (field opsional tambahan; caller lama mengabaikan `weight`; tanpa kode error baru; tanpa mengubah urutan/default field lama). Tidak ada consumer yang berhenti bekerja — sesuai [ADR-4](decisions/ADR-4-additive-contract-evolution.md).
+  - **ADR-9 (2026-12-27)**: menambah ops baru O19–O24 (`GET/POST /admin/api/routing-rules`, `GET/PUT/DELETE /admin/api/routing-rules/{id}`, `POST /admin/api/routing-rules/{id}/probe`), menambah O25 `GET /v1/models`, menambah field nullable `routing_rule_id` + `resolved_model` pada baris O8/O12 (additive), dan memperluas O1 agar `model` yang cocok dengan rule identifier di-resolve ke hop rule. Klasifikasi: **non-breaking** untuk O1/O8/O12 (field tambahan nullable, perilaku model mentah tidak berubah; `/v1/models` sebelumnya 404 `unsupported_endpoint`, sekarang operasi baru tanpa mengubah bentuk error). Tidak ada kode error baru (memakai `conflict`, `not_found`, `provider_not_found`, `validation_failed`, `invalid_request`, `unauthorized_admin`, `forbidden_admin`, `internal_error`). Sesuai [ADR-4](decisions/ADR-4-additive-contract-evolution.md) dan [ADR-9](decisions/ADR-9-routing-rules.md).
 
 ## Check
 

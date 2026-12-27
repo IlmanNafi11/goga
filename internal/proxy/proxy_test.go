@@ -95,6 +95,7 @@ func newEnv(t *testing.T, opts ...Option) *testEnv {
 	env.proxy = New(acc, reg, ul, opts...)
 	env.app = fiber.New()
 	env.app.All("/v1/chat/completions", env.proxy.Handler())
+	env.app.All("/v1/models", env.proxy.ModelsHandler())
 	env.app.All("/*", env.proxy.Handler())
 	return env
 }
@@ -315,7 +316,7 @@ func TestInvalidRequest(t *testing.T) {
 
 func TestUnsupportedEndpoint(t *testing.T) {
 	e := newEnv(t)
-	resp := e.do(http.MethodGet, "/v1/models", "", e.bearer())
+	resp := e.do(http.MethodGet, "/v1/embeddings", "", e.bearer())
 	if resp.StatusCode != 404 || decodeError(t, resp)["code"] != "unsupported_endpoint" {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}

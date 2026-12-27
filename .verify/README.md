@@ -76,9 +76,10 @@ ones need earlier state):
 | `f0-page.sh` | F0 | page, assets, SPA deep links, shell/route labels, traversal 404, no token/password prompt |
 | `f1-admin-auth.sh` | F1 | Google start redirect (PKCE/state/nonce/query), bad state, missing state, denied, non-allowlisted 403, token-exchange failure, allowlisted login + cookie flags, re-login, logout; leaves the cookie jar |
 | `f2-providers.sh` | F2 | create/list/get/update, empty provider, 422/409/404 shapes, disable → proxy 503 → re-enable → 200, delete 204 then 404 |
-| `f3-chat.sh` | F3 | creates a user + key, then `POST /v1/chat/completions` (auth/body errors, non-stream, stream, `/v1/models` 404, failover) |
+| `f3-chat.sh` | F3 | creates a user + key, then `POST /v1/chat/completions` (auth/body errors, non-stream, stream, `/v1/models`, unsupported endpoint 404, failover) |
 | `f5-logs.sh` | F5 | `GET /admin/api/logs` with status/status_group/model/time filters, cursor, limit, 401 |
 | `f6-dashboard.sh` | F6 | `GET /admin/api/dashboard` matches the log rows; 401 without session; bundle labels |
+| `f7-routing-rules.sh` | F7 | creates models + a routing rule over them, `GET /v1/models` includes the rule identifier, chats via the rule identifier and checks the log row (`model`, `routing_rule_id`, `resolved_model`), probes the rule (O24), updates (O22) and deletes (O23) it |
 | `f4-keys.sh` | F4 | user, issue/list/revoke keys, key works then is refused (and stays listed revoked), key is not a console session |
 
 Stable handles used: HTTP paths and methods, HTTP status codes, JSON fields

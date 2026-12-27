@@ -64,3 +64,18 @@ Checklist dari [plan.md §Routing v4](plan.md) dan ADR-8. Unit maju hanya bila p
 ^- [x] X7 — UI System parity sisanya (sidebar, bottom nav labels, dll) (M, X1)
 ^- [x] X8 — e2e + harness + docs final (M, X4 X6 X7)
 ^- [ ] **CP-X** — final gate: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`
+
+## v5 — Routing rules: halaman lengkap + domain backend ([plan.md §Routing v5](plan.md))
+
+Checklist dari [plan.md §Routing v5](plan.md) dan ADR-9. Unit maju hanya bila proof command exit 0; satu unit = satu commit.
+
+^- [x] D-R ADR-9 + schema v5 + contracts O19–O25 + data-check + domain/building-blocks/fitness + flow-routing-rule.svg + ui-system Routing rules (design)
+^- [x] Y1 — schema v5 + registry routing rules CRUD/snapshot (L, none)
+^- [x] Y2 — proxy resolusi rule identifier + hop failover (L, Y1)
+^- [x] Y3 — usage log kolom routing_rule_id/resolved_model + `GET /v1/models` O25 (M, Y1)
+^- [x] Y4 — rule probe O24 registry + console (M, Y1, Y2)
+^- [x] Y5 — console CRUD routing rules O19–O23 (M, Y1, Y4)
+^- [x] Y6 — UI list/table/cards/pagination/delete/probe (L, Y5)
+^- [x] Y7 — UI create/edit dialog + combobox + drag reorder + validation (L, Y6)
+^- [x] Y8 — e2e + harness + docs final (M, Y5, Y7)
+^- [x] **CP-Y** — final gate: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`

@@ -464,3 +464,86 @@ Rincian lengkap + asumsi A1–A5: `docs/architecture/plan.md` §Routing v4.
 | W10 Routing rules + Virtual keys | L | W9 | `go test ./internal/console/ -run UI` |
 | W11 docs + diagrams | L | W2, W6 | `./scripts/arch-check.sh && ./scripts/contract-check.sh && ./scripts/data-check.sh` |
 | W12 e2e + harness + runbook | M | W11 | `go test ./test/e2e/ && make verify` |
+
+## Routing v5 (2026-12-27) — Routing rules: halaman lengkap + domain backend (ADR-9)
+
+Restated request: halaman Routing rules console punya semua kemampuan desain Straye (tabel rules ber-pagination, dialog create/edit target + fallback drag reorder, probe per target/fallback + chain probe, delete confirm) dan domain routing rules di backend Go (schema v5, CRUD admin O19–O24, resolusi rule identifier di proxy O1, `GET /v1/models` O25).
+
+Rincian lengkap + asumsi A1–A6: `docs/architecture/plan.md` §Routing v5. Keputusan: [ADR-9](../docs/architecture/decisions/ADR-9-routing-rules.md). UI blueprint: `docs/architecture/ui-system.md` §"Routing rules page — Straye parity & backend design".
+
+### Y1: Schema v5 + registry routing rules entity (O19–O23)
+
+- Does: migrasi v4→v5 di `internal/platform` (tabel `routing_rules`, `routing_rule_hops`, kolom `request_log.routing_rule_id`/`resolved_model`); di `internal/registry/routing.go`: `RoutingRule`, `RouteHop`, `RoutingRuleView`, `RoutingHopView`, `RoutingRulesPage`, `RoutingRuleInput`; `ValidateIdentifier` regex `^[a-z0-9][a-z0-9.-]{0,47}$`; `ListRules(ctx, page, pageSize)`, `GetRule(ctx, id)`, `CreateRule(ctx, in)`, `UpdateRule(ctx, id, in)` (full replace identifier + target + fallbacks), `DeleteRule(ctx, id)`, `RoutingSnapshot() ([]RoutingRule, uint64)`, `ListAvailableModels() ([]string, error)` (rule identifiers + provider_models model ids, sorted, deduped); `SaveProvider`/`DeleteProvider`/`AddModel`/`UpdateModel`/`DeleteModel` juga meng-invalidate snapshot routing. Validation: identifier format, unique NOCASE → ErrConflict; provider harus ada (ErrNotFound), model harus ada di `provider_models` provider itu (ErrValidation); fallback maks 9; simpan hops posisi 0..N dalam satu transaksi.
+- Done when: `go test ./internal/registry/ -run 'Routing'` hijau: create/get/list pagination/update/delete, duplikat identifier 409 `ErrConflict`, identifier invalid 422, provider tidak ada 404, model tidak ada 422, >9 fallback 422, hop tersimpan urut, delete rule cascade hops, delete provider tidak menghapus rule dan `RoutingSnapshot` tetap berisi rule dengan hop yatim (provider_missing), `ListAvailableModels` berisi identifier + model terdaftar unik terurut; data-check exit 0.
+- Proof: `go test ./internal/registry/ -run 'Routing' && ./scripts/data-check.sh`
+- Touches: `internal/registry/routing.go` (baru), `internal/registry/routing_test.go` (baru), `internal/registry/registry.go`, `internal/registry/models.go`, `internal/platform/platform.go`, `internal/platform/platform_test.go`, `scripts/data-check.sh`
+- Depends on: none. Size: L.
+
+### Y2: Proxy resolution + hop failover (O1)
+
+- Does: di `internal/proxy`: `Proxy` memegang `RuntimeSnapshot`/`RoutingSnapshot` dari registry; setelah parse body, bila `req.Model` cocok dengan `routing_rules.identifier` (exact/case-insensitive): susun kandidat connection per hop berurutan (target position 0 lalu fallback 1..N) dengan `failover.order` per subset provider + cooldown yang sama; hop tanpa provider/enabled connection dianggap gagal tanpa memakai `maxAttempts`; rewrite hanya field `model` di body JSON yang dikirim ke provider (chain yang menjawab); `requestState` menyimpan `routingRuleID int64` dan `resolvedModel string`; log row mengisi `routing_rule_id` + `resolved_model`, `model` tetap nilai client. Rule identifier menang atas nama model mentah. Nama tanpa rule: perilaku lama tidak berubah. Stream path: resolusi sebelum first byte di `openStream`, tidak retry antar-hop setelah first byte.
+- Done when: `go test ./internal/proxy/ -run 'Routing'` hijau: (a) target 500 → fallback 1 200: response 200, upstream fallback menerima `model: <fallback model>`, log row `model=<identifier>`, `routing_rule_id=<id>`, `resolved_model=<fallback model>`, `attempts` sesuai; (b) target 401/429/timeout → fallback; (c) target 400 (non-retryable) → 400 ke client tanpa mencoba fallback? — **spec: target 400 non-retryable dijalankan sesuai O1 saat ini; tetapi untuk rule chain, hop gagal (retryable atau non-200 non-2xx) lanjut ke hop berikutnya hanya bila `retryable`; 400 relay langsung**; test menegaskan; (d) semua hop gagal → 502 `provider_unavailable`, 1 log row, `resolved_model` NULL; (e) `maxAttempts=3` dihormati lintas hop; (f) model bukan rule → behavior lama (test lama tetap hijau); (g) stream pre-first-byte fallback.
+- Proof: `go test ./internal/proxy/`
+- Touches: `internal/proxy/handler.go`, `internal/proxy/stream.go`, `internal/proxy/failover.go`, `internal/proxy/proxy_test.go`, `internal/proxy/stream_test.go`, `internal/usagelog/usagelog.go` (`LogEvent`/`LogRow` field additive)
+- Depends on: Y1. Size: L.
+
+### Y3: Usage log additive columns (O4/O8/O12) + console `/v1/models` (O25)
+
+- Does: `usagelog.LogEvent` dan `LogRow` mendapat `RoutingRuleID int64` (0 = NULL) / `ResolvedModel string` ("" = NULL) dengan JSON `routing_rule_id`/`resolved_model` nullable; insert/query mapping; `internal/proxy`: route `GET /v1/models` (`Proxy.ModelsHandler()`) memanggil `Registry.ListAvailableModels()` dan mengembalikan `{"object":"list","data":[{"id", "object":"model", "created", "owned_by":"goga"}]}`; auth API key sama dengan O1; method selain GET → 405 `invalid_request`; tidak menulis `request_log`. Update `cmd/goga/main.go` route wiring.
+- Done when: `go test ./internal/usagelog/` hijau dengan kolom baru (NULL vs nilai); `go test ./internal/proxy/ -run 'Models'` hijau: tanpa key 401 `invalid_api_key`, key invalid 401, key expired 401, GET 200 memuat rule identifier dan model provider, urut, aliases tidak duplikat, method POST 405; `TestUnsupportedEndpoint` diperbarui ke `/v1/embeddings`; log row O8 memuat `routing_rule_id` dan `resolved_model`.
+- Proof: `go test ./internal/usagelog/ ./internal/proxy/ -run 'Models|Routing|Log'`
+- Touches: `internal/usagelog/usagelog.go`, `internal/usagelog/usagelog_test.go`, `internal/proxy/handler.go`, `internal/proxy/proxy_test.go`, `cmd/goga/main.go`, `pkg/openaiapi/types.go` (tipe `Model`/`ModelList` bila perlu)
+- Depends on: Y1. Size: M.
+
+### Y4: Registry + console — rule probe O24
+
+- Does: `internal/registry/probe.go` (atau `routing_probe.go`): `ProbeRule(ctx, ruleID) (RuleProbeResult, error)` — cek rule ada (ErrRuleNotFound → 404 `not_found`), iterasi hop urut, per hop: provider ada & enabled? model masih ada di `provider_models`? ada enabled connection? (tidak → hasil hop `ok:false`, `error_code` `not_found`/`provider_not_found`/`no_provider_configured`, `http_status` 0, tanpa call upstream); selain itu pakai `probeOnce` dengan model hop (timeout 30 s, weighted pick connection), hasil per hop; berhenti di hop pertama `ok:true`; tanpa tulis `request_log`, tanpa sentuh cooldown proxy. Handler `POST /admin/api/routing-rules/{id}/probe` (O24) + `failRegistry` mapping `ErrRuleNotFound` → 404 `not_found`.
+- Done when: `go test ./internal/registry/ ./internal/console/ -run 'Probe|RoutingRule'` hijau: target 200 → 1 hop ok; target 502 → fallback 1 200 → `ok:true`, `answered` hop 1, 2 hop results; semua gagal → `ok:false`, `answered:null`; provider/model hilang → hop error_code sesuai tanpa panggilan upstream; jumlah baris `request_log` sebelum = sesudah; unknown rule id 404 `not_found`; id non-angka 422; tanpa sesi 401.
+- Proof: `go test ./internal/registry/ ./internal/console/ -run 'Probe|RoutingRule'`
+- Touches: `internal/registry/probe.go` (atau `routing_probe.go`), `internal/registry/registry_test.go`, `internal/console/handlers.go`, `internal/console/console_test.go`
+- Depends on: Y1, Y2. Size: M.
+
+### Y5: Console handlers O19–O23 routing rules CRUD
+
+- Does: di `internal/console/handlers.go`: route `/admin/api/routing-rules` di `Handler()`; `GET` list (O19, query page/page_size 1..100), `POST` create (O20, decode body, 201), `GET /{id}` (O21), `PUT /{id}` (O22), `DELETE /{id}` (O23, 204), `POST /{id}/probe` (O24, dari Y4); body decode helper `registry.DecodeRoutingRuleInput` (ErrInvalidBody → 400 `invalid_request`); mapping error: `ErrRuleNotFound` → 404 `not_found`, `ErrNotFound` → 404 `provider_not_found`, `ErrConflict` → 409 `conflict`, `ErrValidation` → 422 `validation_failed`; id non-angka → 422 `validation_failed`.
+- Done when: `go test ./internal/console/ -run 'RoutingRule'` hijau: list pagination, create 201 view, create duplicate 409, create invalid identifier/model/provider 422/404, get/put/delete, delete unknown 404, non-numeric id 422, tanpa sesi 401, response tidak memuat secret provider.
+- Proof: `go test ./internal/console/ -run 'RoutingRule'`
+- Touches: `internal/console/console.go`, `internal/console/handlers.go`, `internal/console/console_test.go`
+- Depends on: Y1, Y4. Size: M.
+
+### Y6: UI Routing rules — list, table/cards, pagination, delete, toasts
+
+- Does: `internal/console/ui/src/lib/types.ts` tambah `RoutingRuleHopView`, `RoutingRuleView`, `RoutingRulesPage`, `RuleProbeHop`, `RuleProbeResult`; `lib/probe.ts` (extract `probeReason` + `formatProbeLatency` dari `Providers.tsx` agar reusable); `pages/RoutingRules.tsx`: fetch O19 dengan pagination server-side (page/page_size), header title + caption `N rules · clients call the rule identifier instead of a model id` + `Create rule`; tabel desktop (kolom Rule identifier, Target, Fallbacks + `+N more`, Created at, Probe, Update, Ellipsis menu) dan stacked cards <md sesuai ui-system.md; empty state, loading skeleton 5 rows, error block `Could not load routing rules.` + Retry; Delete AlertDialog + O23; toasts `Rule created`/`Rule saved`/`Rule deleted`; Probe row memanggil O24 + toast copy spec.
+- Done when: `bun run build` sukses; `go test ./internal/console/ -run UI` hijau (label `Create rule`, `Rule identifier`, `Routing target`, `Fallbacks`, `Add fallback`, `Delete rule` ada di bundle; teks placeholder `The backend has no routing-rule endpoint yet`/`coming from backend` untuk Routing rules hilang); `./scripts/ui-parity-check.sh` exit 0 (bila assertion label rule ditambahkan).
+- Proof: `cd internal/console/ui && bun run build && cd - && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/pages/RoutingRules.tsx`, `internal/console/ui/src/lib/types.ts`, `internal/console/ui/src/lib/probe.ts` (baru), `internal/console/ui/src/pages/Providers.tsx` (pakai helper bersama), `internal/console/ui/src/components/ui/combobox.tsx` (baru), `internal/console/ui_test.go`, `scripts/ui-parity-check.sh`
+- Depends on: Y5. Size: L.
+
+### Y7: UI Routing rules — create/edit dialog, combobox, drag reorder, validation, probe per row
+
+- Does: `components/ui/combobox.tsx` (Popover + Command, `role="combobox"`, `aria-expanded`, type-ahead, ↑↓ Enter Esc, item list, empty message); `RuleDialog` di `RoutingRules.tsx`: dialog 640px (`container-dialog-wide`) / sheet full-height <768px; fields Rule identifier (mono, max 48, helper, validation messages), ROUTING TARGET (Provider combobox, Model combobox disabled sampai provider dipilih, Probe → O18, Clear target X), FALLBACKS (caption `Tried top to bottom · drag to reorder`, rows dengan GripVertical handle, nomor, Provider/Model comboboxes, Probe → O18, Trash2 remove; drag-and-drop HTML5 + ArrowUp/ArrowDown keyboard + live region; `Add fallback`; duplicate pair hint `This fallback repeats an earlier target.`; list max-height 40vh scroll), error banner `role="alert"`, footer Cancel/Save (`Creating…`/`Saving…`), validasi client sesuai tabel spec, load models O14 per provider (page_size=100, `Loading models…`, empty `This provider has no models. Add models to the provider first.`), submit O20/O22.
+- Done when: `bun run build` sukses; `go test ./internal/console/ -run UI` hijau; bundle memuat semua label dialog (`Add fallback`, `No fallbacks. The target is the only model tried.`, `Rule identifier must be unique.`, `Use lowercase letters, digits, hyphens and dots (max 48).`, `Remove fallback`, `Reorder fallback`).
+- Proof: `cd internal/console/ui && bun run build && cd - && go test ./internal/console/ -run UI`
+- Touches: `internal/console/ui/src/components/ui/combobox.tsx`, `internal/console/ui/src/pages/RoutingRules.tsx`, `internal/console/ui_test.go`
+- Depends on: Y6. Size: L.
+
+### Y8: e2e + harness + docs final
+
+- Does: `test/e2e/e2e_test.go`: test baru `TestRoutingRules` — buat provider + model via admin API, buat rule (target + fallback), `GET /v1/models` memuat rule identifier + model, `POST /v1/chat/completions` dengan `model=<rule identifier>` mengarah ke stub provider (target 500 → fallback 200, assert log row via `/admin/api/logs`), probe rule via O24, update & delete rule; `.verify/drives/f2-providers.sh` (atau drive baru `f7-routing-rules.sh` + daftar di smoke.sh) mencakup CRUD rule, `/v1/models`, chat via alias; `.verify/features/f3-chat.md` update `/v1/models` sekarang 200; `docs/architecture/ui-system.md` gap table status diperbarui; `make verify` + `./scripts/verify.sh` hijau.
+- Done when: semua command proof exit 0 dan output tercatat di commit message.
+- Proof: `make verify && ./scripts/verify.sh`
+- Touches: `test/e2e/e2e_test.go`, `.verify/drives/`, `.verify/features/`, `docs/architecture/ui-system.md`, `tasks/todo.md`
+- Depends on: Y5, Y7. Size: M.
+
+**Checkpoint CP-Y (final)** — setelah Y8: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`; update `tasks/todo.md`.
+
+| Unit | Size | Depends on | Proof |
+|---|---|---|---|
+| Y1 Routing schema v5 + registry CRUD/snapshot | L | none | `go test ./internal/registry/ -run 'Routing' && ./scripts/data-check.sh` |
+| Y2 Proxy resolution + hop failover | L | Y1 | `go test ./internal/proxy/` |
+| Y3 Usage log columns + `/v1/models` | M | Y1 | `go test ./internal/usagelog/ ./internal/proxy/ -run 'Models|Routing|Log'` |
+| Y4 Rule probe O24 (registry + console) | M | Y1, Y2 | `go test ./internal/registry/ ./internal/console/ -run 'Probe|RoutingRule'` |
+| Y5 Console routing rules CRUD O19–O23 | M | Y1, Y4 | `go test ./internal/console/ -run 'RoutingRule'` |
+| Y6 UI list/table/cards/pagination/delete/probe | L | Y5 | `go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
+| Y7 UI create/edit dialog + combobox + drag reorder | L | Y6 | `go test ./internal/console/ -run UI` |
+| Y8 e2e + harness + docs final | M | Y5, Y7 | `make verify && ./scripts/verify.sh` |

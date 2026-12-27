@@ -26,7 +26,7 @@ var schemaSQL string
 // Keep internal/platform/schema.sql byte-identical to docs/architecture/schema.sql
 // (TestSchemaMatchesDesign); a change there bumps this constant and ships as a
 // new migration step, never as an edit of an applied one.
-const schemaVersion = 4
+const schemaVersion = 5
 
 // SeedAdmin is called once after Open by the composition root: it seeds the
 // admin allowlist row from GOGA_BOOTSTRAP_ADMIN (email only, google_sub NULL).
@@ -149,6 +149,7 @@ func (d *DB) migrate() error {
 		{2, "v2-admin-local-auth", d.migrateV1toV2},
 		{3, "v3-google-signin", d.migrateV2toV3},
 		{4, "v4-provider-models-weight", d.migrateV3toV4},
+		{5, "v5-routing-rules", d.migrateV4toV5},
 	}
 	if !hasData {
 		// Empty file: schema.sql already is the current shape; record every
@@ -315,6 +316,50 @@ CREATE TABLE IF NOT EXISTS provider_models (
   UNIQUE (provider_id, model)
 )`); err != nil {
 		return err
+	}
+	return nil
+}
+
+// migrateV4toV5 is additive (ADR-9): routing_rules + routing_rule_hops tables
+// are created and request_log gains routing_rule_id + resolved_model. Idempotent:
+// every step is a no-op when the table/column already exists.
+func (d *DB) migrateV4toV5() error {
+	if _, err := d.Exec(`
+CREATE TABLE IF NOT EXISTS routing_rules (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  identifier TEXT    NOT NULL UNIQUE COLLATE NOCASE CHECK (length(identifier) BETWEEN 1 AND 48 AND identifier = lower(identifier)),
+  created_at TEXT    NOT NULL,
+  updated_at TEXT    NOT NULL
+)`); err != nil {
+		return err
+	}
+	if _, err := d.Exec(`
+CREATE TABLE IF NOT EXISTS routing_rule_hops (
+  rule_id    INTEGER NOT NULL REFERENCES routing_rules(id) ON DELETE CASCADE,
+  position   INTEGER NOT NULL CHECK (position >= 0),
+  provider_id INTEGER NOT NULL,
+  model      TEXT    NOT NULL COLLATE NOCASE CHECK (length(model) BETWEEN 1 AND 200),
+  created_at TEXT    NOT NULL,
+  updated_at TEXT    NOT NULL,
+  PRIMARY KEY (rule_id, position)
+)`); err != nil {
+		return err
+	}
+	for _, col := range []struct{ name, typ string }{
+		{"routing_rule_id", "INTEGER"},
+		{"resolved_model", "TEXT"},
+	} {
+		var has int
+		if err := d.QueryRow(
+			`SELECT COUNT(*) FROM pragma_table_info('request_log') WHERE name = ?`, col.name,
+		).Scan(&has); err != nil {
+			return err
+		}
+		if has == 0 {
+			if _, err := d.Exec(`ALTER TABLE request_log ADD COLUMN ` + col.name + ` ` + col.typ); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

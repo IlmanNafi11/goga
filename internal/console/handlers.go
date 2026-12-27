@@ -39,6 +39,8 @@ func (k *Console) failAccess(c fiber.Ctx, err error) error {
 // failRegistry maps the Registry sentinels onto the contract codes.
 func (k *Console) failRegistry(c fiber.Ctx, err error) error {
 	switch {
+	case errors.Is(err, registry.ErrRuleNotFound):
+		return k.fail(c, 404, openaiapi.CodeNotFound, "routing rule tidak ditemukan")
 	case errors.Is(err, registry.ErrModelNotFound):
 		return k.fail(c, 404, openaiapi.CodeNotFound, "model tidak ditemukan")
 	case errors.Is(err, registry.ErrNotFound):
@@ -238,6 +240,111 @@ func (k *Console) handleProviders(c fiber.Ctx, rest string) error {
 		return c.SendStatus(204)
 	}
 	return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+}
+
+// handleRoutingRules serves O19-O24: list/create, get/update/delete and the
+// rule probe under /admin/api/routing-rules.
+func (k *Console) handleRoutingRules(c fiber.Ctx, rest string) error {
+	trimmed := strings.Trim(rest, "/")
+
+	// Collection: GET list (O19), POST create (O20).
+	if trimmed == "" {
+		switch c.Method() {
+		case fiber.MethodGet:
+			page, pageSize := 1, 10
+			if raw := c.Query("page"); raw != "" {
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 1 {
+					return k.fail(c, 422, openaiapi.CodeValidationFailed, "page harus >= 1")
+				}
+				page = n
+			}
+			if raw := c.Query("page_size"); raw != "" {
+				n, err := strconv.Atoi(raw)
+				if err != nil || n < 1 || n > 100 {
+					return k.fail(c, 422, openaiapi.CodeValidationFailed, "page_size harus 1-100")
+				}
+				pageSize = n
+			}
+			out, err := k.deps.Registry.ListRules(c.Context(), page, pageSize)
+			if err != nil {
+				return k.failRegistry(c, err)
+			}
+			return c.JSON(out)
+
+		case fiber.MethodPost:
+			in, err := registry.DecodeRoutingRuleInput(c.Body())
+			if err != nil {
+				if errors.Is(err, registry.ErrInvalidBody) {
+					return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON routing rule yang valid")
+				}
+				return k.failRegistry(c, err)
+			}
+			view, err := k.deps.Registry.CreateRule(c.Context(), in)
+			if err != nil {
+				return k.failRegistry(c, err)
+			}
+			c.Status(201)
+			return c.JSON(view)
+
+		default:
+			return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+		}
+	}
+
+	parts := strings.Split(trimmed, "/")
+	if len(parts) > 2 {
+		return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+	}
+	ruleID, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil {
+		return k.fail(c, 422, openaiapi.CodeValidationFailed, "id routing rule tidak valid")
+	}
+
+	// POST /routing-rules/{id}/probe (O24).
+	if len(parts) == 2 {
+		if parts[1] != "probe" || c.Method() != fiber.MethodPost {
+			return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+		}
+		res, err := k.deps.Registry.ProbeRule(c.Context(), ruleID)
+		if err != nil {
+			return k.failRegistry(c, err)
+		}
+		return c.JSON(res)
+	}
+
+	// Item: GET (O21), PUT (O22), DELETE (O23).
+	switch c.Method() {
+	case fiber.MethodGet:
+		view, err := k.deps.Registry.GetRule(c.Context(), ruleID)
+		if err != nil {
+			return k.failRegistry(c, err)
+		}
+		return c.JSON(view)
+
+	case fiber.MethodPut:
+		in, err := registry.DecodeRoutingRuleInput(c.Body())
+		if err != nil {
+			if errors.Is(err, registry.ErrInvalidBody) {
+				return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON routing rule yang valid")
+			}
+			return k.failRegistry(c, err)
+		}
+		view, err := k.deps.Registry.UpdateRule(c.Context(), ruleID, in)
+		if err != nil {
+			return k.failRegistry(c, err)
+		}
+		return c.JSON(view)
+
+	case fiber.MethodDelete:
+		if err := k.deps.Registry.DeleteRule(c.Context(), ruleID); err != nil {
+			return k.failRegistry(c, err)
+		}
+		return c.SendStatus(204)
+
+	default:
+		return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+	}
 }
 
 func (k *Console) putProvider(c fiber.Ctx, id int64) error {

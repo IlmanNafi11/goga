@@ -1,6 +1,8 @@
 # Data — Goga
 
-Skema: [schema.sql](schema.sql) (v4, 2026-12-26 — [ADR-8](decisions/ADR-8-provider-models-weight-probe.md), di atas v3 [ADR-7](decisions/ADR-7-google-signin-only.md)). Kontrak bentuk: [contracts.md](contracts.md). Semua keputusan di file ini mengikuti constraint stack (SQLite tunggal, tanpa service lain).
+Skema: [schema.sql](schema.sql) (v5, 2026-12-27 — [ADR-9](decisions/ADR-9-routing-rules.md), di atas v4 [ADR-8](decisions/ADR-8-provider-models-weight-probe.md) dan v3 [ADR-7](decisions/ADR-7-google-signin-only.md)). Kontrak bentuk: [contracts.md](contracts.md). Semua keputusan di file ini mengikuti constraint stack (SQLite tunggal, tanpa service lain).
+
+Perubahan v4 → v5 (ADR-9): tabel baru `routing_rules` (alias client-facing `identifier` unik NOCASE, lowercase, 1..48) dan `routing_rule_hops` (hop target posisi 0 + fallback posisi 1..N, PK `(rule_id, position)`, FK `rule_id` cascade, `provider_id` tanpa FK). `request_log` mendapat dua kolom nullable: `routing_rule_id` (NULL = tanpa rule) dan `resolved_model` (NULL = tidak ada hop yang menjawab). Tabel lain tidak berubah.
 
 Perubahan v3 → v4 (ADR-8): `connections` mendapat kolom `weight INTEGER NOT NULL DEFAULT 10 CHECK (weight BETWEEN 1 AND 100)`; tabel baru `provider_models` (model manual per provider + context + 4 biaya manual dalam micro-USD). `users`, `admins`, `api_keys`, `providers`, `request_log` tidak berubah.
 
@@ -13,7 +15,7 @@ Perubahan v2 → v3 (ADR-7): `admins` menjadi allowlist Google-only — hanya `i
 | `users` | Access | Admin Console (via API Access) |
 | `admins` | Access | — |
 | `api_keys` | Access | Usage Log (FK cascade baca-saja via join, tidak pernah menulis) |
-| `providers`, `connections`, `provider_models` | Provider Registry | Proxy (Snapshot in-mem untuk providers/connections), Admin Console (via API Registry) |
+| `providers`, `connections`, `provider_models`, `routing_rules`, `routing_rule_hops` | Provider Registry | Proxy (Snapshot in-mem untuk providers/connections/routing rules), Admin Console (via API Registry) |
 | `request_log` | Usage Log | Admin Console (query read), Proxy tidak pernah membaca log |
 | `schema_migrations` | platform (satu-satunya penulis, saat startup) | semua (baca versi) |
 
@@ -29,7 +31,9 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 | `providers` | `name` unique NOCASE, `base_url` (https atau localhost http) | — |
 | `connections` | `provider_id` FK, `secret_enc` (AES-256-GCM), `secret_fingerprint` unique per provider, `weight` 1..100 default 10 | — (`weight` NOT NULL; default 10 diisi saat insert bila klien tidak mengirim) |
 | `provider_models` | `provider_id` FK cascade, `model` (unique per provider, NOCASE, 1..200), `context_tokens`, `input_cost_usd`, `output_cost_usd`, `cache_read_usd`, `cache_write_usd` | `context_tokens` NULL = `-` (tidak diketahui); `*_usd` NULL = `-` (tidak diisi); `0` adalah nilai nyata (gratis/mis. cache write gratis). Biaya dalam micro-USD per 1M token (integer; 1 USD = 1.000.000 micro-USD) agar tidak ada float untuk uang |
-| `request_log` | `request_id` PK (`req_`+ULID), `status` (HTTP ke client), `error_code` ('' = sukses), `attempts` 1–3 | `provider_id`/`connection_id` NULL = ditolak sebelum connection dipilih; `prompt_tokens`/`completion_tokens` NULL = provider tidak melaporkan usage; `user_agent` NULL = client tidak mengirim UA |
+| `routing_rules` | `id` PK autoincrement, `identifier` UNIQUE COLLATE NOCASE, lowercase, 1..48 (regex `[a-z0-9][a-z0-9.-]{0,47}` ditegakkan di Go) | — (`identifier`/`created_at`/`updated_at` NOT NULL) |
+| `routing_rule_hops` | `rule_id` FK cascade ke `routing_rules`, `position` (0 = target, 1..N = fallback), `provider_id` tanpa FK, `model` NOCASE 1..200 | — (`provider_id` sengaja tanpa FK: provider boleh terhapus dan hop menjadi unresolvable → proxy lanjut hop berikutnya, ADR-9) |
+| `request_log` | `request_id` PK (`req_`+ULID), `status` (HTTP ke client), `error_code` ('' = sukses), `attempts` 1–3, `routing_rule_id`, `resolved_model` | `provider_id`/`connection_id` NULL = ditolak sebelum connection dipilih; `prompt_tokens`/`completion_tokens` NULL = provider tidak melaporkan usage; `user_agent` NULL = client tidak mengirim UA; `routing_rule_id` NULL = tidak memakai routing rule; `resolved_model` NULL = tidak ada hop yang menjawab (ADR-9) |
 
 ## Field yang wajib punya aturan
 
@@ -59,6 +63,10 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 | `(provider_id, model)` unik case-insensitive di `provider_models` | DB (UNIQUE `(provider_id, model)` + `COLLATE NOCASE`) | data-check: insert `gpt-4o` lalu `GPT-4o` pada provider sama ditolak; provider lain boleh model sama |
 | Biaya model tersimpan sebagai integer micro-USD, bukan teks/float | DB (kolom INTEGER) + kode Registry (parse desimal tanpa float) | data-check: nilai 2500000 dibaca kembali 2500000; negatif ditolak CHECK |
 | `provider_models` ikut terhapus saat provider dihapus | DB (FK `ON DELETE CASCADE`) | data-check: hapus provider → 0 baris model tersisa |
+| `routing_rules.identifier` unik global case-insensitive, lowercase, 1..48, non-kosong | DB (UNIQUE + COLLATE NOCASE + CHECK length/lower) + kode Registry (regex `^[a-z0-9][a-z0-9.-]{0,47}$`) | data-check: duplikat `FAST-CHAT`, uppercase `Fast-Chat`, dan string kosong ditolak; test registry 422 untuk format salah |
+| Satu rule punya tepat satu target (position 0) dan fallback berurutan (1..N); tidak ada posisi negatif/duplikat | DB (PK `(rule_id, position)`, CHECK `position >= 0`) + kode Registry (selalu insert pos 0..N dalam satu transaksi) | data-check: duplikat `(rule_id, position)` dan position -1 ditolak; test registry: jumlah hop = 1 + jumlah fallback dan tersimpan urut |
+| Menghapus routing rule menghapus semua hop-nya | DB (FK `rule_id ON DELETE CASCADE`) | data-check: hapus rule → 0 hop tersisa |
+| Menghapus provider tidak menghapus routing rule; hop yang provider/modelnya hilang dianggap gagal saat resolusi | tidak ada FK di `provider_id` (disengaja) + kode proxy/registry | data-check: insert hop dengan `provider_id` yang tidak ada diterima; test proxy: rule dengan target provider terhapus jatuh ke fallback |
 | Probe tidak menulis baris `request_log` | kode Console/Registry (probe tidak memanggil UsageLog) | test console: jumlah baris `request_log` sebelum/sesudah probe sama |
 | `connections (provider_id, fingerprint)` unik — dua connection tidak berisi key yang sama | DB (UNIQUE) | constraint SQLite |
 | `error_code=''` ⇔ status 200, kecuali error mid-stream SSE (200 + kode) | DB (CHECK `status=200 OR error_code<>''`) | constraint SQLite |
@@ -72,6 +80,18 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 - **Read-your-writes untuk cache Registry**: generation bump saat `Invalidate()`; reload single-flight; bila reload gagal, proxy memakai snapshot sebelumnya. Staleness terburuk = 1 request, dan nilainya adalah snapshot valid terakhir, bukan data kosong.
 - **Eventual, stated lag ≤ 250 ms** untuk `request_log`: antrean batch flush tiap 250 ms; konsekuensi user-visible: log permintaan yang baru selesai bisa belum terlihat di console maksimal 250 ms; crash dapat kehilangan baris log beberapa ratus ms terakhir (diterima di quality-attributes rank 2; response client tidak pernah ikut hilang).
 - Lag punya bound dan reconciler: flush timer + fallback insert sinkron saat antrean penuh; tidak ada jalur "eventual tanpa batas".
+
+## Migration v4 → v5 (ADR-9)
+
+Perubahan additive: tambah tabel `routing_rules` + `routing_rule_hops` dan dua kolom nullable di `request_log`. `platform.Open` menyalin DB ke `goga.db.bak-5` sebelum langkah pertama bila versi 5 belum tercatat, lalu menjalankan langkah ini (idempoten):
+
+| Step | Ships alone | What it does | Verified by | Rollback |
+|---|---|---|---|---|
+| 1 expand `routing_rules` + `routing_rule_hops` | ya | `CREATE TABLE IF NOT EXISTS routing_rules (...)` dan `routing_rule_hops (...)` sesuai `schema.sql` | `sqlite_master` punya kedua tabel; insert/select/hapus berfungsi | `DROP TABLE routing_rule_hops; DROP TABLE routing_rules;` atau restore `.bak-5` |
+| 2 expand `request_log` columns | ya | `ALTER TABLE request_log ADD COLUMN routing_rule_id INTEGER` dan `ALTER TABLE request_log ADD COLUMN resolved_model TEXT` — semua baris lama otomatis NULL | `PRAGMA table_info(request_log)` punya kedua kolom; baris lama terbaca dengan NULL | `ALTER TABLE request_log DROP COLUMN routing_rule_id; ALTER TABLE request_log DROP COLUMN resolved_model;` (SQLite ≥ 3.35) atau restore `.bak-5` |
+| 3 record | ya | `schema_migrations` versi 5 dicatat (`v5-routing-rules`) | `SELECT COUNT(*) FROM schema_migrations WHERE version = 5` = 1 | hapus row versi 5 (lalu ulangi) atau restore `.bak-5` |
+
+Karena kedua langkah hanya menambah (bukan mengubah/menghapus), tidak ada backfill dan tidak ada dual write. Rehearsal: `scripts/data-check.sh` menerapkan skema v5, menegakkan constraint routing rules (identifier unik NOCASE/lowercase/non-kosong, posisi hop unik dan ≥ 0, cascade hop saat rule dihapus, `provider_id` tanpa FK boleh menunjuk provider yang tidak ada), dan `internal/platform/platform_test.go` `TestMigrateV4toV5` mengulang migrasi v4→v5 lewat `platform.Open` + backup `.bak-5`.
 
 ## Migration v3 → v4 (ADR-8)
 

@@ -129,6 +129,7 @@ func TestAuthRequired(t *testing.T) {
 		{http.MethodGet, "/admin/api/users"},
 		{http.MethodPost, "/admin/api/users"},
 		{http.MethodGet, "/admin/api/providers"},
+		{http.MethodGet, "/admin/api/routing-rules"},
 		{http.MethodGet, "/admin/api/logs"},
 		{http.MethodDelete, "/admin/api/apikeys/1"},
 		{http.MethodPost, "/admin/api/bootstrap"}, // deleted: no credential minting without a session
@@ -727,6 +728,129 @@ func TestProviderProbeAPI(t *testing.T) {
 	}
 	if e.logCount(t) != before {
 		t.Fatalf("failed probe wrote a request_log row")
+	}
+}
+
+// O24: POST /admin/api/routing-rules/{id}/probe reports per-hop results in a
+// 200 body, writes no request_log row, and uses the envelope for invalid
+// requests (unknown rule, non-numeric id, missing session).
+func TestRoutingRuleProbeAPI(t *testing.T) {
+	var targetStatus atomic.Int64
+	targetStatus.Store(200)
+	newStub := func(status *atomic.Int64) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			code := status.Load()
+			w.WriteHeader(int(code))
+			if code == 200 {
+				io.WriteString(w, `{"id":"c1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+				return
+			}
+			io.WriteString(w, `{"error":{"message":"upstream"}}`)
+		}))
+	}
+	targetStub := newStub(&targetStatus)
+	defer targetStub.Close()
+	fbStatus := atomic.Int64{}
+	fbStatus.Store(200)
+	fallbackStub := newStub(&fbStatus)
+	defer fallbackStub.Close()
+	base := strings.Replace(targetStub.URL, "127.0.0.1", "localhost", 1) + "/v1"
+	fbBase := strings.Replace(fallbackStub.URL, "127.0.0.1", "localhost", 1) + "/v1"
+
+	e := newEnv(t)
+	resp, v := e.do(http.MethodPut, "/admin/api/providers/0",
+		`{"name":"p1","base_url":"`+base+`","connections":[{"api_key":"sk-rule-probe-123456789","enabled":true}]}`, "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("create provider = %d %v", resp.StatusCode, v)
+	}
+	pid := toJS(v["id"])
+	for _, m := range []string{"gpt-4o", "gpt-4o-mini"} {
+		resp, v = e.do(http.MethodPost, "/admin/api/providers/"+pid+"/models", `{"model":"`+m+`"}`, "ok")
+		if resp.StatusCode != 201 {
+			t.Fatalf("add model %s = %d %v", m, resp.StatusCode, v)
+		}
+	}
+	resp, v = e.do(http.MethodPut, "/admin/api/providers/0",
+		`{"name":"p2","base_url":"`+fbBase+`","connections":[{"api_key":"sk-rule-probe-2-123456789","enabled":true}]}`, "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("create fallback provider = %d %v", resp.StatusCode, v)
+	}
+	fbPid := toJS(v["id"])
+	for _, m := range []string{"gpt-4o", "gpt-4o-mini"} {
+		resp, v = e.do(http.MethodPost, "/admin/api/providers/"+fbPid+"/models", `{"model":"`+m+`"}`, "ok")
+		if resp.StatusCode != 201 {
+			t.Fatalf("add fallback model %s = %d %v", m, resp.StatusCode, v)
+		}
+	}
+	// Create the rule directly via the registry for this unit (console CRUD is Y5).
+	view, err := e.reg.CreateRule(context.Background(), registry.RoutingRuleInput{
+		Identifier: "probe-rule",
+		Target:     registry.RoutingHopInput{ProviderID: 1, Model: "gpt-4o"},
+		Fallbacks:  []registry.RoutingHopInput{{ProviderID: 2, Model: "gpt-4o-mini"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := "/admin/api/routing-rules/" + itoa(view.ID) + "/probe"
+
+	// Unknown rule -> 404 not_found; non-numeric id -> 422; no session -> 401.
+	resp, v = e.do(http.MethodPost, "/admin/api/routing-rules/9999/probe", "", "ok")
+	if resp.StatusCode != 404 || errorCode(t, v) != "not_found" {
+		t.Fatalf("probe unknown rule = %d %v", resp.StatusCode, v)
+	}
+	resp, v = e.do(http.MethodPost, "/admin/api/routing-rules/abc/probe", "", "ok")
+	if resp.StatusCode != 422 || errorCode(t, v) != "validation_failed" {
+		t.Fatalf("probe non-numeric id = %d %v", resp.StatusCode, v)
+	}
+	resp, v = e.do(http.MethodPost, probe, "", "")
+	if resp.StatusCode != 401 || errorCode(t, v) != "unauthorized_admin" {
+		t.Fatalf("probe without session = %d %v", resp.StatusCode, v)
+	}
+
+	before := e.logCount(t)
+	resp, v = e.do(http.MethodPost, probe, "", "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("probe = %d %v", resp.StatusCode, v)
+	}
+	if v["ok"] != true || v["rule_id"] != float64(view.ID) || v["identifier"] != "probe-rule" {
+		t.Fatalf("probe result = %v", v)
+	}
+	ans, _ := v["answered"].(map[string]any)
+	if ans == nil || ans["hop"] != float64(0) || ans["role"] != "target" || ans["model"] != "gpt-4o" || ans["provider_name"] != "p1" {
+		t.Fatalf("answered = %v", v["answered"])
+	}
+	hops, _ := v["hops"].([]any)
+	if len(hops) != 1 {
+		t.Fatalf("hops = %v, want 1", hops)
+	}
+	if e.logCount(t) != before {
+		t.Fatalf("rule probe wrote request_log: %d -> %d", before, e.logCount(t))
+	}
+
+	// Target 502 -> fallback 200: ok true with answered hop 1 and 2 hop results.
+	targetStatus.Store(502)
+	resp, v = e.do(http.MethodPost, probe, "", "ok")
+	if resp.StatusCode != 200 || v["ok"] != true {
+		t.Fatalf("probe failover = %d %v", resp.StatusCode, v)
+	}
+	ans, _ = v["answered"].(map[string]any)
+	if ans == nil || ans["hop"] != float64(1) || ans["role"] != "fallback" || ans["model"] != "gpt-4o-mini" {
+		t.Fatalf("answered = %v", v["answered"])
+	}
+	hops, _ = v["hops"].([]any)
+	if len(hops) != 2 {
+		t.Fatalf("hops = %d, want 2", len(hops))
+	}
+	h0, _ := hops[0].(map[string]any)
+	if h0["error_code"] != "provider_unavailable" || h0["http_status"] != float64(502) {
+		t.Fatalf("hop 0 = %v", h0)
+	}
+	h1, _ := hops[1].(map[string]any)
+	if h1["ok"] != true || h1["http_status"] != float64(200) || h1["provider_name"] != "p2" {
+		t.Fatalf("hop 1 = %v", h1)
+	}
+	if e.logCount(t) != before {
+		t.Fatalf("failed rule probe wrote request_log")
 	}
 }
 

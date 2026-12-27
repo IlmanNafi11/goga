@@ -42,6 +42,11 @@ type LogEvent struct {
 	LatencyMS        int    // 0 only for a mid-stream SSE error
 	UserAgent        string // "" = NULL
 	StartedAt        time.Time
+	// RoutingRuleID is the routing rule that carried this request (0 = NULL:
+	// no rule matched). ResolvedModel is the concrete provider model that
+	// answered ("" = NULL: no hop answered). Additive fields, ADR-9.
+	RoutingRuleID int64
+	ResolvedModel string
 }
 
 // LogRow is an O8 read row.
@@ -61,6 +66,8 @@ type LogRow struct {
 	LatencyMS        int       `json:"latency_ms"`
 	UserAgent        *string   `json:"user_agent"`
 	StartedAt        time.Time `json:"started_at"`
+	RoutingRuleID    *int64    `json:"routing_rule_id"`
+	ResolvedModel    *string   `json:"resolved_model"`
 }
 
 // QueryFilter is O8's input.
@@ -264,8 +271,9 @@ func (s *Store) insertBatch(ctx context.Context, batch []LogEvent) error {
 	stmt, err := tx.PrepareContext(ctx, `
 		INSERT OR IGNORE INTO request_log
 			(request_id, user_id, api_key_id, provider_id, connection_id, endpoint, model,
-			 status, error_code, attempts, prompt_tokens, completion_tokens, latency_ms, user_agent, started_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+			 status, error_code, attempts, prompt_tokens, completion_tokens, latency_ms, user_agent, started_at,
+			 routing_rule_id, resolved_model)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		return err
 	}
@@ -283,6 +291,7 @@ func (s *Store) insertBatch(ctx context.Context, batch []LogEvent) error {
 			e.Endpoint, e.Model, e.Status, e.ErrorCode, attempts,
 			nullInt(e.PromptTokens), nullInt(e.CompletionTokens), max(e.LatencyMS, 0),
 			nullStr(e.UserAgent), e.StartedAt.UTC().Format("2006-01-02T15:04:05.000Z"),
+			nullID(e.RoutingRuleID), nullStr(e.ResolvedModel),
 		); err != nil {
 			return err
 		}
@@ -393,7 +402,8 @@ func (s *Store) Query(ctx context.Context, f QueryFilter) (Page, error) {
 		args = append(args, ts, ts, id)
 	}
 	q := `SELECT request_id, user_id, api_key_id, provider_id, connection_id, endpoint, model,
-	             status, error_code, attempts, prompt_tokens, completion_tokens, latency_ms, user_agent, started_at
+	             status, error_code, attempts, prompt_tokens, completion_tokens, latency_ms, user_agent, started_at,
+	             routing_rule_id, resolved_model
 	      FROM request_log`
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
@@ -409,14 +419,16 @@ func (s *Store) Query(ctx context.Context, f QueryFilter) (Page, error) {
 	var out []LogRow
 	for rows.Next() {
 		var r LogRow
-		var providerID, connectionID, prompt, completion *int64
-		var ua *string
+		var providerID, connectionID, prompt, completion, routingRuleID *int64
+		var ua, resolvedModel *string
 		var started string
 		if err := rows.Scan(&r.RequestID, &r.UserID, &r.APIKeyID, &providerID, &connectionID, &r.Endpoint, &r.Model,
-			&r.Status, &r.ErrorCode, &r.Attempts, &prompt, &completion, &r.LatencyMS, &ua, &started); err != nil {
+			&r.Status, &r.ErrorCode, &r.Attempts, &prompt, &completion, &r.LatencyMS, &ua, &started,
+			&routingRuleID, &resolvedModel); err != nil {
 			return Page{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 		r.ProviderID, r.ConnectionID = providerID, connectionID
+		r.RoutingRuleID, r.ResolvedModel = routingRuleID, resolvedModel
 		if prompt != nil {
 			v := int(*prompt)
 			r.PromptTokens = &v

@@ -91,3 +91,58 @@ export interface ProbeResult {
   error_code: string
   message: string
 }
+
+/** One hop of a routing rule (contracts.md O19-O22). */
+export interface RoutingRuleHopView {
+  provider_id: number
+  provider_name: string
+  provider_missing: boolean
+  model: string
+}
+
+export interface RoutingRuleView {
+  id: number
+  identifier: string
+  target: RoutingRuleHopView
+  fallbacks: RoutingRuleHopView[]
+  created_at: string
+  updated_at: string
+}
+
+export interface RoutingRulesPage {
+  rules: RoutingRuleView[]
+  total: number
+  page: number
+  page_size: number
+}
+
+/** One hop's outcome inside a rule probe (contracts.md O24). */
+export interface RuleProbeHop {
+  hop: number
+  role: "target" | "fallback"
+  provider_id: number
+  provider_name: string
+  model: string
+  ok: boolean
+  ttft_ms: number
+  latency_ms: number
+  http_status: number
+  error_code: string
+  message: string
+}
+
+export interface RuleProbeAnswered {
+  hop: number
+  role: "target" | "fallback"
+  provider_id: number
+  provider_name: string
+  model: string
+}
+
+export interface RuleProbeResult {
+  ok: boolean
+  rule_id: number
+  identifier: string
+  answered: RuleProbeAnswered | null
+  hops: RuleProbeHop[]
+}

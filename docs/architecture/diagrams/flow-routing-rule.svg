@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="1080" viewBox="0 0 1180 1080" font-family="Helvetica, Arial, sans-serif">
+  <title>Flow for resolving a routing rule on a chat request</title>
+  <desc>Thirteen steps. A client sends POST /v1/chat/completions with model equal to a routing rule identifier. The proxy authenticates the Goga API key, looks up the routing snapshot, and tries the rule's hops in order (position 0 target, then fallbacks 1..N): each hop resolves enabled connections of its provider, picks one by weight and sends the concrete provider model. A hop answering without a retryable error completes the request and writes one request_log row with the rule id and resolved model; a retryable upstream error (connect error, 401, 429, 5xx) moves to the next connection or hop until maxAttempts=3 is reached, then the client gets 502 provider_unavailable and the log row records the rule with no resolved model. When model matches no rule, the existing all-connections failover path runs unchanged. Terminal branches: 200 completion, 502 provider_unavailable, 503 no_provider_configured, 401 invalid_api_key.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#334155"/>
+    </marker>
+  </defs>
+
+  <g class="step" data-step="1" id="s1">
+    <rect x="430" y="20" width="320" height="64" rx="6" fill="#dbeafe" stroke="#334155" stroke-width="2"/>
+    <text x="590" y="46" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">1. Client sends chat request</text>
+    <text x="590" y="64" font-size="11" text-anchor="middle" fill="#475569">POST /v1/chat/completions · body.model = fast-chat</text>
+  </g>
+
+  <g class="step decision" data-step="2" id="s2">
+    <rect x="430" y="120" width="320" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="590" y="146" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">2. API key valid?</text>
+    <text x="590" y="164" font-size="11" text-anchor="middle" fill="#475569">Access.ValidateAPIKey (O2), hash lookup</text>
+  </g>
+
+  <g class="step decision" data-step="3" id="s3">
+    <rect x="430" y="220" width="320" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="590" y="246" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">3. model matches a rule identifier?</text>
+    <text x="590" y="264" font-size="11" text-anchor="middle" fill="#475569">RoutingSnapshot() lookup, exact identifier</text>
+  </g>
+
+  <g class="step" data-step="4" id="s4">
+    <rect x="430" y="320" width="320" height="64" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="590" y="346" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">4. Build candidates from hops</text>
+    <text x="590" y="364" font-size="11" text-anchor="middle" fill="#475569">hop 0 target, hops 1..N fallbacks · enabled conns</text>
+  </g>
+
+  <g class="step decision" data-step="5" id="s5">
+    <rect x="430" y="420" width="320" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="590" y="446" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">5. Hop has enabled connection?</text>
+    <text x="590" y="464" font-size="11" text-anchor="middle" fill="#475569">provider exists + enabled + enabled key · weighted pick</text>
+  </g>
+
+  <g class="step" data-step="6" id="s6">
+    <rect x="430" y="520" width="320" height="64" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="590" y="546" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">6. Send to provider hop</text>
+    <text x="590" y="564" font-size="11" text-anchor="middle" fill="#475569">POST /chat/completions · body.model = hop.model</text>
+  </g>
+
+  <g class="step decision" data-step="7" id="s7">
+    <rect x="430" y="620" width="320" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="590" y="646" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">7. Retryable error?</text>
+    <text x="590" y="664" font-size="11" text-anchor="middle" fill="#475569">connect error, 401, 429, 5xx</text>
+  </g>
+
+  <g class="step decision" data-step="8" id="s8">
+    <rect x="430" y="720" width="320" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="590" y="746" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">8. attempts &lt; 3 and next candidate/hop?</text>
+    <text x="590" y="764" font-size="11" text-anchor="middle" fill="#475569">maxAttempts = 3 across all hops (O1)</text>
+  </g>
+
+  <g class="step" data-step="9" data-terminal="true" id="s9">
+    <rect x="780" y="520" width="360" height="64" rx="6" fill="#dcfce7" stroke="#334155" stroke-width="2"/>
+    <text x="960" y="546" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">9. Relay response + write log row</text>
+    <text x="960" y="564" font-size="11" text-anchor="middle" fill="#475569">log row: model=fast-chat, routing_rule_id, resolved_model</text>
+  </g>
+
+  <g class="step" data-step="10" data-terminal="true" id="s10">
+    <rect x="780" y="720" width="360" height="64" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="960" y="746" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">10. 502 provider_unavailable</text>
+    <text x="960" y="764" font-size="11" text-anchor="middle" fill="#475569">log row: model=fast-chat, rule id, resolved_model NULL</text>
+  </g>
+
+  <g class="step" data-step="11" data-terminal="true" id="s11">
+    <rect x="20" y="120" width="340" height="64" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="190" y="146" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">11. 401 invalid_api_key</text>
+    <text x="190" y="164" font-size="11" text-anchor="middle" fill="#475569">no log row (auth failed before request log)</text>
+  </g>
+
+  <g class="step" data-step="12" data-terminal="true" id="s12">
+    <rect x="20" y="220" width="340" height="64" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="190" y="246" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">12. Existing model path (no rule)</text>
+    <text x="190" y="264" font-size="11" text-anchor="middle" fill="#475569">all enabled connections · model forwarded verbatim</text>
+  </g>
+
+  <g class="step" data-step="13" data-terminal="true" id="s13">
+    <rect x="20" y="920" width="340" height="64" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="190" y="946" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">13. 503 no_provider_configured</text>
+    <text x="190" y="964" font-size="11" text-anchor="middle" fill="#475569">snapshot has no enabled connection at all</text>
+  </g>
+
+  <g class="edge" id="f1-2" data-from="1" data-to="2">
+    <title>authenticate</title>
+    <line x1="590" y1="84" x2="590" y2="118" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="600" y="104" font-size="11" fill="#334155">authenticate</text>
+  </g>
+  <g class="edge" id="f2-11" data-from="2" data-to="11">
+    <title>invalid key</title>
+    <line x1="430" y1="152" x2="362" y2="152" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="366" y="144" font-size="11" fill="#334155">invalid key</text>
+  </g>
+  <g class="edge" id="f2-3" data-from="2" data-to="3">
+    <title>valid key</title>
+    <line x1="590" y1="184" x2="590" y2="218" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="600" y="204" font-size="11" fill="#334155">valid key</text>
+  </g>
+  <g class="edge" id="f3-12" data-from="3" data-to="12">
+    <title>no match</title>
+    <line x1="430" y1="252" x2="362" y2="252" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="366" y="244" font-size="11" fill="#334155">no match</text>
+  </g>
+  <g class="edge" id="f3-4" data-from="3" data-to="4">
+    <title>rule matched</title>
+    <line x1="590" y1="284" x2="590" y2="318" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="600" y="304" font-size="11" fill="#334155">rule matched</text>
+  </g>
+  <g class="edge" id="f4-5" data-from="4" data-to="5">
+    <title>try next hop</title>
+    <line x1="590" y1="384" x2="590" y2="418" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="600" y="404" font-size="11" fill="#334155">try next hop</text>
+  </g>
+  <g class="edge" id="f5-13" data-from="5" data-to="13">
+    <title>no hop usable at all</title>
+    <line x1="430" y1="452" x2="263" y2="920" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="320" y="820" font-size="11" fill="#334155">no hop usable at all</text>
+  </g>
+  <g class="edge" id="f5-6" data-from="5" data-to="6">
+    <title>connection available</title>
+    <line x1="590" y1="484" x2="590" y2="518" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="600" y="504" font-size="11" fill="#334155">connection available</text>
+  </g>
+  <g class="edge" id="f6-7" data-from="6" data-to="7">
+    <title>upstream response</title>
+    <line x1="590" y1="584" x2="590" y2="618" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="600" y="604" font-size="11" fill="#334155">upstream response</text>
+  </g>
+  <g class="edge" id="f7-9" data-from="7" data-to="9">
+    <title>no (not retryable)</title>
+    <line x1="750" y1="652" x2="778" y2="556" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="760" y="616" font-size="11" fill="#334155">no (not retryable)</text>
+  </g>
+  <g class="edge" id="f7-8" data-from="7" data-to="8">
+    <title>yes</title>
+    <line x1="590" y1="684" x2="590" y2="718" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="600" y="704" font-size="11" fill="#334155">yes</text>
+  </g>
+  <g class="edge" id="f8-4" data-from="8" data-to="4">
+    <title>yes: next candidate</title>
+    <line x1="430" y1="752" x2="392" y2="352" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="240" y="600" font-size="11" fill="#334155">yes: next candidate</text>
+  </g>
+  <g class="edge" id="f8-10" data-from="8" data-to="10">
+    <title>no: attempts exhausted</title>
+    <line x1="750" y1="752" x2="778" y2="752" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="756" y="710" font-size="11" fill="#334155">no: attempts exhausted</text>
+  </g>
+</svg>

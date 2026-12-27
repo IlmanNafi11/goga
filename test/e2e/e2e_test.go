@@ -433,13 +433,25 @@ func TestEndToEnd(t *testing.T) {
 	}
 	cookie := inst.adminCookie(t, google)
 
-	// Unsupported path and missing key are contract errors.
+	// Unsupported path and missing key are contract errors. /v1/models (O25)
+	// now exists, so it answers 401 without a key.
+	if resp, err := http.Get(inst.url("/v1/embeddings")); err != nil {
+		t.Fatal(err)
+	} else {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 404 || !strings.Contains(string(body), "unsupported_endpoint") {
+			t.Fatalf("/v1/embeddings = %d %s, want 404 unsupported_endpoint", resp.StatusCode, body)
+		}
+	}
 	if resp, err := http.Get(inst.url("/v1/models")); err != nil {
 		t.Fatal(err)
-	} else if resp.StatusCode != 404 {
-		t.Fatalf("/v1/models = %d, want 404", resp.StatusCode)
 	} else {
+		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
+		if resp.StatusCode != 401 || !strings.Contains(string(body), "invalid_api_key") {
+			t.Fatalf("/v1/models without key = %d %s, want 401 invalid_api_key", resp.StatusCode, body)
+		}
 	}
 
 	// The console page and its assets are served by the binary itself.
@@ -795,5 +807,234 @@ func TestProviderModelsWeightProbe(t *testing.T) {
 	}
 
 	// The proxy still serves with the weighted connection (weight reaches the snapshot).
+	inst.stop(t)
+}
+
+// Routing rules end to end (ADR-9, Y8): create a provider with a model and a
+// failing target, a fallback provider that answers, create a rule, list it in
+// /v1/models, call chat with the rule identifier (target 500 -> fallback 200),
+// verify the request log row, probe the rule (O24), then update and delete it.
+func TestRoutingRules(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "goga.db")
+	google := newGoogleStub(t)
+	inst := start(t, dbPath, google)
+	cookie := inst.adminCookie(t, google)
+
+	do := func(method, path, body string, out any) int {
+		t.Helper()
+		req, _ := http.NewRequest(method, inst.url(path), strings.NewReader(body))
+		req.Header.Set("Cookie", cookie)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if out != nil && len(raw) > 0 {
+			_ = json.Unmarshal(raw, out)
+		}
+		return resp.StatusCode
+	}
+
+	// Failing target provider (500) and a working fallback provider.
+	var targetMu sync.Mutex
+	var targetStatus = 500
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetMu.Lock()
+		code := targetStatus
+		targetMu.Unlock()
+		w.WriteHeader(code)
+		io.WriteString(w, `{"error":{"message":"upstream"}}`)
+	}))
+	defer targetSrv.Close()
+	targetBase := strings.Replace(targetSrv.URL, "127.0.0.1", "localhost", 1) + "/v1"
+	fallbackBase := stubProvider(t)
+
+	var pTarget, pFallback map[string]any
+	if code := do(http.MethodPut, "/admin/api/providers/0",
+		`{"name":"target","base_url":"`+targetBase+`","connections":[{"api_key":"sk-target-secret-123456","enabled":true}]}`, &pTarget); code != 200 {
+		t.Fatalf("create target provider = %d %v", code, pTarget)
+	}
+	if code := do(http.MethodPut, "/admin/api/providers/0",
+		`{"name":"fallback","base_url":"`+fallbackBase+`","connections":[{"api_key":"sk-fallback-secret-123456","enabled":true}]}`, &pFallback); code != 200 {
+		t.Fatalf("create fallback provider = %d %v", code, pFallback)
+	}
+	tid := toID(int64(pTarget["id"].(float64)))
+	fid := toID(int64(pFallback["id"].(float64)))
+	if code := do(http.MethodPost, "/admin/api/providers/"+tid+"/models", `{"model":"gpt-4o"}`, nil); code != 201 {
+		t.Fatalf("add target model = %d", code)
+	}
+	if code := do(http.MethodPost, "/admin/api/providers/"+fid+"/models", `{"model":"gpt-4o-mini"}`, nil); code != 201 {
+		t.Fatalf("add fallback model = %d", code)
+	}
+
+	// Create the rule through O20.
+	var rule map[string]any
+	if code := do(http.MethodPost, "/admin/api/routing-rules",
+		`{"identifier":"fast-chat","target":{"provider_id":`+tid+`,"model":"gpt-4o"},"fallbacks":[{"provider_id":`+fid+`,"model":"gpt-4o-mini"}]}`,
+		&rule); code != 201 {
+		t.Fatalf("create rule = %d %v", code, rule)
+	}
+	ruleID := toID(int64(rule["id"].(float64)))
+	if rule["identifier"] != "fast-chat" {
+		t.Fatalf("rule = %v", rule)
+	}
+
+	// A user key for the client side.
+	var user map[string]any
+	if code := do(http.MethodPost, "/admin/api/users", `{"email":"route@example.com","name":"Route"}`, &user); code != 201 {
+		t.Fatalf("create user = %d", code)
+	}
+	uid := toID(int64(user["id"].(float64)))
+	var issued struct {
+		APIKey string `json:"api_key"`
+	}
+	if code := do(http.MethodPost, "/admin/api/users/"+uid+"/apikeys",
+		`{"expires_at":"`+time.Now().Add(24*time.Hour).UTC().Format(time.RFC3339)+`"}`, &issued); code != 201 || issued.APIKey == "" {
+		t.Fatalf("issue key = %d", code)
+	}
+	key := issued.APIKey
+
+	// GET /v1/models lists the rule identifier and the provider models.
+	{
+		req, _ := http.NewRequest(http.MethodGet, inst.url("/v1/models"), nil)
+		req.Header.Set("Authorization", "Bearer "+key)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out struct {
+			Object string `json:"object"`
+			Data   []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+		}
+		json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || out.Object != "list" {
+			t.Fatalf("/v1/models = %d %+v", resp.StatusCode, out)
+		}
+		ids := map[string]bool{}
+		for _, d := range out.Data {
+			ids[d.ID] = true
+		}
+		if !ids["fast-chat"] || !ids["gpt-4o"] || !ids["gpt-4o-mini"] {
+			t.Fatalf("/v1/models missing expected ids: %v", ids)
+		}
+	}
+
+	// Chat with the rule identifier: target 500 -> fallback 200.
+	chatRule := func() *http.Response {
+		body := `{"model":"fast-chat","messages":[{"role":"user","content":"hi"}],"stream":false}`
+		req, _ := http.NewRequest(http.MethodPost, inst.url("/v1/chat/completions"), strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+	resp := chatRule()
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(body), `"chat.completion"`) || !strings.Contains(string(body), `"content":"Halo!"`) {
+		t.Fatalf("rule chat = %d %s, want 200 Halo! via fallback", resp.StatusCode, body)
+	}
+
+	// The request log row: model = identifier, routing_rule_id = rule id,
+	// resolved_model = fallback model, attempts = 2.
+	deadline := time.Now().Add(5 * time.Second)
+	var logRow map[string]any
+	for {
+		var page struct {
+			Rows []map[string]any `json:"rows"`
+		}
+		if code := do(http.MethodGet, "/admin/api/logs?limit=50", "", &page); code != 200 {
+			t.Fatalf("/admin/api/logs = %d", code)
+		}
+		for _, r := range page.Rows {
+			if r["model"] == "fast-chat" {
+				logRow = r
+			}
+		}
+		if logRow != nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if logRow == nil {
+		t.Fatal("no request_log row for the rule chat")
+	}
+	if logRow["model"] != "fast-chat" || logRow["routing_rule_id"] != rule["id"] ||
+		logRow["resolved_model"] != "gpt-4o-mini" || logRow["attempts"] != float64(2) || logRow["status"] != float64(200) {
+		t.Fatalf("log row = %v", logRow)
+	}
+
+	// Probe the rule (O24): target 500 -> fallback 200 => ok true, answered hop 1.
+	var probe map[string]any
+	if code := do(http.MethodPost, "/admin/api/routing-rules/"+ruleID+"/probe", "", &probe); code != 200 {
+		t.Fatalf("rule probe = %d %v", code, probe)
+	}
+	if probe["ok"] != true || probe["identifier"] != "fast-chat" {
+		t.Fatalf("probe = %v", probe)
+	}
+	ans, _ := probe["answered"].(map[string]any)
+	hops, _ := probe["hops"].([]any)
+	if ans == nil || ans["hop"] != float64(1) || ans["role"] != "fallback" || ans["model"] != "gpt-4o-mini" || len(hops) != 2 {
+		t.Fatalf("probe answered=%v hops=%v", probe["answered"], probe["hops"])
+	}
+
+	// Update (O22): target becomes the fallback provider's gpt-4o-mini, no fallbacks.
+	var updated map[string]any
+	if code := do(http.MethodPut, "/admin/api/routing-rules/"+ruleID,
+		`{"identifier":"fast-chat-v2","target":{"provider_id":`+fid+`,"model":"gpt-4o-mini"},"fallbacks":[]}`,
+		&updated); code != 200 {
+		t.Fatalf("update rule = %d %v", code, updated)
+	}
+	if updated["identifier"] != "fast-chat-v2" {
+		t.Fatalf("updated = %v", updated)
+	}
+	fbs, _ := updated["fallbacks"].([]any)
+	if len(fbs) != 0 {
+		t.Fatalf("updated fallbacks = %v, want []", updated["fallbacks"])
+	}
+
+	// Chat with the updated identifier works directly on the target.
+	updatedBody := `{"model":"fast-chat-v2","messages":[{"role":"user","content":"hi"}],"stream":false}`
+	req, _ := http.NewRequest(http.MethodPost, inst.url("/v1/chat/completions"), strings.NewReader(updatedBody))
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(raw), `"content":"Halo!"`) {
+		t.Fatalf("updated rule chat = %d %s", resp.StatusCode, raw)
+	}
+
+	// Delete (O23) -> 204; the identifier is gone from /v1/models and chat
+	// falls back to raw-model behaviour (target connections all fail -> 502).
+	if code := do(http.MethodDelete, "/admin/api/routing-rules/"+ruleID, "", nil); code != 204 {
+		t.Fatalf("delete rule = %d, want 204", code)
+	}
+	if code := do(http.MethodDelete, "/admin/api/routing-rules/"+ruleID, "", nil); code != 404 {
+		t.Fatalf("second delete rule = %d, want 404", code)
+	}
+	req, _ = http.NewRequest(http.MethodGet, inst.url("/v1/models"), nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if strings.Contains(string(raw), "fast-chat") {
+		t.Fatalf("/v1/models still lists deleted rule: %s", raw)
+	}
 	inst.stop(t)
 }

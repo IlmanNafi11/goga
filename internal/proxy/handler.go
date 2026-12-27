@@ -26,6 +26,9 @@ import (
 // Endpoint is the only client path the proxy serves.
 const Endpoint = "/v1/chat/completions"
 
+// ModelsEndpoint is the O25 model listing path.
+const ModelsEndpoint = "/v1/models"
+
 // maxBodyBytes caps a client request body.
 const maxBodyBytes = 32 << 20
 
@@ -87,19 +90,21 @@ func New(a *access.Store, r *registry.Store, l *usagelog.Store, opts ...Option) 
 
 // requestState carries what the log needs about one client request.
 type requestState struct {
-	id         string
-	principal  access.Principal
-	model      string
-	stream     bool
-	started    time.Time
-	attempts   int
-	conn       *registry.Connection // last attempted connection, nil if none
-	status     int
-	errCode    string
-	latencyMS  int
-	prompt     int
-	completion int
-	hasUsage   bool
+	id            string
+	principal     access.Principal
+	model         string
+	stream        bool
+	started       time.Time
+	attempts      int
+	conn          *registry.Connection // last attempted connection, nil if none
+	status        int
+	errCode       string
+	latencyMS     int
+	prompt        int
+	completion    int
+	hasUsage      bool
+	routingRuleID int64  // 0 = no routing rule matched (NULL)
+	resolvedModel string // "" = no hop answered (NULL)
 	// latencyOverride pins LatencyMS to the sentinel 0 (mid-stream SSE error:
 	// first byte was sent, so wall time is not the request latency).
 	latencyOverride bool
@@ -140,16 +145,111 @@ func (p *Proxy) Handler() fiber.Handler {
 		st.model, st.stream = req.Model, req.Stream
 
 		conns, _ := p.registry.Snapshot()
-		if len(conns) == 0 {
+		candidates := p.candidates(st, conns)
+		if len(candidates) == 0 {
 			st.status, st.errCode = 503, string(openaiapi.CodeNoProviderConfigured)
 			p.submitLog(st)
 			return writeError(c, st.id, openaiapi.CodeNoProviderConfigured, "belum ada provider/connection aktif")
 		}
 
 		if req.Stream {
-			return p.forwardStream(c, st, body, conns)
+			return p.forwardStream(c, st, body, candidates)
 		}
-		return p.forwardNonStream(c, st, body, conns)
+		return p.forwardNonStream(c, st, body, candidates)
+	}
+}
+
+// candidate is one upstream attempt target: a connection plus the model to
+// send (the matched routing rule hop's model; "" means the client body is
+// forwarded verbatim).
+type candidate struct {
+	conn  registry.Connection
+	model string
+}
+
+// candidates builds the ordered attempt list for one request. A routing rule
+// identifier wins over a raw model name: when st.model matches a rule
+// (case-insensitive exact identifier), the list is the rule's hops in position
+// order, each using its provider's enabled connections ordered by the shared
+// weighted round-robin/cooldown state, and st.routingRuleID is set. Hops whose
+// provider is deleted, disabled or has no enabled connections contribute no
+// candidates, so the proxy naturally moves to the next hop. When no rule
+// matches, every enabled connection is a candidate with no model rewrite
+// (current behaviour unchanged).
+func (p *Proxy) candidates(st *requestState, conns []registry.Connection) []candidate {
+	rules, _ := p.registry.RoutingSnapshot()
+	want := strings.ToLower(strings.TrimSpace(st.model))
+	for _, rule := range rules {
+		if strings.ToLower(rule.Identifier) != want {
+			continue
+		}
+		st.routingRuleID = rule.ID
+		out := make([]candidate, 0)
+		for _, hop := range rule.Hops {
+			subset := make([]registry.Connection, 0)
+			for _, c := range conns {
+				if c.ProviderID == hop.ProviderID {
+					subset = append(subset, c)
+				}
+			}
+			for _, c := range p.fo.order(subset) {
+				out = append(out, candidate{conn: c, model: hop.Model})
+			}
+		}
+		return out
+	}
+	ordered := p.fo.order(conns)
+	out := make([]candidate, len(ordered))
+	for i, c := range ordered {
+		out[i] = candidate{conn: c}
+	}
+	return out
+}
+
+// rewriteModel replaces only the model field in the JSON request body sent to
+// the upstream hop, preserving every other field.
+func rewriteModel(body []byte, model string) []byte {
+	var v map[string]json.RawMessage
+	if err := json.Unmarshal(body, &v); err != nil {
+		return body
+	}
+	encoded, err := json.Marshal(model)
+	if err != nil {
+		return body
+	}
+	v["model"] = encoded
+	out, err := json.Marshal(v)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+// ModelsHandler serves GET /v1/models (O25): the OpenAI-compatible list of
+// every routing rule identifier (sorted ascending) followed by every
+// registered provider model id (sorted ascending), deduplicated. It uses the
+// same API-key auth as O1 and never writes request_log.
+func (p *Proxy) ModelsHandler() fiber.Handler {
+	return func(c fiber.Ctx) error {
+		id := requestID(c)
+		c.Set("X-Request-Id", id)
+		if c.Method() != fiber.MethodGet {
+			c.Status(fiber.StatusMethodNotAllowed)
+			return writeErrorBody(c, fiber.StatusMethodNotAllowed, openaiapi.NewError(id, openaiapi.CodeInvalidRequest, "metode tidak didukung; gunakan GET"))
+		}
+		if _, _, ok := p.authenticateFor(c, id); !ok {
+			return nil // response already written
+		}
+		ids, err := p.registry.ListAvailableModels()
+		if err != nil {
+			return writeError(c, id, openaiapi.CodeInternalError, "gagal membaca daftar model")
+		}
+		now := time.Now().Unix()
+		data := make([]openaiapi.Model, 0, len(ids))
+		for _, s := range ids {
+			data = append(data, openaiapi.Model{ID: s, Object: "model", Created: now, OwnedBy: "goga"})
+		}
+		return c.JSON(openaiapi.ModelList{Object: "list", Data: data})
 	}
 }
 
@@ -165,24 +265,33 @@ func requestID(c fiber.Ctx) string {
 
 // authenticate validates the bearer Goga key and writes the 401/503 on failure.
 func (p *Proxy) authenticate(c fiber.Ctx, st *requestState) (access.Principal, bool) {
+	principal, _, ok := p.authenticateFor(c, st.id)
+	return principal, ok
+}
+
+// authenticateFor is the shared API-key auth path for O1 and O25: it writes
+// the 401/503 envelope on failure and returns the principal on success.
+func (p *Proxy) authenticateFor(c fiber.Ctx, id string) (access.Principal, int, bool) {
 	h := c.Get("Authorization")
 	raw, ok := strings.CutPrefix(h, "Bearer ")
 	if !ok || raw == "" {
-		writeError(c, st.id, openaiapi.CodeInvalidAPIKey, "API key tidak valid atau sudah kedaluwarsa")
-		return access.Principal{}, false
+		writeError(c, id, openaiapi.CodeInvalidAPIKey, "API key tidak valid atau sudah kedaluwarsa")
+		return access.Principal{}, 401, false
 	}
 	principal, err := p.access.ValidateAPIKey(c.Context(), raw)
 	switch {
 	case err == nil:
-		return principal, true
+		return principal, 200, true
 	case errors.Is(err, access.ErrKeyExpired), errors.Is(err, access.ErrKeyRevoked):
-		writeError(c, st.id, openaiapi.CodeAPIKeyExpired, "API key sudah kedaluwarsa atau dicabut")
+		writeError(c, id, openaiapi.CodeAPIKeyExpired, "API key sudah kedaluwarsa atau dicabut")
+		return access.Principal{}, 401, false
 	case errors.Is(err, access.ErrStoreUnavailable):
-		writeError(c, st.id, openaiapi.CodeAPIKeyStoreUnavailable, "penyimpanan apikey tidak tersedia")
+		writeError(c, id, openaiapi.CodeAPIKeyStoreUnavailable, "penyimpanan apikey tidak tersedia")
+		return access.Principal{}, 503, false
 	default:
-		writeError(c, st.id, openaiapi.CodeInvalidAPIKey, "API key tidak valid atau sudah kedaluwarsa")
+		writeError(c, id, openaiapi.CodeInvalidAPIKey, "API key tidak valid atau sudah kedaluwarsa")
+		return access.Principal{}, 401, false
 	}
-	return access.Principal{}, false
 }
 
 // upstreamResult is one attempt's outcome.
@@ -203,13 +312,19 @@ func retryable(status int, err error) bool {
 	return status == 401 || status == 429 || status >= 500
 }
 
-// attempt sends the request to one connection. Only errors happen here; the
-// caller decides failover from the status.
-func (p *Proxy) attempt(c fiber.Ctx, st *requestState, body []byte, conn registry.Connection) upstreamResult {
+// attempt sends the request to one candidate connection, rewriting only the
+// model field when the candidate came from a routing rule hop. Only errors
+// happen here; the caller decides failover from the status.
+func (p *Proxy) attempt(c fiber.Ctx, st *requestState, body []byte, cand candidate) upstreamResult {
+	conn := cand.conn
 	st.attempts++
 	st.conn = &conn
 	url := strings.TrimRight(conn.BaseURL, "/") + "/chat/completions"
-	req, err := http.NewRequestWithContext(c.Context(), http.MethodPost, url, bytes.NewReader(body))
+	payload := body
+	if cand.model != "" {
+		payload = rewriteModel(body, cand.model)
+	}
+	req, err := http.NewRequestWithContext(c.Context(), http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return upstreamResult{conn: conn, err: err}
 	}
@@ -240,13 +355,16 @@ func (p *Proxy) attempt(c fiber.Ctx, st *requestState, body []byte, conn registr
 }
 
 // forwardNonStream relays a buffered completion with failover.
-func (p *Proxy) forwardNonStream(c fiber.Ctx, st *requestState, body []byte, conns []registry.Connection) error {
+func (p *Proxy) forwardNonStream(c fiber.Ctx, st *requestState, body []byte, cands []candidate) error {
 	var last upstreamResult
-	for _, conn := range p.fo.order(conns) {
+	for _, cand := range cands {
 		if st.attempts >= maxAttempts {
 			break
 		}
-		last = p.attempt(c, st, body, conn)
+		last = p.attempt(c, st, body, cand)
+		if last.err == nil && last.status == 200 && cand.model != "" {
+			st.resolvedModel = cand.model
+		}
 		if retryable(last.status, last.err) {
 			continue
 		}
@@ -334,6 +452,8 @@ func (p *Proxy) submitLog(st *requestState) {
 		StartedAt:        st.started.UTC(),
 		PromptTokens:     -1,
 		CompletionTokens: -1,
+		RoutingRuleID:    st.routingRuleID,
+		ResolvedModel:    st.resolvedModel,
 	}
 	if st.hasUsage {
 		ev.PromptTokens, ev.CompletionTokens = st.prompt, st.completion

@@ -22,7 +22,10 @@ Source: `internal/proxy/handler.go`, `internal/proxy/stream.go`,
   is relayed as-is.
 - `X-Request-Id` response header: echoed when the caller supplied one
   (≤128 chars), otherwise a generated `req_<ULID>`.
-- Unsupported path (e.g. `GET /v1/models`) → 404 `unsupported_endpoint`.
+- `GET /v1/models` (O25): 200 OpenAI-compatible list of rule identifiers and
+  registered provider models; same API-key auth as chat; non-GET → 405
+  `invalid_request`; never writes a request-log row.
+- Unsupported path (e.g. `GET /v1/embeddings`) → 404 `unsupported_endpoint`.
 - Every request that passes auth writes one request-log row (F5), including
   400/503 rejections. Auth failures and wrong path/method write none.
 
@@ -47,7 +50,8 @@ curl -s -D hdr -o nonstream.json -w '%{http_code}' -H "Authorization: Bearer $KE
 curl -s -N -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
   -d '{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":true}' \
   $U/v1/chat/completions                                                                   # SSE + [DONE]
-curl -s -H "Authorization: Bearer $KEY" $U/v1/models                                       # 404 unsupported_endpoint
+curl -s -H "Authorization: Bearer $KEY" $U/v1/models                                       # 200 list
+curl -s -H "Authorization: Bearer $KEY" $U/v1/embeddings                                 # 404 unsupported_endpoint
 ```
 
 Checked by the drive: 401 `invalid_api_key` for missing and bad keys; 400
@@ -55,7 +59,8 @@ Checked by the drive: 401 `invalid_api_key` for missing and bad keys; 400
 non-stream 200 with `object=chat.completion`, content `Halo!`, the caller's
 `X-Request-Id` echoed, and the provider secret never in the response; the
 stream has `chat.completion.chunk` events and ends with `data: [DONE]`;
-`/v1/models` is 404 `unsupported_endpoint`; a second, unreachable provider
+`/v1/models` returns 200 with the registered model (401 without key, 405 on
+POST); `/v1/embeddings` is 404 `unsupported_endpoint`; a second, unreachable provider
 (`https://127.0.0.1:1/v1`) does not break the chat (failover to the stub
 provider still returns 200 `Halo!`), and is then deleted so later drives see
 one provider.

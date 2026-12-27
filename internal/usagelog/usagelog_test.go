@@ -290,6 +290,49 @@ func TestSummaryLast24h(t *testing.T) {
 	}
 }
 
+// Routing columns (ADR-9): LogEvent.RoutingRuleID/ResolvedModel persist as
+// nullable columns and read back through Query; zero values are NULL.
+func TestQueryRoutingColumns(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	base := time.Now().Add(-time.Hour).UTC()
+
+	withRule := s.event("req_R1", 200, "")
+	withRule.RoutingRuleID = 3
+	withRule.ResolvedModel = "gpt-4o-mini"
+	withRule.StartedAt = base
+	withoutRule := s.event("req_R2", 200, "")
+	withoutRule.StartedAt = base.Add(time.Minute)
+
+	for _, e := range []LogEvent{withRule, withoutRule} {
+		if err := s.Submit(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Flush()
+	page, err := s.Query(context.Background(), QueryFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Rows) != 2 {
+		t.Fatalf("rows = %d, want 2", len(page.Rows))
+	}
+	var r1, r2 LogRow
+	for _, r := range page.Rows {
+		if r.RequestID == "req_R1" {
+			r1 = r
+		} else {
+			r2 = r
+		}
+	}
+	if r1.RoutingRuleID == nil || *r1.RoutingRuleID != 3 || r1.ResolvedModel == nil || *r1.ResolvedModel != "gpt-4o-mini" {
+		t.Fatalf("row with rule = %+v", r1)
+	}
+	if r2.RoutingRuleID != nil || r2.ResolvedModel != nil {
+		t.Fatalf("row without rule = %+v, want NULL routing columns", r2)
+	}
+}
+
 // StatusGroup filters a class: "success" = status 200 with empty error_code,
 // "error" = anything else (non-200 or a 200 mid-stream error). Exact Status
 // still wins when both are given.

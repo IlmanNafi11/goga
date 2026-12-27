@@ -34,15 +34,15 @@ tmp = tempfile.mkdtemp(prefix="goga-data-check-")
 db = os.path.join(tmp, "goga.db")
 schema = open(schema_path).read()
 
-# --- apply v4 ---
+# --- apply v5 ---
 conn = sqlite3.connect(db)
 conn.execute("PRAGMA foreign_keys=ON")
 conn.executescript(schema)
 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-need = {"schema_migrations", "users", "admins", "api_keys", "providers", "connections", "provider_models", "request_log"}
-check("apply v4: 8 tables present", need <= tables, str(need - tables))
+need = {"schema_migrations", "users", "admins", "api_keys", "providers", "connections", "provider_models", "routing_rules", "routing_rule_hops", "request_log"}
+check("apply v5: 10 tables present", need <= tables, str(need - tables))
 idx = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-check("apply v4: purge indexes present", {"idx_rl_started", "idx_rl_user_started"} <= idx)
+check("apply v5: purge indexes present", {"idx_rl_started", "idx_rl_user_started"} <= idx)
 
 # --- admins shape (ADR-7): no password columns, google_sub nullable unique ---
 admin_cols = [r[1] for r in conn.execute("PRAGMA table_info(admins)")]
@@ -59,6 +59,17 @@ pm_cols = [r[1] for r in conn.execute("PRAGMA table_info(provider_models)")]
 check("provider_models columns present (ADR-8)",
       {"id", "provider_id", "model", "context_tokens", "input_cost_usd", "output_cost_usd",
        "cache_read_usd", "cache_write_usd", "created_at", "updated_at"} <= set(pm_cols), str(pm_cols))
+
+# --- routing rules shape (ADR-9) ---
+rr_cols = [r[1] for r in conn.execute("PRAGMA table_info(routing_rules)")]
+check("routing_rules columns are id,identifier,created_at,updated_at (ADR-9)",
+      rr_cols == ["id", "identifier", "created_at", "updated_at"], str(rr_cols))
+hop_cols = [r[1] for r in conn.execute("PRAGMA table_info(routing_rule_hops)")]
+check("routing_rule_hops columns present (ADR-9)",
+      {"rule_id", "position", "provider_id", "model", "created_at", "updated_at"} <= set(hop_cols), str(hop_cols))
+rl_cols = [r[1] for r in conn.execute("PRAGMA table_info(request_log)")]
+check("request_log has routing_rule_id and resolved_model (ADR-9)",
+      {"routing_rule_id", "resolved_model"} <= set(rl_cols), str(rl_cols))
 
 # --- seed (now = 2025-12-21T10:00Z) ---
 now = "2025-12-21T10:00:00Z"
@@ -106,6 +117,50 @@ conn.execute("DELETE FROM providers WHERE id=2")
 conn.commit()
 check("deleting a provider cascades to its provider_models (ADR-8)",
       conn.execute("SELECT COUNT(*) FROM provider_models WHERE provider_id=2").fetchone()[0] == 0)
+
+# --- routing rules constraints (ADR-9) ---
+conn.execute("INSERT INTO routing_rules (identifier,created_at,updated_at) VALUES (?,?,?)",
+             ("fast-chat", now, now))
+conn.commit()
+check("routing_rules row inserted (ADR-9)",
+      conn.execute("SELECT COUNT(*) FROM routing_rules WHERE identifier='fast-chat'").fetchone()[0] == 1)
+expect_integrity(conn,
+    "INSERT INTO routing_rules (identifier,created_at,updated_at) VALUES (?,?,?)",
+    ("FAST-CHAT", now, now), "duplicate routing_rules.identifier case-insensitive rejected (ADR-9)")
+expect_integrity(conn,
+    "INSERT INTO routing_rules (identifier,created_at,updated_at) VALUES (?,?,?)",
+    ("Fast-Chat", now, now), "uppercase routing_rules.identifier rejected by CHECK (ADR-9)")
+expect_integrity(conn,
+    "INSERT INTO routing_rules (identifier,created_at,updated_at) VALUES (?,?,?)",
+    ("", now, now), "empty routing_rules.identifier rejected by CHECK (ADR-9)")
+conn.execute(
+    "INSERT INTO routing_rule_hops (rule_id,position,provider_id,model,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+    (1, 0, 1, "gpt-4o", now, now))
+conn.execute(
+    "INSERT INTO routing_rule_hops (rule_id,position,provider_id,model,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+    (1, 1, 1, "gpt-4o-mini", now, now))
+conn.commit()
+check("routing_rule_hops target + fallback inserted (ADR-9)",
+      conn.execute("SELECT COUNT(*) FROM routing_rule_hops WHERE rule_id=1").fetchone()[0] == 2)
+expect_integrity(conn,
+    "INSERT INTO routing_rule_hops (rule_id,position,provider_id,model,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+    (1, 0, 1, "dup-position", now, now), "duplicate (rule_id, position) rejected by PK (ADR-9)")
+expect_integrity(conn,
+    "INSERT INTO routing_rule_hops (rule_id,position,provider_id,model,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+    (1, -1, 1, "m", now, now), "negative routing_rule_hops.position rejected by CHECK (ADR-9)")
+conn.execute("INSERT INTO routing_rules (identifier,created_at,updated_at) VALUES (?,?,?)",
+             ("dangling-rule", now, now))
+conn.execute("INSERT INTO routing_rule_hops (rule_id,position,provider_id,model,created_at,updated_at) VALUES (?,?,?,?,?,?)",
+             (2, 0, 9999, "gone-model", now, now))
+conn.commit()
+check("routing_rule_hops.provider_id accepts a non-existent provider (no FK, ADR-9)",
+      conn.execute("SELECT COUNT(*) FROM routing_rule_hops WHERE rule_id=2 AND provider_id=9999").fetchone()[0] == 1)
+conn.execute("DELETE FROM routing_rules WHERE id=1")
+conn.commit()
+check("deleting a routing rule cascades to its hops (ADR-9)",
+      conn.execute("SELECT COUNT(*) FROM routing_rule_hops WHERE rule_id=1").fetchone()[0] == 0)
+conn.execute("DELETE FROM routing_rules WHERE id=2")
+conn.commit()
 LOG = ("INSERT INTO request_log (request_id,user_id,api_key_id,provider_id,connection_id,endpoint,model,status,"
        "error_code,attempts,prompt_tokens,completion_tokens,latency_ms,user_agent,started_at) "
        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")

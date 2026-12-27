@@ -41,7 +41,8 @@ for h in 'Dashboard' 'Providers' 'Routing rules' 'Virtual keys' 'Logs' \
          'Add new provider' 'Refresh models' 'Add model' 'Probe' \
          'Status' 'Time range' 'Reset filters' 'Request details' \
          'Create rule' 'Create virtual key' 'Store this key now. It will not be shown again.' \
-         'No routing rules yet.'; do
+         'No routing rules yet.' 'Rule identifier' 'Routing target' 'Add fallback' \
+         'Tried top to bottom · drag to reorder'; do
   grep -q "$h" "$EV/app.js" && printf 'PASS: bundle has %s\n' "$h" || v_fail "bundle missing $h"
 done
 for tok in '--color-primary' '--color-background' '--color-foreground' '--color-muted-foreground' '--color-sidebar' '.dark'; do

@@ -56,10 +56,27 @@ curl -s -N -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
 v_check_contains "stream has chunk events" "$(cat "$EV/stream.sse")" "chat.completion.chunk"
 v_check "stream ends with [DONE]" "data: [DONE]" "$(grep '^data:' "$EV/stream.sse" | tail -1)"
 
-# --- unsupported endpoint: 404 unsupported_endpoint ---
+# --- GET /v1/models (O25): 200 list with the stub's registered model ---
+code="$(v_api_code GET /providers "" "$EV/models-providers.json")"
+v_check "providers for models check -> 200" 200 "$code"
+mpid="$(jq -r '.providers[0].id' "$EV/models-providers.json")"
+mcode="$(v_api_code POST "/providers/$mpid/models" '{"model":"models-check"}' "$EV/models-add.json")"
+v_check "model for /v1/models added -> 201" 201 "$mcode"
+mid="$(jq -r .id "$EV/models-add.json")"
 code="$(curl -s -o "$EV/models.json" -w '%{http_code}' -H "Authorization: Bearer $KEY" "${V_URL}/v1/models")"
-v_check "GET /v1/models -> 404" 404 "$code"
-v_check "unsupported endpoint code" unsupported_endpoint "$(jq -r .error.code "$EV/models.json")"
+v_check "GET /v1/models -> 200" 200 "$code"
+v_check "/v1/models object list" list "$(jq -r .object "$EV/models.json")"
+v_check "/v1/models includes registered model" models-check "$(jq -r '.data[] | select(.id=="models-check") | .id' "$EV/models.json")"
+v_api_code DELETE "/providers/$mpid/models/$mid" "" "$EV/models-delete.body" >/dev/null
+code="$(curl -s -o "$EV/models-no-key.json" -w '%{http_code}' "${V_URL}/v1/models")"
+v_check "GET /v1/models without key -> 401" 401 "$code"
+code="$(curl -s -o "$EV/models-post.json" -w '%{http_code}' -X POST -H "Authorization: Bearer $KEY" "${V_URL}/v1/models")"
+v_check "POST /v1/models -> 405" 405 "$code"
+
+# --- unsupported endpoint: 404 unsupported_endpoint ---
+code="$(curl -s -o "$EV/unsupported.json" -w '%{http_code}' -H "Authorization: Bearer $KEY" "${V_URL}/v1/embeddings")"
+v_check "GET /v1/embeddings -> 404" 404 "$code"
+v_check "unsupported endpoint code" unsupported_endpoint "$(jq -r .error.code "$EV/unsupported.json")"
 
 # --- failover: a second provider whose connection refuses connections. The
 #     proxy starts round-robin per request, so two consecutive requests cover
