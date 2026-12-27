@@ -16,6 +16,7 @@ Goga: single-binary OpenAI-compatible LLM gateway (Go/Fiber, SQLite, direct Goog
 - [diagrams/flow-auth-google.svg](diagrams/flow-auth-google.svg) — flow login admin: `/admin/api/auth/google` → Google authorize → callback → token exchange → verifikasi ID token → allowlist/`google_sub` → cookie `goga_session` → `/admin/`, termasuk cabang error (denied, state invalid, token invalid, forbidden).
 - [diagrams/flow-probe.svg](diagrams/flow-probe.svg) — flow probe model: tombol Probe → cek sesi → cek model di `provider_models` → pilih connection enabled berbobot → chat completion minimal (30 s) → `ok:true`/`ok:false` → Sonner toast, termasuk cabang error.
 - [diagrams/flow-virtual-key-request.svg](diagrams/flow-virtual-key-request.svg) — flow penegakan virtual key: client → auth API key (O2) → allowed IPs → rate limits → scope → kandidat/provider → 200/502 atau 401/403/429, masing-masing dengan log row; lulus `check-flow.py --max-steps 15`.
+- [diagrams/flow-log-read-path.svg](diagrams/flow-log-read-path.svg) — flow baca log diperkaya: console minta O12/O8/O32 → cek sesi → query `request_log` (jendela 24 jam + sebelumnya, 10 baris terbaru, cursor, count) → gagal DB 500 / tanpa sesi 401 → tanpa baris = state kosong → resolve nama tampilan saat baca (Registry provider/rule, Access key) → baris + `client_ip`/`ttft_ms` → UI render Dashboard/Logs → klik baris = detail sheet; NULL tampil `-`; lulus `check-flow.py --max-steps 15`.
 - [diagrams/flow-routing-rule.svg](diagrams/flow-routing-rule.svg) — flow resolusi routing rule: client mengirim `model: <rule identifier>` → auth → cari rule di snapshot → susun kandidat dari hop (target lalu fallback 1..N) → pilih connection enabled berbobot tiap hop → kirim chat completion dengan model hop → cabang non-retryable (relay + 1 log row) / retryable (candidate/hop berikutnya sampai `maxAttempts=3` atau 502) → juga cabang model tanpa rule (jalur lama), tanpa connection (503), dan auth gagal (401).
 
 ## Decisions
@@ -30,10 +31,11 @@ Goga: single-binary OpenAI-compatible LLM gateway (Go/Fiber, SQLite, direct Goog
 - [ADR-8](decisions/ADR-8-provider-models-weight-probe.md) — Add provider models, key weight and an explicit probe to the Provider Registry as additive, operator-triggered backend capabilities — accepted — 2026-12-26
 - [ADR-9](decisions/ADR-9-routing-rules.md) — Add routing rules as a Provider Registry-owned entity resolved by the Gateway Proxy: ordered target + fallback hops, `/v1/models`, rule probe and admin CRUD — accepted — 2026-12-27
 - [ADR-10](decisions/ADR-10-virtual-keys.md) — Virtual keys as scoped, rate-limited extensions of `api_keys`: per-model and per-rule grants, three rate limits, allowed IPs, and a `/v1/models` filtered per key — accepted — 2026-12-27
+- [ADR-11](decisions/ADR-11-log-enrichment-dashboard-logs.md) — Record request-log enrichment and Dashboard/Logs metrics in Usage Log: `client_ip` + `ttft_ms` in `request_log` (v7), display names resolved at read, richer O12 aggregate, O32 log summary, Straye Dashboard/Logs UI — accepted — 2026-12-27
 
 ## Tasks (implementasi)
 
-- [tasks/plan.md](../../tasks/plan.md) — unit implementasi berurutan (U0–U11, V1–V5, W1–W12, X1–X8, Y1–Y9) dengan done-when + proof + checkpoint, turunan langsung dari artifacts di atas; unit maju hanya bila proof-nya exit 0.
+- [tasks/plan.md](../../tasks/plan.md) — unit implementasi berurutan (U0–U11, V1–V5, W1–W12, X1–X8, Y1–Y9, Z1–Z8, DA1–DA8) dengan done-when + proof + checkpoint, turunan langsung dari artifacts di atas; unit maju hanya bila proof-nya exit 0.
 - [tasks/todo.md](../../tasks/todo.md) — checklist unit yang sama; satu unit = satu commit.
 
 ## Process files
@@ -43,4 +45,4 @@ Goga: single-binary OpenAI-compatible LLM gateway (Go/Fiber, SQLite, direct Goog
 - [reviews/2026-12-21-fitness.md](reviews/2026-12-21-fitness.md) — bukti deliberate violation untuk arch-check/contract-check/data-check, wiring CI, dan coverage gap.
 - [reviews/2026-12-21-release-v0.1.0.md](reviews/2026-12-21-release-v0.1.0.md) — review rilis v0.1.0: bukti smoke/e2e dan keputusan go/no-go sebelum rilis pertama.
 
-Index note: `docs/architecture/` berisi 11 file `.md` + `schema.sql` (12 file dokumen di root, termasuk indeks ini) + 10 file di `decisions/` + 5 file SVG di `diagrams/` + 2 file di `reviews/` (total 29 file). File ini menaut semua artifact selain dirinya sendiri ditambah 2 tautan relatif `../tasks/` di luar folder. Tinjau ulang bila ada file baru yang belum ditautkan.
+Index note: `docs/architecture/` berisi 11 file `.md` + `schema.sql` (12 file dokumen di root, termasuk indeks ini) + 11 file di `decisions/` + 6 file SVG di `diagrams/` + 2 file di `reviews/` (total 31 file). File ini menaut semua artifact selain dirinya sendiri ditambah 2 tautan relatif `../tasks/` di luar folder. Tinjau ulang bila ada file baru yang belum ditautkan.

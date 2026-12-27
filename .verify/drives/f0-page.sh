@@ -38,6 +38,9 @@ for h in 'Dashboard' 'Providers' 'Routing rules' 'Virtual keys' 'Logs' \
          'Your session has expired. Sign in again to continue.' \
          'Total requests' 'Success rate' 'Avg latency' 'Total tokens' \
          'Recent requests' 'Refresh dashboard' \
+         'Last 24 hours · updated' 'Newest first · 10 per page' 'View all logs' 'No data for yesterday' \
+         'All statuses' 'No requests in this time range.' 'No requests yet.' 'Could not load logs.' \
+         'Choose a start date on or before the end date.' 'TTFT' 'Copy request id' 'Copied' \
          'Add new provider' 'Refresh models' 'Add model' 'Probe' \
          'Status' 'Time range' 'Reset filters' 'Request details' \
          'Create rule' 'Create virtual key' 'Store this key now. It will not be shown again.' \

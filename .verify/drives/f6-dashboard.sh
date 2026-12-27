@@ -36,6 +36,18 @@ v_check "dashboard recent has at most 10 rows" true "$(jq '(.recent | length) <=
 v_check "dashboard recent has rows" yes "$([ "$(jq '.recent | length' "$EV/dashboard.json")" -ge 1 ] && echo yes || echo no)"
 v_check "dashboard recent newest row matches the log's newest row" \
   "$(jq -r '.rows[0].request_id' "$EV/logs.json")" "$(jq -r '.recent[0].request_id' "$EV/dashboard.json")"
+# ADR-11 additive fields: errors, p95, token split, previous 24h comparison.
+for field in errors p95_latency_ms prompt_tokens completion_tokens \
+             previous_total_requests previous_success_requests \
+             previous_avg_latency_ms previous_total_tokens; do
+  v_check "dashboard has $field" number "$(jq -r --arg f "$field" '.[$f] | type' "$EV/dashboard.json")"
+done
+v_check "dashboard errors = total - success" \
+  "$(jq '.total_requests - .success_requests' "$EV/dashboard.json")" \
+  "$(jq -r '.errors' "$EV/dashboard.json")"
+v_check "dashboard recent carries provider_name" true "$(jq '.recent[0].provider_name | length > 0' "$EV/dashboard.json")"
+v_check "dashboard recent carries client_ip" true "$(jq '.recent[0].client_ip | type == "string" and length > 0' "$EV/dashboard.json")"
+v_check "dashboard recent carries ttft_ms" true "$(jq '.recent[0].ttft_ms | type == "number" and . >= 0' "$EV/dashboard.json")"
 
 # The aggregate window is the last 24 hours: counts match a log query over
 # the same window (from = now-24h).
@@ -50,7 +62,9 @@ v_check "console page -> 200" 200 "$code"
 js_asset="$(grep -o '/admin/static/[^"]*\.js' "$EV/page.html" | head -1)"
 code="$(curl -s -o "$EV/app.js" -w '%{http_code}' "${V_URL}${js_asset}")"
 v_check "JS bundle served -> 200" 200 "$code"
-for h in 'Total requests' 'Success rate' 'Avg latency' 'Total tokens' 'Recent requests' 'Refresh dashboard' 'Last 24 hours'; do
+for h in 'Total requests' 'Success rate' 'Avg latency' 'Total tokens' 'Recent requests' 'Refresh dashboard' 'Last 24 hours' \
+         'Last 24 hours · updated' 'Newest first · 10 per page' 'View all logs' 'No data for yesterday' 'vs yesterday' \
+         'All statuses' 'Choose a start date on or before the end date.' 'TTFT'; do
   grep -q "$h" "$EV/app.js" && printf 'PASS: bundle has %s\n' "$h" || v_fail "bundle missing $h"
 done
 

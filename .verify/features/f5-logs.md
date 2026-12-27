@@ -25,10 +25,19 @@ Source: `internal/console/handlers.go` (`handleLogs`),
   cursor pagination (`next_cursor`). Newest first. Exact `status` takes
   precedence over `status_group` when both are given. `user_id=0`/`status=0`
   mean "no filter"; a bad value is 422 `validation_failed`.
+- Rows are enriched at read time (ADR-11): `client_ip` (peer socket IP, never
+  `X-Forwarded-For`), `ttft_ms` (ms to provider first byte), `provider_name`,
+  `virtual_key_name`, `rule_identifier`. Deleted targets resolve to `""`.
+- `GET /admin/api/logs/summary` (O32): `from`/`to` RFC3339 optional (default
+  last 24 h) → `{"total_requests", "from", "to"}`; 422 `validation_failed` for
+  a bad timestamp or `from > to`; 401 without a session.
 - Console Logs screen (`/admin/logs`) stores its filters in the URL query
-  (`?status=all|success|error&range=1h|24h|7d|30d|custom`), calls `/logs`
-  with `limit`, `from`/`to`, `status_group` and `cursor`, and opens a
-  per-request detail sheet on row click.
+  (`?status=all|success|error&range=1h|24h|7d|30d|custom&from=YYYY-MM-DD&to=YYYY-MM-DD`),
+  calls `/logs` and `/logs/summary` in parallel, shows the header caption
+  `N requests · <range>`, the Straye filter bar (custom range From/To +
+  Apply), a 44px table (provider name, client IP, StatusBadge) with phone
+  stacked cards, and a detail sheet (TTFT inside Latency, tokens split,
+  Provider, Routing rule, IP, Virtual key, Started at) on row click.
 
 ## How to get to it (user POV)
 
@@ -64,7 +73,12 @@ clean 200 rows and includes the 400 row; `status_group=bogus` → 422
 return only matching rows; a past `from`/`to` window has no rows; bad `from` →
 422; `from > to` → 422; a `limit=1` page's `next_cursor` returns a different
 row; `limit=200` returns `next_cursor: null`; `limit=500` and `limit=0` → 422;
-`cursor=junk` → 422; without a session → 401 `unauthorized_admin`.
+`cursor=junk` → 422; without a session → 401 `unauthorized_admin`; the F3
+success row carries `client_ip=127.0.0.1`, `provider_name=stub`,
+`virtual_key_name=key`, a `rule_identifier` field, `ttft_ms >= 0` and
+`user_agent=curl/8.14.1`; O32 default counts the rows, a past window is 0,
+bad `from` and `from > to` → 422 `validation_failed`, without a session →
+401 `unauthorized_admin`.
 
 ## Gotchas
 
@@ -73,12 +87,15 @@ row; `limit=200` returns `next_cursor: null`; `limit=500` and `limit=0` → 422;
 - Unauthenticated requests are not logged (no user row exists for them).
 - A mid-stream SSE error is logged as status 200 with an `error_code`: filter
   on `error_code` or `status_group=error`, not on status alone.
-- The console UI's "Custom range…" option currently sets no `from`/`to`, so it
-  returns unfiltered rows (product gap; no date pickers exist in
-  `internal/console/ui/src/pages/Logs.tsx`).
-- `user_agent` exists on the row shape but the proxy never fills it
-  (`internal/proxy/handler.go` `submitLog` has no `UserAgent` assignment), so
-  real rows show `null` and the UI detail sheet renders `-`.
+- The UI's `Chat · stream` type chip is not shown: `request_log` has no
+  `stream` column, so `requestType(endpoint)` returns `Chat` for every chat
+  completion (ADR-11 assumption A4; add a `stream` column in a later ADR).
+- `user_agent` is recorded by the proxy from the client's `User-Agent`
+  header (ADR-11), cloned before the async log write so a following request on
+  the same connection cannot overwrite it. A client that sends no User-Agent
+  produces `null` and the UI renders `-`.
+- Custom range in the UI uses UTC day bounds (`from` 00:00:00Z, `to`
+  23:59:59Z) for `from=YYYY-MM-DD&to=YYYY-MM-DD`.
 - The proxy logs authenticated requests that fail validation (400, no model
   recorded) and no-provider (503), but never auth failures (401) and never
   wrong path/method. A mid-stream SSE error is logged as status 200 with

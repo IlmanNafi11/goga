@@ -47,6 +47,11 @@ type LogEvent struct {
 	// answered ("" = NULL: no hop answered). Additive fields, ADR-9.
 	RoutingRuleID int64
 	ResolvedModel string
+	// ClientIP is the peer socket IP (never X-Forwarded-For; "" = NULL).
+	// TTFTMS is ms from request start to the provider's first byte (-1 = NULL:
+	// no upstream answered or failed before the first byte). Additive, ADR-11.
+	ClientIP string
+	TTFTMS   int
 }
 
 // LogRow is an O8 read row.
@@ -68,6 +73,13 @@ type LogRow struct {
 	StartedAt        time.Time `json:"started_at"`
 	RoutingRuleID    *int64    `json:"routing_rule_id"`
 	ResolvedModel    *string   `json:"resolved_model"`
+	ClientIP         *string   `json:"client_ip"`
+	TTFTMS           *int      `json:"ttft_ms"`
+	// Display names resolved at read time by the console (ADR-11); Usage Log
+	// itself leaves them empty. "" means the referenced row no longer exists.
+	ProviderName   string `json:"provider_name"`
+	VirtualKeyName string `json:"virtual_key_name"`
+	RuleIdentifier string `json:"rule_identifier"`
 }
 
 // QueryFilter is O8's input.
@@ -95,10 +107,13 @@ type Page struct {
 // SuccessRequests counts rows with status 200 and an empty error_code (a 200
 // mid-stream SSE error carries an error_code and is a failure).
 type Summary struct {
-	TotalRequests   int64 `json:"total_requests"`
-	SuccessRequests int64 `json:"success_requests"`
-	AvgLatencyMS    int64 `json:"avg_latency_ms"`
-	TotalTokens     int64 `json:"total_tokens"`
+	TotalRequests    int64 `json:"total_requests"`
+	SuccessRequests  int64 `json:"success_requests"`
+	AvgLatencyMS     int64 `json:"avg_latency_ms"`
+	TotalTokens      int64 `json:"total_tokens"`
+	P95LatencyMS     int64 `json:"p95_latency_ms"`
+	PromptTokens     int64 `json:"prompt_tokens"`
+	CompletionTokens int64 `json:"completion_tokens"`
 }
 
 // Config tunes the writer. Zero values take the documented defaults
@@ -272,8 +287,8 @@ func (s *Store) insertBatch(ctx context.Context, batch []LogEvent) error {
 		INSERT OR IGNORE INTO request_log
 			(request_id, user_id, api_key_id, provider_id, connection_id, endpoint, model,
 			 status, error_code, attempts, prompt_tokens, completion_tokens, latency_ms, user_agent, started_at,
-			 routing_rule_id, resolved_model)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+			 routing_rule_id, resolved_model, client_ip, ttft_ms)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		return err
 	}
@@ -291,7 +306,7 @@ func (s *Store) insertBatch(ctx context.Context, batch []LogEvent) error {
 			e.Endpoint, e.Model, e.Status, e.ErrorCode, attempts,
 			nullInt(e.PromptTokens), nullInt(e.CompletionTokens), max(e.LatencyMS, 0),
 			nullStr(e.UserAgent), e.StartedAt.UTC().Format("2006-01-02T15:04:05.000Z"),
-			nullID(e.RoutingRuleID), nullStr(e.ResolvedModel),
+			nullID(e.RoutingRuleID), nullStr(e.ResolvedModel), nullStr(e.ClientIP), nullInt(e.TTFTMS),
 		); err != nil {
 			return err
 		}
@@ -403,7 +418,7 @@ func (s *Store) Query(ctx context.Context, f QueryFilter) (Page, error) {
 	}
 	q := `SELECT request_id, user_id, api_key_id, provider_id, connection_id, endpoint, model,
 	             status, error_code, attempts, prompt_tokens, completion_tokens, latency_ms, user_agent, started_at,
-	             routing_rule_id, resolved_model
+	             routing_rule_id, resolved_model, client_ip, ttft_ms
 	      FROM request_log`
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
@@ -420,15 +435,21 @@ func (s *Store) Query(ctx context.Context, f QueryFilter) (Page, error) {
 	for rows.Next() {
 		var r LogRow
 		var providerID, connectionID, prompt, completion, routingRuleID *int64
-		var ua, resolvedModel *string
+		var ua, resolvedModel, clientIP *string
+		var ttftMS *int64
 		var started string
 		if err := rows.Scan(&r.RequestID, &r.UserID, &r.APIKeyID, &providerID, &connectionID, &r.Endpoint, &r.Model,
 			&r.Status, &r.ErrorCode, &r.Attempts, &prompt, &completion, &r.LatencyMS, &ua, &started,
-			&routingRuleID, &resolvedModel); err != nil {
+			&routingRuleID, &resolvedModel, &clientIP, &ttftMS); err != nil {
 			return Page{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 		r.ProviderID, r.ConnectionID = providerID, connectionID
 		r.RoutingRuleID, r.ResolvedModel = routingRuleID, resolvedModel
+		r.ClientIP = clientIP
+		if ttftMS != nil {
+			v := int(*ttftMS)
+			r.TTFTMS = &v
+		}
 		if prompt != nil {
 			v := int(*prompt)
 			r.PromptTokens = &v
@@ -460,25 +481,80 @@ func (s *Store) Query(ctx context.Context, f QueryFilter) (Page, error) {
 
 // Summary aggregates the request log rows with started_at >= from: total
 // requests, successful requests, average latency (over all in-window rows,
-// 0 when none) and total tokens (NULL tokens count as 0).
+// 0 when none), total tokens (NULL tokens count as 0), p95 latency
+// (nearest-rank) and the prompt/completion token split (ADR-11).
 func (s *Store) Summary(ctx context.Context, from time.Time) (Summary, error) {
+	return s.SummaryWindow(ctx, from, time.Time{})
+}
+
+// SummaryWindow is Summary over the half-open window [from, to): started_at
+// >= from and, when to is non-zero, started_at < to. A zero bound is open.
+func (s *Store) SummaryWindow(ctx context.Context, from, to time.Time) (Summary, error) {
+	if !from.IsZero() && !to.IsZero() && from.After(to) {
+		return Summary{}, fmt.Errorf("%w: from is after to", ErrValidation)
+	}
 	var out Summary
 	var avg *float64
+	where := "started_at >= ?"
+	args := []any{from.UTC().Format("2006-01-02T15:04:05.000Z")}
+	if !to.IsZero() {
+		where += " AND started_at < ?"
+		args = append(args, to.UTC().Format("2006-01-02T15:04:05.000Z"))
+	}
 	err := s.db.QueryRowContext(ctx, `
 		SELECT COUNT(*),
 		       COALESCE(SUM(CASE WHEN status = 200 AND error_code = '' THEN 1 ELSE 0 END), 0),
 		       AVG(latency_ms),
-		       COALESCE(SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)), 0)
-		FROM request_log WHERE started_at >= ?`,
-		from.UTC().Format("2006-01-02T15:04:05.000Z")).
-		Scan(&out.TotalRequests, &out.SuccessRequests, &avg, &out.TotalTokens)
+		       COALESCE(SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)), 0),
+		       COALESCE(SUM(COALESCE(prompt_tokens, 0)), 0),
+		       COALESCE(SUM(COALESCE(completion_tokens, 0)), 0)
+		FROM request_log WHERE `+where, args...).
+		Scan(&out.TotalRequests, &out.SuccessRequests, &avg, &out.TotalTokens, &out.PromptTokens, &out.CompletionTokens)
 	if err != nil {
 		return Summary{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	if avg != nil {
 		out.AvgLatencyMS = int64(*avg + 0.5)
 	}
+	if out.TotalRequests > 0 {
+		// Nearest-rank p95: index ceil(0.95*n)-1 in latency_ms order.
+		rank := (95*out.TotalRequests + 99) / 100 // 1-based rank
+		if rank < 1 {
+			rank = 1
+		}
+		var p95 int64
+		if err := s.db.QueryRowContext(ctx, `
+			SELECT latency_ms FROM request_log WHERE `+where+`
+			ORDER BY latency_ms ASC LIMIT 1 OFFSET ?`, append(args, rank-1)...).
+			Scan(&p95); err != nil {
+			return Summary{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		out.P95LatencyMS = p95
+	}
 	return out, nil
+}
+
+// Count is O32: the number of request_log rows in the half-open window
+// [from, to). Zero bounds are open.
+func (s *Store) Count(ctx context.Context, from, to time.Time) (int64, error) {
+	if !from.IsZero() && !to.IsZero() && from.After(to) {
+		return 0, fmt.Errorf("%w: from is after to", ErrValidation)
+	}
+	where := "1=1"
+	var args []any
+	if !from.IsZero() {
+		where += " AND started_at >= ?"
+		args = append(args, from.UTC().Format("2006-01-02T15:04:05.000Z"))
+	}
+	if !to.IsZero() {
+		where += " AND started_at < ?"
+		args = append(args, to.UTC().Format("2006-01-02T15:04:05.000Z"))
+	}
+	var n int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM request_log WHERE `+where, args...).Scan(&n); err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return n, nil
 }
 
 func encodeCursor(ts time.Time, id string) string {

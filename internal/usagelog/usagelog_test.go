@@ -371,3 +371,112 @@ func TestQueryStatusGroup(t *testing.T) {
 		t.Fatalf("bogus group: %v, want ErrValidation", err)
 	}
 }
+
+// Enrichment columns (ADR-11): client IP, TTFT and user agent persist and read
+// back; zero/negative values are NULL.
+func TestQueryEnrichmentColumns(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	base := time.Now().Add(-time.Hour).UTC()
+
+	full := s.event("req_E1", 200, "")
+	full.ClientIP = "203.0.113.24"
+	full.TTFTMS = 420
+	full.UserAgent = "opencode/1.0"
+	full.StartedAt = base
+	empty := s.event("req_E2", 502, "provider_unavailable")
+	empty.TTFTMS = -1
+	empty.StartedAt = base.Add(time.Minute)
+
+	for _, e := range []LogEvent{full, empty} {
+		if err := s.Submit(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Flush()
+	page, err := s.Query(context.Background(), QueryFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Rows) != 2 {
+		t.Fatalf("rows = %d, want 2", len(page.Rows))
+	}
+	var r1, r2 LogRow
+	for _, r := range page.Rows {
+		if r.RequestID == "req_E1" {
+			r1 = r
+		} else {
+			r2 = r
+		}
+	}
+	if r1.ClientIP == nil || *r1.ClientIP != "203.0.113.24" || r1.TTFTMS == nil || *r1.TTFTMS != 420 || r1.UserAgent == nil || *r1.UserAgent != "opencode/1.0" {
+		t.Fatalf("enriched row = %+v", r1)
+	}
+	if r2.ClientIP != nil || r2.TTFTMS != nil || r2.UserAgent != nil {
+		t.Fatalf("empty enrichment row = %+v, want NULL columns", r2)
+	}
+}
+
+// SummaryWindow bounds both ends, computes the nearest-rank p95 latency and
+// the prompt/completion split; Count counts rows in the same window.
+func TestSummaryWindowP95SplitAndCount(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	now := time.Now().UTC()
+	base := now.Add(-2 * time.Hour)
+	lat := []int{100, 200, 300, 400, 500, 600, 700, 800, 900, 1000}
+	for i, l := range lat {
+		e := s.event("req_P"+string(rune('0'+i)), 200, "")
+		e.StartedAt = base.Add(time.Duration(i) * time.Minute)
+		e.LatencyMS = l
+		e.PromptTokens, e.CompletionTokens = i+1, 2
+		if err := s.Submit(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := s.event("req_OLD", 200, "")
+	old.StartedAt = now.Add(-30 * time.Hour)
+	old.LatencyMS = 99999
+	old.PromptTokens, old.CompletionTokens = 100, 100
+	if err := s.Submit(old); err != nil {
+		t.Fatal(err)
+	}
+	s.Flush()
+
+	ctx := context.Background()
+	sum, err := s.SummaryWindow(ctx, now.Add(-24*time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.TotalRequests != 10 || sum.SuccessRequests != 10 {
+		t.Fatalf("window summary = %+v, want 10/10", sum)
+	}
+	if sum.TotalTokens != 10*2+55 {
+		t.Fatalf("total tokens = %d, want %d", sum.TotalTokens, 10*2+55)
+	}
+	if sum.PromptTokens != 55 || sum.CompletionTokens != 20 {
+		t.Fatalf("split = %d/%d, want 55/20", sum.PromptTokens, sum.CompletionTokens)
+	}
+	// Nearest-rank p95 over 10 values = rank ceil(9.5) = 10 -> 1000.
+	if sum.P95LatencyMS != 1000 {
+		t.Fatalf("p95 = %d, want 1000", sum.P95LatencyMS)
+	}
+	// Summary (open-ended) includes the old row too: 11 values -> rank ceil(10.45) = 11 -> 99999.
+	all, err := s.Summary(ctx, now.Add(-48*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all.TotalRequests != 11 || all.P95LatencyMS != 99999 {
+		t.Fatalf("summary all = %+v, want 11 rows p95 99999", all)
+	}
+	n, err := s.Count(ctx, now.Add(-24*time.Hour), now)
+	if err != nil || n != 10 {
+		t.Fatalf("count = %d, %v, want 10", n, err)
+	}
+	if _, err := s.SummaryWindow(ctx, now, now.Add(-time.Hour)); !errors.Is(err, ErrValidation) {
+		t.Fatalf("from after to: %v, want ErrValidation", err)
+	}
+	if _, err := s.Count(ctx, now, now.Add(-time.Hour)); !errors.Is(err, ErrValidation) {
+		t.Fatalf("count from after to: %v, want ErrValidation", err)
+	}
+}

@@ -103,6 +103,8 @@ func (k *Console) Handler() fiber.Handler {
 			return k.handleRoutingRules(c, strings.TrimPrefix(path, "/routing-rules"))
 		case strings.HasPrefix(path, "/virtual-keys"):
 			return k.handleVirtualKeys(c, strings.TrimPrefix(path, "/virtual-keys"))
+		case path == "/logs/summary" && c.Method() == fiber.MethodGet:
+			return k.handleLogsSummary(c)
 		case path == "/logs":
 			return k.handleLogs(c)
 		case path == "/dashboard" && c.Method() == fiber.MethodGet:

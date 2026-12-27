@@ -1,0 +1,159 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="920" viewBox="0 0 1100 920" font-family="Helvetica, Arial, sans-serif">
+  <title>Flow for reading enriched request logs on Dashboard and Logs</title>
+  <desc>Thirteen steps. The admin console asks for O12 dashboard aggregate, O8 log rows and O32 window count. The console checks the admin session; the Usage Log boundary queries request_log (current 24 h window, previous 24 h window, 10 recent rows, cursor page, window count). Query errors return 500 internal_error. When no rows exist in the window the aggregate is zeros and the empty state is shown. Otherwise the Admin Console resolves display names at read time (provider_name from Provider Registry, rule_identifier from RoutingSnapshot, virtual_key_name from Access), returns rows enriched with client_ip and ttft_ms, and the UI renders the header caption, stat cards, Recent requests table/cards and Logs table/cards with "-" for NULL fields; clicking a row opens the detail sheet. Missing names stay empty and render "-", never an error.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#334155"/>
+    </marker>
+  </defs>
+
+  <g class="step" data-step="1" id="s1">
+    <rect x="400" y="20" width="300" height="64" rx="6" fill="#dbeafe" stroke="#334155" stroke-width="2"/>
+    <text x="550" y="46" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">1. Console requests data</text>
+    <text x="550" y="64" font-size="11" text-anchor="middle" fill="#475569">O12 dashboard · O8 logs · O32 logs/summary</text>
+  </g>
+
+  <g class="step decision" data-step="2" id="s2">
+    <rect x="400" y="120" width="300" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="550" y="146" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">2. Admin session valid?</text>
+    <text x="550" y="164" font-size="11" text-anchor="middle" fill="#475569">goga_session cookie verified by Console</text>
+  </g>
+
+  <g class="step" data-step="3" id="s3">
+    <rect x="400" y="220" width="300" height="64" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="550" y="246" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">3. Usage Log queries request_log</text>
+    <text x="550" y="264" font-size="11" text-anchor="middle" fill="#475569">O12 SummaryWindow 24h + prev 24h + recent 10</text>
+  </g>
+
+  <g class="step decision" data-step="4" id="s4">
+    <rect x="400" y="320" width="300" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="550" y="346" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">4. Query succeeded?</text>
+    <text x="550" y="364" font-size="11" text-anchor="middle" fill="#475569">SQLite read via Usage Log</text>
+  </g>
+
+  <g class="step decision" data-step="5" id="s5">
+    <rect x="400" y="420" width="300" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="550" y="446" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">5. Any rows in window?</text>
+    <text x="550" y="464" font-size="11" text-anchor="middle" fill="#475569">COUNT(*) over [now-24h, now)</text>
+  </g>
+
+  <g class="step" data-step="6" data-terminal="true" id="s6">
+    <rect x="20" y="420" width="300" height="64" rx="6" fill="#f1f5f9" stroke="#334155" stroke-width="2"/>
+    <text x="170" y="446" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">6. Zeros + empty states</text>
+    <text x="170" y="464" font-size="11" text-anchor="middle" fill="#475569">cards 0 / — · No requests yet</text>
+  </g>
+
+  <g class="step" data-step="7" id="s7">
+    <rect x="400" y="520" width="300" height="64" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="550" y="546" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">7. Resolve names at read</text>
+    <text x="550" y="564" font-size="11" text-anchor="middle" fill="#475569">Registry provider/rule · Access key name</text>
+  </g>
+
+  <g class="step" data-step="8" id="s8">
+    <rect x="400" y="620" width="300" height="64" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="550" y="646" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">8. Return enriched JSON + render UI</text>
+    <text x="550" y="664" font-size="11" text-anchor="middle" fill="#475569">rows + client_ip, ttft_ms, names</text>
+  </g>
+
+  <g class="step decision" data-step="9" id="s9">
+    <rect x="400" y="720" width="300" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="550" y="746" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">9. Operator clicks a Logs row?</text>
+    <text x="550" y="764" font-size="11" text-anchor="middle" fill="#475569">Enter / click on the row button</text>
+  </g>
+
+  <g class="step" data-step="10" data-terminal="true" id="s10">
+    <rect x="400" y="820" width="300" height="64" rx="6" fill="#dcfce7" stroke="#334155" stroke-width="2"/>
+    <text x="550" y="846" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">10. Detail sheet opens</text>
+    <text x="550" y="864" font-size="11" text-anchor="middle" fill="#475569">Latency (TTFT 420 ms) · Rule · IP · Copy id</text>
+  </g>
+
+  <g class="step" data-step="11" data-terminal="true" id="s11">
+    <rect x="760" y="120" width="320" height="64" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="920" y="146" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">11. 401 unauthorized_admin</text>
+    <text x="920" y="164" font-size="11" text-anchor="middle" fill="#475569">No session → sign in at /admin/login</text>
+  </g>
+
+  <g class="step" data-step="12" data-terminal="true" id="s12">
+    <rect x="760" y="320" width="320" height="64" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="920" y="346" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">12. 500 internal_error</text>
+    <text x="920" y="364" font-size="11" text-anchor="middle" fill="#475569">Error block + Retry (no fake numbers)</text>
+  </g>
+
+  <g class="step" data-step="13" data-terminal="true" id="s13">
+    <rect x="20" y="720" width="300" height="64" rx="6" fill="#f1f5f9" stroke="#334155" stroke-width="2"/>
+    <text x="170" y="746" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">13. List stays open</text>
+    <text x="170" y="764" font-size="11" text-anchor="middle" fill="#475569">NULL fields render "-" · filters live</text>
+  </g>
+
+  <g class="edge" id="f1-2" data-from="1" data-to="2">
+    <title>check session</title>
+    <line x1="550" y1="84" x2="550" y2="112" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="560" y="104" font-size="11" fill="#334155">check session</text>
+  </g>
+
+  <g class="edge" id="f2-11" data-from="2" data-to="11">
+    <title>no session</title>
+    <line x1="700" y1="152" x2="752" y2="152" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="704" y="144" font-size="11" fill="#334155">no session</text>
+  </g>
+
+  <g class="edge" id="f2-3" data-from="2" data-to="3">
+    <title>valid session</title>
+    <line x1="550" y1="184" x2="550" y2="212" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="560" y="204" font-size="11" fill="#334155">valid session</text>
+  </g>
+
+  <g class="edge" id="f3-4" data-from="3" data-to="4">
+    <title>execute queries</title>
+    <line x1="550" y1="284" x2="550" y2="312" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="560" y="304" font-size="11" fill="#334155">execute queries</text>
+  </g>
+
+  <g class="edge" id="f4-12" data-from="4" data-to="12">
+    <title>DB error</title>
+    <line x1="700" y1="352" x2="752" y2="352" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="708" y="344" font-size="11" fill="#334155">DB error</text>
+  </g>
+
+  <g class="edge" id="f4-5" data-from="4" data-to="5">
+    <title>ok</title>
+    <line x1="550" y1="384" x2="550" y2="412" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="560" y="404" font-size="11" fill="#334155">ok</text>
+  </g>
+
+  <g class="edge" id="f5-6" data-from="5" data-to="6">
+    <title>no rows</title>
+    <line x1="400" y1="452" x2="328" y2="452" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="336" y="444" font-size="11" fill="#334155">no rows</text>
+  </g>
+
+  <g class="edge" id="f5-7" data-from="5" data-to="7">
+    <title>rows found</title>
+    <line x1="550" y1="484" x2="550" y2="512" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="560" y="504" font-size="11" fill="#334155">rows found</text>
+  </g>
+
+  <g class="edge" id="f7-8" data-from="7" data-to="8">
+    <title>names resolved (missing = empty)</title>
+    <line x1="550" y1="584" x2="550" y2="612" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="560" y="604" font-size="11" fill="#334155">names resolved (missing = empty)</text>
+  </g>
+
+  <g class="edge" id="f8-9" data-from="8" data-to="9">
+    <title>operator reads list</title>
+    <line x1="550" y1="684" x2="550" y2="712" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="560" y="704" font-size="11" fill="#334155">operator reads list</text>
+  </g>
+
+  <g class="edge" id="f9-10" data-from="9" data-to="10">
+    <title>row clicked</title>
+    <line x1="550" y1="784" x2="550" y2="812" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="560" y="804" font-size="11" fill="#334155">row clicked</text>
+  </g>
+
+  <g class="edge" id="f9-13" data-from="9" data-to="13">
+    <title>no click</title>
+    <line x1="400" y1="752" x2="328" y2="752" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="332" y="744" font-size="11" fill="#334155">no click</text>
+  </g>
+</svg>

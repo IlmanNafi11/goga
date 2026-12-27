@@ -31,7 +31,7 @@ Kode v2 yang dihapus bersama password flow: `invalid_credentials`, `password_req
 | O2 `Access.ValidateAPIKey` | Gateway Proxy | Access | Tidak ada (internal, satu caller) | `arch-check.sh` R3: hanya `internal/proxy`/`internal/console` yang boleh import Access |
 | O3 `Registry.Snapshot` | Gateway Proxy | Provider Registry | Admin Console (via CRUD, bukan Snapshot) | sama — R3 |
 | O4 `UsageLog.Submit` | Gateway Proxy | Usage Log | Tidak ada (internal, satu caller) | sama — R3 |
-| O5–O24 `/admin/api/*` | Admin Console (UI) | Access / Provider Registry / Usage Log | Tidak ada (single binary, tidak ada API publik admin) | R3 + binding hanya di `internal/console` |
+| O5–O24, O26–O32 `/admin/api/*` | Admin Console (UI) | Access / Provider Registry / Usage Log | Tidak ada (single binary, tidak ada API publik admin) | R3 + binding hanya di `internal/console` |
 | O25 `GET /v1/models` | Client coding eksternal (opencode, claude code, codex) | Gateway Proxy | Unknown (client publik) — sama dengan O1 | `request_log` menyimpan user-agent; discovery = query distinct user-agent sebelum perubahan breaking apa pun |
 
 Belum ada konsumen produksi (greenfield, repo kosong). `request_log` retensi 1 hari membatasi discovery window; untuk perubahan breaking `/v1` yang dipertanyakan, discovery dilakukan dengan query log sebelum perubahan, dan default-nya perubahan breaking ditolak — tambah operasi baru alih-alih mengubah yang lama.
@@ -211,7 +211,7 @@ Contoh output:
 | Field | Isi |
 |---|---|
 | **Intent** | Mencatat tepat satu baris per Client request yang selesai (retry internal dicatat di field `attempts`, bukan baris baru), di luar jalur kritis response |
-| **Input** | `LogEvent{RequestID string (wajib, unik), UserID, APIKeyID, ProviderID, ConnectionID int64, Endpoint string, Model string, Status int (HTTP ke client), ErrorCode string (kosong bila sukses; di tengah stream SSE status tetap 200 dengan ErrorCode terisi), Attempts int, PromptTokens, CompletionTokens int (NULL bila provider tidak melaporkan usage), LatencyMS int (sentinel 0 hanya untuk error di tengah stream SSE — first byte sudah terkirim), UserAgent string (NULL bila client tidak mengirim), StartedAt time.Time (UTC), RoutingRuleID int64 (0 = NULL: tanpa routing rule), ResolvedModel string ("" = NULL: tidak ada hop yang menjawab; selain itu model provider konkret yang menjawab)}`. Tidak pernah memuat pesan chat, apikey, atau secret connection. Bentuk kolom DB: `schema.sql` |
+| **Input** | `LogEvent{RequestID string (wajib, unik), UserID, APIKeyID, ProviderID, ConnectionID int64, Endpoint string, Model string, Status int (HTTP ke client), ErrorCode string (kosong bila sukses; di tengah stream SSE status tetap 200 dengan ErrorCode terisi), Attempts int, PromptTokens, CompletionTokens int (NULL bila provider tidak melaporkan usage), LatencyMS int (sentinel 0 hanya untuk error di tengah stream SSE — first byte sudah terkirim), UserAgent string (NULL bila client tidak mengirim), StartedAt time.Time (UTC), RoutingRuleID int64 (0 = NULL: tanpa routing rule), ResolvedModel string ("" = NULL: tidak ada hop yang menjawab; selain itu model provider konkret yang menjawab), ClientIP string ("" = NULL; IP peer socket `c.IP()`, X-Forwarded-For tidak pernah dipercaya), TTFTMS int (-1 = NULL: tidak ada jawaban / gagal sebelum first byte; selain itu ms dari awal request ke byte pertama dari provider — ADR-11)}`. Tidak pernah memuat pesan chat, apikey, atau secret connection. Bentuk kolom DB: `schema.sql` |
 | **Output** | `error` nil bila event masuk antrean (atau tersimpan lewat fallback sinkron); non-nil hanya bila baris tidak bisa dipastikan tersimpan |
 | **Failures** | `ErrQueueFull` (buffer penuh > 10 ms) → Usage Log melakukan insert sinkron sekali; gagal juga → `ErrStoreUnavailable` → proxy mencatat `request_id` di stderr terstruktur dan tetap menyelesaikan response client (log tidak boleh menggagalkan request, rank 2) |
 | **Idempotency** | Idempoten per `RequestID` (unique index; duplikat diabaikan) — aman bila proxy mengirim ulang event yang sama |
@@ -236,7 +236,9 @@ Contoh input:
   "completionTokens": 2,
   "latencyMs": 412,
   "userAgent": "opencode/1.0",
-  "startedAt": "2026-12-21T10:00:00Z"
+  "startedAt": "2026-12-21T10:00:00Z",
+  "clientIp": "203.0.113.24",
+  "ttftMs": 120
 }
 ```
 
@@ -355,7 +357,7 @@ Contoh response (200):
 |---|---|
 | **Intent** | Membaca log request dengan filter dan pagination cursor untuk konsol admin |
 | **Input** | Query opsional: `user_id` (int64), `model` (string), `status` (int), `status_group` (`success` = status 200 dan `error_code` kosong; `error` = sisanya termasuk 200 mid-stream; nilai lain 422), `error_code` (string), `from`/`to` (RFC3339), `cursor` (opaque, dari response sebelumnya), `limit` (1–200, default 50) |
-| **Output** | 200: `{"rows": [LogEvent…], "next_cursor": string|null}`; baris punya field sama dengan input O4 (termasuk field additive `routing_rule_id` dan `resolved_model`, keduanya nullable, ADR-9), urut `started_at` menurun |
+| **Output** | 200: `{"rows": [LogEvent…], "next_cursor": string|null}`; baris punya field sama dengan input O4 (termasuk field additive `routing_rule_id` dan `resolved_model`, keduanya nullable, ADR-9; `client_ip` dan `ttft_ms` nullable, ADR-11) ditambah nama tampilan yang di-resolve saat baca: `provider_name` (dari `providers.name`, `""` bila provider sudah dihapus), `virtual_key_name` (dari `api_keys.name`, `""` bila key tidak ada), `rule_identifier` (dari `routing_rules.identifier`, `""` bila tanpa rule / rule sudah dihapus), urut `started_at` menurun |
 | **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `validation_failed` 422 (filter tak valid, limit di luar 1–200); `internal_error` 500 |
 | **Idempotency** | Aman di-retry (read-only) |
 | **Timeout & retry** | p95 ≤ 200 ms; aman retry |
@@ -393,7 +395,12 @@ Contoh response (200):
       "user_agent": "opencode/1.0",
       "started_at": "2026-12-21T10:00:00Z",
       "routing_rule_id": 3,
-      "resolved_model": "gpt-4o"
+      "resolved_model": "gpt-4o",
+      "client_ip": "203.0.113.24",
+      "ttft_ms": 120,
+      "provider_name": "openai-prod",
+      "virtual_key_name": "Claude Code — laptop",
+      "rule_identifier": "fast-chat"
     }
   ],
   "next_cursor": null
@@ -498,13 +505,13 @@ Contoh response (201):
 
 | Field | Isi |
 |---|---|
-| **Intent** | Memberikan agregat 24 jam untuk stat card Dashboard (Total requests, Success rate, Avg latency, Total tokens) beserta 10 request terbaru |
+| **Intent** | Memberikan agregat 24 jam untuk stat card Dashboard (Total requests, Success rate, Avg latency, Total tokens, plus konteks real: error count, p95 latency, split input/output token, dan perbandingan dengan 24 jam sebelumnya) beserta 10 request terbaru yang sudah diperkaya nama tampilan (ADR-11) |
 | **Input** | Sesi admin (`goga_session` cookie); tanpa query |
-| **Output** | 200: `{"total_requests": int64, "success_requests": int64, "avg_latency_ms": int64, "total_tokens": int64, "recent": [LogRow…]}` — `success_requests` = baris dengan `status = 200 AND error_code = ''`; `avg_latency_ms` dibulatkan ke integer terdekat, 0 bila tidak ada baris; `total_tokens` = jumlah `prompt_tokens + completion_tokens` (NULL = 0); `recent` = 10 baris `request_log` terbaru bentuk O8 |
+| **Output** | 200: `{"total_requests": int64, "success_requests": int64, "errors": int64, "avg_latency_ms": int64, "p95_latency_ms": int64, "total_tokens": int64, "prompt_tokens": int64, "completion_tokens": int64, "previous_total_requests": int64, "previous_success_requests": int64, "previous_avg_latency_ms": int64, "previous_total_tokens": int64, "recent": [LogRow…]}` — semua agregat dihitung atas jendela `[now-24h, now)`; `success_requests` = baris dengan `status = 200 AND error_code = ''`; `errors` = `total_requests - success_requests`; `avg_latency_ms` dibulatkan ke integer terdekat, 0 bila tidak ada baris; `p95_latency_ms` = nearest-rank p95 dari `latency_ms`, 0 bila tidak ada baris; `total_tokens` = jumlah `prompt_tokens + completion_tokens` (NULL = 0); `prompt_tokens`/`completion_tokens` = jumlah masing-masing (NULL = 0); `previous_*` = agregat yang sama atas jendela `[now-48h, now-24h)`; `recent` = 10 baris `request_log` terbaru bentuk O8 (termasuk nama tampilan) |
 | **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `internal_error` 500 |
 | **Idempotency** | Aman di-retry (read-only) |
 | **Timeout & retry** | p95 ≤ 200 ms; aman retry |
-| **Volume** | ≤ 1 rps; respons ≤ 10 baris + 4 angka |
+| **Volume** | ≤ 1 rps; respons ≤ 10 baris + 12 angka |
 
 Contoh request:
 
@@ -520,8 +527,16 @@ Contoh response (200):
 {
   "total_requests": 3,
   "success_requests": 3,
+  "errors": 0,
   "avg_latency_ms": 1,
+  "p95_latency_ms": 2,
   "total_tokens": 30,
+  "prompt_tokens": 24,
+  "completion_tokens": 6,
+  "previous_total_requests": 5,
+  "previous_success_requests": 4,
+  "previous_avg_latency_ms": 2,
+  "previous_total_tokens": 40,
   "recent": []
 }
 ```
@@ -1405,11 +1420,43 @@ Contoh response (201):
 }
 ```
 
+### O32 — `GET /admin/api/logs/summary` (Admin Console → Usage Log)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Memberikan jumlah baris `request_log` pada satu jendela waktu untuk caption header Logs (`N requests · last 24 hours`) dan total halaman pagination (ADR-11) |
+| **Input** | Sesi admin (`goga_session` cookie); query opsional `from` dan `to` (RFC3339 UTC); keduanya kosong = 24 jam terakhir (`from = now-24h`, `to = now`) |
+| **Output** | 200: `{"total_requests": int64, "from": string, "to": string}` — `total_requests` = jumlah baris dengan `from <= started_at < to`; `from`/`to` dikembalikan sebagai RFC3339 UTC |
+| **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `validation_failed` 422 (`from`/`to` bukan RFC3339, atau `from` setelah `to`); `internal_error` 500 |
+| **Idempotency** | Aman di-retry (read-only) |
+| **Timeout & retry** | p95 ≤ 100 ms (satu `COUNT` memakai `idx_rl_started`); aman retry |
+| **Volume** | ≤ 5 rps; respons < 1 KB |
+
+Contoh request (query string):
+
+```json
+{
+  "from": "2026-12-26T10:00:00Z",
+  "to": "2026-12-27T10:00:00Z"
+}
+```
+
+Contoh response (200):
+
+```json
+{
+  "total_requests": 2431,
+  "from": "2026-12-26T10:00:00Z",
+  "to": "2026-12-27T10:00:00Z"
+}
+```
+
 ## Aturan perubahan (breaking change)
 
 - **Additive only, tanpa nomor versi** untuk `/v1` dan `/admin/api`: producer menambah field hanya sebagai opsional; consumer JSON mengabaikan field tak dikenal (Go: jangan pakai `DisallowUnknownFields`); producer tidak pernah memakai ulang nama field dengan makna baru.
 - **Daftar kode error tetap tertutup**: ADR-8 tidak menambah kode baru; probe memakai kode yang sudah ada (`invalid_api_key`, `not_found`, `rate_limited`, `provider_unavailable`, `no_provider_configured`) di dalam body 200 `ok:false`, dan kegagalan request memakai amplop biasa.
 - **Breaking** = caller yang benar berhenti bekerja: rename/hapus field response, field opsional jadi wajib, mempersempit tipe/bound, menambah kode error baru untuk caller yang switch ekshaustif, mengubah makna nilai, mengubah urutan/default. Untuk operasi internal Go: menambah method pada interface atau mengubah signature/arti sentinel error = breaking.
+  - **ADR-11 (2026-12-27)**: menambah dua kolom nullable di `request_log` (`client_ip`, `ttft_ms`, schema v7), menambah field additive pada baris O8/O12 (`client_ip`, `ttft_ms`, `provider_name`, `virtual_key_name`, `rule_identifier`), menambah field additive pada O12 (`errors`, `p95_latency_ms`, `prompt_tokens`, `completion_tokens`, `previous_total_requests`, `previous_success_requests`, `previous_avg_latency_ms`, `previous_total_tokens`) dan menambah operasi baru O32 `GET /admin/api/logs/summary`. Klasifikasi: **non-breaking** (field tambahan nullable/opsional; bentuk dan makna field lama tidak berubah; tanpa kode error baru — O32 memakai `validation_failed`/`unauthorized_admin` yang sudah ada). Tidak ada consumer yang berhenti bekerja — sesuai [ADR-4](decisions/ADR-4-additive-contract-evolution.md).
 - **Deprecation path**: karena single binary, internal Go tidak butuh versi (kedua sisi deploy bersamaan); external `/v1` tidak pernah menghapus field — bila perlu perubahan besar, buka path `/v2` dan `/v1` tetap hidup minimal 90 hari sejak diumumkan, dengan sinyal pemakaian dari `request_log` (distinct user-agent; retensi 1 hari, jadi query dijalankan sebelum keputusan pencabutan).
 - **Perubahan yang sudah terjadi (diklasifikasikan dengan aturan ini, 2026-12-21, sebelum rilis — belum ada consumer produksi)**:
   - Menambah `error.request_id` dan header `X-Request-Id` ke draft amplop error → **non-breaking** (field tambahan; consumer mengabaikan unknown field).

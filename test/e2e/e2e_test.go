@@ -1234,3 +1234,182 @@ func TestVirtualKeys(t *testing.T) {
 		t.Fatalf("missing rejection log rows, found %v", found)
 	}
 }
+
+// Log enrichment, Dashboard aggregate and summary end to end (DA8, ADR-11):
+// a successful chat through a routing rule logs client_ip, ttft_ms, provider
+// name, virtual key name and rule identifier; O12 carries the new fields; O32
+// counts a default window, a narrow window and rejects invalid bounds.
+func TestLogEnrichmentDashboardSummary(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "goga.db")
+	google := newGoogleStub(t)
+	inst := start(t, dbPath, google)
+	cookie := inst.adminCookie(t, google)
+	defer inst.stop(t)
+
+	do := func(method, path, body string, out any) int {
+		t.Helper()
+		req, _ := http.NewRequest(method, inst.url(path), strings.NewReader(body))
+		req.Header.Set("Cookie", cookie)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if out != nil && len(raw) > 0 {
+			_ = json.Unmarshal(raw, out)
+		}
+		return resp.StatusCode
+	}
+
+	base := stubProvider(t)
+	var provider map[string]any
+	if code := do(http.MethodPut, "/admin/api/providers/0",
+		`{"name":"da-provider","base_url":"`+base+`","connections":[{"api_key":"sk-da-secret-123456","enabled":true}]}`, &provider); code != 200 {
+		t.Fatalf("create provider = %d %v", code, provider)
+	}
+	pid := toID(int64(provider["id"].(float64)))
+	if code := do(http.MethodPost, "/admin/api/providers/"+pid+"/models", `{"model":"da-model"}`, nil); code != 201 {
+		t.Fatalf("add model = %d", code)
+	}
+	var rule map[string]any
+	if code := do(http.MethodPost, "/admin/api/routing-rules",
+		`{"identifier":"da-rule","target":{"provider_id":`+pid+`,"model":"da-model"},"fallbacks":[]}`, &rule); code != 201 {
+		t.Fatalf("create rule = %d %v", code, rule)
+	}
+	ruleID := toID(int64(rule["id"].(float64)))
+
+	// A named virtual key scoped to the rule.
+	var vk struct {
+		APIKey string `json:"api_key"`
+	}
+	if code := do(http.MethodPost, "/admin/api/virtual-keys",
+		`{"name":"da-key","expires_at":null,"scope":{"provider_models":[],"routing_rules":[`+ruleID+`]},"limits":{"max_tokens":null,"max_tokens_period":null,"max_requests":null,"max_requests_period":null,"max_ips":null,"max_ips_period":null},"allowed_ips":[]}`,
+		&vk); code != 201 || vk.APIKey == "" {
+		t.Fatalf("create virtual key = %d", code)
+	}
+
+	body := `{"model":"da-rule","messages":[{"role":"user","content":"hi"}],"stream":false}`
+	req, _ := http.NewRequest(http.MethodPost, inst.url("/v1/chat/completions"), strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+vk.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "opencode/1.0")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("chat = %d, want 200", resp.StatusCode)
+	}
+
+	// Poll O8 until the async log row is visible.
+	deadline := time.Now().Add(5 * time.Second)
+	var row map[string]any
+	for {
+		var page struct {
+			Rows []map[string]any `json:"rows"`
+		}
+		if code := do(http.MethodGet, "/admin/api/logs?limit=50", "", &page); code != 200 {
+			t.Fatalf("/admin/api/logs = %d", code)
+		}
+		for _, r := range page.Rows {
+			if r["model"] == "da-rule" {
+				row = r
+			}
+		}
+		if row != nil || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if row == nil {
+		t.Fatal("no request_log row for the da-rule chat")
+	}
+	if row["client_ip"] != "127.0.0.1" {
+		t.Fatalf("client_ip = %v, want 127.0.0.1", row["client_ip"])
+	}
+	ttft, ok := row["ttft_ms"].(float64)
+	if !ok || ttft < 0 {
+		t.Fatalf("ttft_ms = %v, want a non-negative number", row["ttft_ms"])
+	}
+	if row["provider_name"] != "da-provider" {
+		t.Fatalf("provider_name = %v, want da-provider", row["provider_name"])
+	}
+	if row["virtual_key_name"] != "da-key" {
+		t.Fatalf("virtual_key_name = %v, want da-key", row["virtual_key_name"])
+	}
+	if row["rule_identifier"] != "da-rule" {
+		t.Fatalf("rule_identifier = %v, want da-rule", row["rule_identifier"])
+	}
+	if row["user_agent"] != "opencode/1.0" {
+		t.Fatalf("user_agent = %v, want opencode/1.0", row["user_agent"])
+	}
+
+	// O12: old and new additive fields are present and coherent.
+	var dash map[string]any
+	if code := do(http.MethodGet, "/admin/api/dashboard", "", &dash); code != 200 {
+		t.Fatalf("/admin/api/dashboard = %d", code)
+	}
+	for _, field := range []string{
+		"errors", "p95_latency_ms", "prompt_tokens", "completion_tokens",
+		"previous_total_requests", "previous_success_requests",
+		"previous_avg_latency_ms", "previous_total_tokens",
+	} {
+		if _, ok := dash[field]; !ok {
+			t.Fatalf("O12 missing %s: %v", field, dash)
+		}
+	}
+	if dash["total_requests"] != float64(1) || dash["success_requests"] != float64(1) || dash["errors"] != float64(0) {
+		t.Fatalf("O12 counts = total %v success %v errors %v", dash["total_requests"], dash["success_requests"], dash["errors"])
+	}
+	if dash["prompt_tokens"] != float64(8) || dash["completion_tokens"] != float64(2) || dash["total_tokens"] != float64(10) {
+		t.Fatalf("O12 tokens = prompt %v completion %v total %v", dash["prompt_tokens"], dash["completion_tokens"], dash["total_tokens"])
+	}
+	recent, _ := dash["recent"].([]any)
+	if len(recent) != 1 {
+		t.Fatalf("O12 recent = %v, want 1 row", dash["recent"])
+	}
+	first, _ := recent[0].(map[string]any)
+	if first["provider_name"] != "da-provider" || first["virtual_key_name"] != "da-key" || first["rule_identifier"] != "da-rule" {
+		t.Fatalf("O12 recent not enriched: %v", first)
+	}
+
+	// O32: default window counts the row.
+	var summary map[string]any
+	if code := do(http.MethodGet, "/admin/api/logs/summary", "", &summary); code != 200 {
+		t.Fatalf("/admin/api/logs/summary = %d", code)
+	}
+	if summary["total_requests"] != float64(1) || summary["from"] == "" || summary["to"] == "" {
+		t.Fatalf("O32 default = %v", summary)
+	}
+	// A narrow future window counts nothing.
+	futureFrom := url.QueryEscape(time.Now().UTC().Add(time.Hour).Format(time.RFC3339))
+	futureTo := url.QueryEscape(time.Now().UTC().Add(2 * time.Hour).Format(time.RFC3339))
+	if code := do(http.MethodGet, "/admin/api/logs/summary?from="+futureFrom+"&to="+futureTo, "", &summary); code != 200 || summary["total_requests"] != float64(0) {
+		t.Fatalf("O32 future window = %d %v", code, summary)
+	}
+	// Bad timestamp and from > to are 422 validation_failed.
+	for _, q := range []string{"from=yesterday", "from=2030-01-01T00:00:00Z&to=2020-01-01T00:00:00Z"} {
+		var errBody map[string]any
+		if code := do(http.MethodGet, "/admin/api/logs/summary?"+q, "", &errBody); code != 422 {
+			t.Fatalf("O32 %s = %d, want 422", q, code)
+		}
+		e, _ := errBody["error"].(map[string]any)
+		if e["code"] != "validation_failed" {
+			t.Fatalf("O32 %s error = %v", q, errBody)
+		}
+	}
+	// Without a session O32 is 401 unauthorized_admin.
+	req, _ = http.NewRequest(http.MethodGet, inst.url("/admin/api/logs/summary"), nil)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 401 {
+		t.Fatalf("O32 without session = %d, want 401", resp.StatusCode)
+	}
+}

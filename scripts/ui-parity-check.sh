@@ -108,4 +108,28 @@ for want in 'Every 5 minutes' 'Every 6 hours'; do
   grep -q "$want" "$VIRTUAL_FORMAT_TS" && ok "RESET_PERIODS has '$want'" || bad "RESET_PERIODS missing '$want'"
 done
 
+# Straye parity: the Dashboard screen carries the Straye Dashboard artboard
+# labels (recorded 2026-12-27 from get_jsx/get_computed_styles, ADR-11).
+DASH_JSX="$ROOT/internal/console/ui/src/pages/Dashboard.tsx"
+[ -f "$DASH_JSX" ] || { printf 'FAIL: missing %s\n' "$DASH_JSX"; exit 1; }
+for want in 'Last 24 hours · updated' 'Newest first · 10 per page' 'View all logs' \
+            'View logs' 'Refresh' \
+            'Total requests' 'Success rate' 'Avg latency' 'Total tokens'; do
+  grep -q "$want" "$DASH_JSX" && ok "Dashboard page has '$want'" || bad "Dashboard page missing '$want'"
+done
+for want in 'No data for yesterday' 'vs yesterday' 'last 24 hours'; do
+  grep -q "$want" "$VIRTUAL_FORMAT_TS" && ok "Dashboard/Logs format helpers have '$want'" || bad "format helpers missing '$want'"
+done
+
+# Straye parity: the Logs screen carries the Straye Logs artboard labels
+# (recorded 2026-12-27 from get_jsx/get_computed_styles, ADR-11).
+LOGS_JSX="$ROOT/internal/console/ui/src/pages/Logs.tsx"
+[ -f "$LOGS_JSX" ] || { printf 'FAIL: missing %s\n' "$LOGS_JSX"; exit 1; }
+for want in 'All statuses' 'Time range' 'Reset' 'No requests in this time range.' \
+            'No requests yet.' 'Could not load logs.' 'Copy request id' 'Copied' \
+            'Choose a start date on or before the end date.' 'Apply' 'Refresh' \
+            'Request details' 'Close request detail' 'TTFT'; do
+  grep -q "$want" "$LOGS_JSX" && ok "Logs page has '$want'" || bad "Logs page missing '$want'"
+done
+
 exit "$fail"
