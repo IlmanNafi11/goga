@@ -285,6 +285,7 @@ export function Dashboard() {
     setPageLoading(true)
     try {
       const out = await fetchLogsPage(cursors.current[next - 1] ?? null, pageSize)
+      cursors.current.length = next + 1
       cursors.current[next] = out.next_cursor
       setRows(out.rows ?? [])
       setHasNext(Boolean(out.next_cursor))

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -728,4 +729,60 @@ func repeatIPs(n int) []string {
 		out[i] = "10.0.0.1"
 	}
 	return out
+}
+
+// The in-memory policy cache is bounded: loading more distinct keys than the
+// cap keeps at most the cap entries (oldest evicted).
+func TestVirtualKeyPolicyCacheBounded(t *testing.T) {
+	s := newStore(t)
+	u := mustUser(t, s)
+	ctx := context.Background()
+	iss, err := s.IssueAPIKey(ctx, u.ID, future())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed 1024 api_keys rows directly (cheap) so each policy load is a miss.
+	for i := 0; i < 1024; i++ {
+		suffix := strconv.Itoa(i)
+		if _, err := s.db.Exec(
+			`INSERT INTO api_keys(user_id, key_hash, key_prefix, status, created_at) VALUES(?, ?, ?, 'active', ?)`,
+			u.ID, "hash-"+suffix, "sk-goga-x"+suffix, "2026-01-01T00:00:00.000Z"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var ids []int64
+	rows, err := s.db.Query(`SELECT id FROM api_keys ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if len(ids) != 1025 {
+		t.Fatalf("seeded %d keys, want 1025", len(ids))
+	}
+	for _, id := range ids {
+		if _, err := s.VirtualKeyPolicy(ctx, id); err != nil {
+			t.Fatalf("VirtualKeyPolicy(%d): %v", id, err)
+		}
+	}
+	s.polMu.RLock()
+	n := len(s.policies)
+	_, oldestKept := s.policies[iss.ID]
+	_, newestKept := s.policies[ids[1024]]
+	s.polMu.RUnlock()
+	if n > 1024 {
+		t.Fatalf("policy cache grew to %d entries, want <= 1024", n)
+	}
+	if oldestKept {
+		t.Fatalf("oldest key %d should have been evicted", iss.ID)
+	}
+	if !newestKept {
+		t.Fatalf("newest key %d missing from cache", ids[1024])
+	}
 }

@@ -329,3 +329,30 @@ func TestSSENonRetryable400Relayed(t *testing.T) {
 		t.Fatalf("log row = %v, want status 400 error_code invalid_request", row)
 	}
 }
+
+// The idle timer must only exist while a stream is active: a slow upstream
+// that answers within the connect timeout but takes longer than the idle
+// timeout to send its first byte (e.g. a non-stream 400 or a slow reasoning
+// start) must not be cut off before SendStreamWriter runs.
+func TestSSEIdleTimerStartsAfterUpstreamResponse(t *testing.T) {
+	up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(400 * time.Millisecond)
+		writeSSE(w, chunkEvent, "data: [DONE]\n\n")
+	}}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	e := newEnv(t, WithIdleTimeout(100*time.Millisecond))
+	e.addProvider(localURL(srv.URL)+"/v1", "sk-up-123456789")
+	base := e.serve()
+
+	resp := ssePost(t, base, streamBody, e.bearer())
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "[DONE]") {
+		t.Fatalf("status=%d body=%q, want full stream despite pre-first-byte delay", resp.StatusCode, body)
+	}
+	row := e.waitLog(1)[0]
+	if row["error_code"] != "" || row["status"] != float64(200) {
+		t.Fatalf("log row = %v, want clean 200", row)
+	}
+}

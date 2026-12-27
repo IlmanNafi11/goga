@@ -381,6 +381,10 @@ func (s *Store) RevokeVirtualKey(ctx context.Context, id int64) error {
 	return nil
 }
 
+// policyCacheMax bounds the in-memory policy cache; when full the lowest key
+// id is evicted (plan P4).
+const policyCacheMax = 1024
+
 // VirtualKeyPolicy returns the proxy policy for one key, cached in memory and
 // invalidated on every write (InvalidatePolicies). Unknown id is ErrNotFound.
 func (s *Store) VirtualKeyPolicy(ctx context.Context, apiKeyID int64) (VirtualKeyPolicy, error) {
@@ -389,6 +393,11 @@ func (s *Store) VirtualKeyPolicy(ctx context.Context, apiKeyID int64) (VirtualKe
 	gen := s.polGen
 	s.polMu.RUnlock()
 	if ok {
+		s.polMu.Lock()
+		if s.polGen == gen {
+			s.touchPolicyLocked(apiKeyID)
+		}
+		s.polMu.Unlock()
 		return clonePolicy(cached), nil
 	}
 
@@ -402,10 +411,28 @@ func (s *Store) VirtualKeyPolicy(ctx context.Context, apiKeyID int64) (VirtualKe
 		if s.policies == nil {
 			s.policies = make(map[int64]VirtualKeyPolicy)
 		}
+		for len(s.policyOrder) >= policyCacheMax {
+			oldest := s.policyOrder[0]
+			s.policyOrder = s.policyOrder[1:]
+			delete(s.policies, oldest)
+		}
 		s.policies[apiKeyID] = loaded
+		s.policyOrder = append(s.policyOrder, apiKeyID)
 	}
 	s.polMu.Unlock()
 	return clonePolicy(loaded), nil
+}
+
+// touchPolicyLocked moves id to the most-recent end of the LRU order. Caller
+// holds s.polMu.
+func (s *Store) touchPolicyLocked(id int64) {
+	for i, v := range s.policyOrder {
+		if v == id {
+			copy(s.policyOrder[i:], s.policyOrder[i+1:])
+			s.policyOrder[len(s.policyOrder)-1] = id
+			return
+		}
+	}
 }
 
 // InvalidatePolicies clears the in-memory policy cache; every key write calls it.
@@ -413,6 +440,7 @@ func (s *Store) InvalidatePolicies() {
 	s.polMu.Lock()
 	s.polGen++
 	s.policies = make(map[int64]VirtualKeyPolicy)
+	s.policyOrder = nil
 	s.polMu.Unlock()
 }
 

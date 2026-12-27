@@ -343,6 +343,7 @@ export function Logs() {
     try {
       const out = await fetchPage(cursors.current[next - 1] ?? null, pageSize)
       if (!out) return
+      cursors.current.length = next + 1
       cursors.current[next] = out.next_cursor
       setRows(out.rows ?? [])
       setHasNext(Boolean(out.next_cursor))

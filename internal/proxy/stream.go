@@ -31,14 +31,10 @@ const sseBuf = 4 << 10
 // actually ended: fasthttp serves the body after the handler returns, so the
 // handler cannot wait for the outcome without delaying the response.
 func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, cands []candidate) error {
-	// Idle timeout: cancel the upstream request when no chunk arrives for
-	// p.idleTimeout. Reset on every line read.
 	ctx, cancel := context.WithCancel(c.Context())
-	timer := time.AfterFunc(p.idleTimeout, cancel)
 
 	resp, ok := p.openStream(ctx, c, st, body, cands)
 	if !ok {
-		timer.Stop()
 		cancel()
 		return nil // error response already written and logged
 	}
@@ -50,6 +46,10 @@ func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, cands 
 	c.Status(http.StatusOK)
 
 	streamErr := c.SendStreamWriter(func(w *bufio.Writer) {
+		// Idle timeout: cancel the upstream request when no chunk arrives for
+		// p.idleTimeout. Starts only once the stream is active (resp is open)
+		// and is reset on every line read.
+		timer := time.AfterFunc(p.idleTimeout, cancel)
 		defer timer.Stop()
 		defer cancel()
 		defer resp.Body.Close()

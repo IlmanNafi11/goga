@@ -78,9 +78,10 @@ type IssuedAPIKey struct {
 type Store struct {
 	db *platform.DB
 
-	polMu    sync.RWMutex
-	polGen   uint64
-	policies map[int64]VirtualKeyPolicy
+	polMu       sync.RWMutex
+	polGen      uint64
+	policies    map[int64]VirtualKeyPolicy
+	policyOrder []int64 // LRU order, oldest first
 }
 
 // New builds the Access service. The database already carries the schema.
