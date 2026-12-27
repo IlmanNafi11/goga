@@ -239,6 +239,34 @@ func (s *Store) ListModels(ctx context.Context, providerID int64, page, pageSize
 	return ModelsPage{Models: models, Total: total, Page: page, PageSize: pageSize}, nil
 }
 
+// ModelRef is the minimal identity of a provider model row: what a virtual
+// key grant (api_key_provider_models.provider_model_id) resolves through.
+type ModelRef struct {
+	ID         int64
+	ProviderID int64
+	Model      string
+}
+
+// ProviderModelRefs returns every registered provider model identity, for
+// resolving virtual key model grants (ADR-10). Lookup is by id so grants are
+// immune to model renames and treat a deleted model as dangling.
+func (s *Store) ProviderModelRefs() []ModelRef {
+	rows, err := s.db.Query(`SELECT id, provider_id, model FROM provider_models ORDER BY id`)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []ModelRef
+	for rows.Next() {
+		var r ModelRef
+		if err := rows.Scan(&r.ID, &r.ProviderID, &r.Model); err != nil {
+			return nil
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
 // AddModel is O15.
 func (s *Store) AddModel(ctx context.Context, providerID int64, in ModelInput) (ModelView, error) {
 	name, err := validateModelInput(in)

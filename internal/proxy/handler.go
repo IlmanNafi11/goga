@@ -64,13 +64,14 @@ type Proxy struct {
 
 	client         *http.Client
 	fo             *failover
+	limiter        *rateLimiter
 	connectTimeout time.Duration
 	idleTimeout    time.Duration
 }
 
 // New wires the proxy over the three core boundaries.
 func New(a *access.Store, r *registry.Store, l *usagelog.Store, opts ...Option) *Proxy {
-	p := &Proxy{access: a, registry: r, log: l, fo: newFailover(0),
+	p := &Proxy{access: a, registry: r, log: l, fo: newFailover(0), limiter: newRateLimiter(),
 		connectTimeout: defaultConnectTimeout, idleTimeout: defaultIdleTimeout}
 	for _, o := range opts {
 		o(p)
@@ -108,6 +109,11 @@ type requestState struct {
 	// latencyOverride pins LatencyMS to the sentinel 0 (mid-stream SSE error:
 	// first byte was sent, so wall time is not the request latency).
 	latencyOverride bool
+	// virtual key policy (ADR-10): limits for token accounting after the
+	// response completes, and whether scope restricts provider candidates.
+	policy         access.VirtualKeyPolicy
+	scopeRawModel  string
+	scopeProviders map[int64]struct{} // granted provider ids for a restricted raw model
 }
 
 // Handler serves the completions endpoint. Anything else is unsupported.
@@ -143,6 +149,36 @@ func (p *Proxy) Handler() fiber.Handler {
 			return writeError(c, st.id, openaiapi.CodeInvalidRequest, "body bukan chat completions valid (model dan messages wajib)")
 		}
 		st.model, st.stream = req.Model, req.Stream
+
+		// Virtual key enforcement (ADR-10): allowed IP -> rate limits -> scope,
+		// all before any snapshot/failover attempt.
+		if pol, err := p.loadPolicy(c.Context(), principal.APIKeyID); err != nil {
+			code := openaiapi.CodeAPIKeyStoreUnavailable
+			msg := "penyimpanan apikey tidak tersedia"
+			if errors.Is(err, access.ErrInvalidKey) {
+				code, msg = openaiapi.CodeInvalidAPIKey, "API key tidak valid atau sudah kedaluwarsa"
+			}
+			return writeError(c, st.id, code, msg)
+		} else {
+			st.policy = pol
+		}
+		if status, code, msg := p.checkVirtualKey(c, principal.APIKeyID, st.policy); status != 0 {
+			st.status, st.errCode = status, string(code)
+			p.submitLog(st)
+			return writeError(c, st.id, code, msg)
+		}
+		if st.policy.Scope.Restricted {
+			allowed, matchedRule, providers := p.scopeDecision(st.policy, st.model)
+			if !allowed {
+				st.status, st.errCode = 403, string(openaiapi.CodeModelNotAllowed)
+				p.submitLog(st)
+				return writeError(c, st.id, openaiapi.CodeModelNotAllowed, "model atau rule tidak ada di scope API key ini")
+			}
+			if !matchedRule {
+				st.scopeRawModel = st.model
+				st.scopeProviders = providers
+			}
+		}
 
 		conns, _ := p.registry.Snapshot()
 		candidates := p.candidates(st, conns)
@@ -198,7 +234,16 @@ func (p *Proxy) candidates(st *requestState, conns []registry.Connection) []cand
 		}
 		return out
 	}
-	ordered := p.fo.order(conns)
+	filtered := conns
+	if st.scopeRawModel != "" {
+		filtered = make([]registry.Connection, 0, len(conns))
+		for _, c := range conns {
+			if _, ok := st.scopeProviders[c.ProviderID]; ok {
+				filtered = append(filtered, c)
+			}
+		}
+	}
+	ordered := p.fo.order(filtered)
 	out := make([]candidate, len(ordered))
 	for i, c := range ordered {
 		out[i] = candidate{conn: c}
@@ -237,12 +282,26 @@ func (p *Proxy) ModelsHandler() fiber.Handler {
 			c.Status(fiber.StatusMethodNotAllowed)
 			return writeErrorBody(c, fiber.StatusMethodNotAllowed, openaiapi.NewError(id, openaiapi.CodeInvalidRequest, "metode tidak didukung; gunakan GET"))
 		}
-		if _, _, ok := p.authenticateFor(c, id); !ok {
+		principal, _, ok := p.authenticateFor(c, id)
+		if !ok {
 			return nil // response already written
 		}
-		ids, err := p.registry.ListAvailableModels()
+		pol, err := p.loadPolicy(c.Context(), principal.APIKeyID)
 		if err != nil {
-			return writeError(c, id, openaiapi.CodeInternalError, "gagal membaca daftar model")
+			code := openaiapi.CodeAPIKeyStoreUnavailable
+			if errors.Is(err, access.ErrInvalidKey) {
+				code = openaiapi.CodeInvalidAPIKey
+			}
+			return writeError(c, id, code, "penyimpanan apikey tidak tersedia")
+		}
+		var ids []string
+		if pol.Scope.Restricted {
+			ids = p.scopedModelIDs(pol)
+		} else {
+			ids, err = p.registry.ListAvailableModels()
+			if err != nil {
+				return writeError(c, id, openaiapi.CodeInternalError, "gagal membaca daftar model")
+			}
 		}
 		now := time.Now().Unix()
 		data := make([]openaiapi.Model, 0, len(ids))
@@ -382,6 +441,7 @@ func (p *Proxy) forwardNonStream(c fiber.Ctx, st *requestState, body []byte, can
 		st.errCode = ""
 		if u, ok := parseUsage(last.body); ok {
 			st.prompt, st.completion, st.hasUsage = u.PromptTokens, u.CompletionTokens, true
+			p.limiter.addTokens(st.principal.APIKeyID, st.policy.Limits, u.PromptTokens+u.CompletionTokens)
 		}
 	} else {
 		st.errCode = codeForStatus(last.status)

@@ -20,6 +20,8 @@ const (
 	CodeInvalidRequest         Code = "invalid_request"
 	CodeUnsupportedEndpoint    Code = "unsupported_endpoint"
 	CodeRateLimited            Code = "rate_limited"
+	CodeModelNotAllowed        Code = "model_not_allowed"
+	CodeIPNotAllowed           Code = "ip_not_allowed"
 	CodeProviderUnavailable    Code = "provider_unavailable"
 	CodeNoProviderConfigured   Code = "no_provider_configured"
 	CodeAPIKeyStoreUnavailable Code = "apikey_store_unavailable"
@@ -40,7 +42,7 @@ func Status(code Code) int {
 	switch code {
 	case CodeInvalidAPIKey, CodeAPIKeyExpired, CodeUnauthorizedAdmin, CodeOAuthStateInvalid, CodeOAuthDenied:
 		return 401
-	case CodeForbiddenAdmin:
+	case CodeForbiddenAdmin, CodeModelNotAllowed, CodeIPNotAllowed:
 		return 403
 	case CodeInvalidRequest:
 		return 400

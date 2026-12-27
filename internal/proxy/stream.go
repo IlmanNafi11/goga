@@ -109,6 +109,7 @@ func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, cands 
 		}
 		if hasUsage {
 			st.prompt, st.completion, st.hasUsage = usage.PromptTokens, usage.CompletionTokens, true
+			p.limiter.addTokens(st.principal.APIKeyID, st.policy.Limits, usage.PromptTokens+usage.CompletionTokens)
 		}
 		p.submitLog(st)
 	})
