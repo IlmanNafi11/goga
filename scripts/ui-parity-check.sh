@@ -82,24 +82,30 @@ done
 # Straye parity: the Routing rules screen carries the list + dialog labels
 # from the Straye Routing rules artboards and specs/routing-rules.md.
 ROUTING_JSX="$ROOT/internal/console/ui/src/pages/RoutingRules.tsx"
+ROUTING_DIALOG_JSX="$ROOT/internal/console/ui/src/pages/dialogs/RuleDialog.tsx"
 [ -f "$ROUTING_JSX" ] || { printf 'FAIL: missing %s\n' "$ROUTING_JSX"; exit 1; }
+[ -f "$ROUTING_DIALOG_JSX" ] || { printf 'FAIL: missing %s\n' "$ROUTING_DIALOG_JSX"; exit 1; }
 for want in 'Create rule' 'Rule identifier' 'Routing target' 'Fallbacks' \
             'Add fallback' 'Probe' 'Delete rule' 'Tried top to bottom · drag to reorder'; do
-  grep -q "$want" "$ROUTING_JSX" && ok "Routing rules page has '$want'" || bad "Routing rules page missing '$want'"
+  grep -q "$want" "$ROUTING_JSX" "$ROUTING_DIALOG_JSX" && ok "Routing rules page has '$want'" || bad "Routing rules page missing '$want'"
 done
 
 # Straye parity: the Virtual keys screen carries the list + dialog labels
 # from the Straye Virtual keys artboards and specs/virtual-keys.md.
 VIRTUAL_JSX="$ROOT/internal/console/ui/src/pages/VirtualKeys.tsx"
+VIRTUAL_DIALOG_JSX="$ROOT/internal/console/ui/src/pages/dialogs/VirtualKeyDialog.tsx"
+VIRTUAL_SECRET_JSX="$ROOT/internal/console/ui/src/pages/dialogs/SecretBlock.tsx"
 VIRTUAL_RATE_JSX="$ROOT/internal/console/ui/src/components/ui/rate-limit-row.tsx"
 VIRTUAL_FORMAT_TS="$ROOT/internal/console/ui/src/lib/format.ts"
 [ -f "$VIRTUAL_JSX" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_JSX"; exit 1; }
+[ -f "$VIRTUAL_DIALOG_JSX" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_DIALOG_JSX"; exit 1; }
+[ -f "$VIRTUAL_SECRET_JSX" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_SECRET_JSX"; exit 1; }
 [ -f "$VIRTUAL_RATE_JSX" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_RATE_JSX"; exit 1; }
 [ -f "$VIRTUAL_FORMAT_TS" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_FORMAT_TS"; exit 1; }
 for want in 'Create virtual key' 'Virtual key created' \
             'Store this key now. It will not be shown again.' \
             'Maximum tokens' 'Maximum requests' 'Maximum IPs' 'Allowed IPs'; do
-  grep -q "$want" "$VIRTUAL_JSX" && ok "Virtual keys page has '$want'" || bad "Virtual keys page missing '$want'"
+  grep -q "$want" "$VIRTUAL_JSX" "$VIRTUAL_DIALOG_JSX" "$VIRTUAL_SECRET_JSX" && ok "Virtual keys page has '$want'" || bad "Virtual keys page missing '$want'"
 done
 for want in 'Reset period'; do
   grep -q "$want" "$VIRTUAL_RATE_JSX" && ok "RateLimitRow has '$want'" || bad "RateLimitRow missing '$want'"
