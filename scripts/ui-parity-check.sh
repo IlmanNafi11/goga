@@ -79,4 +79,13 @@ for want in 'OpenAI-compatible endpoints' 'traffic split by weight · disabled k
   grep -q "$want" "$ROOT_JSX" && ok "Providers page has '$want'" || bad "Providers page missing '$want'"
 done
 
+# Straye parity: the Routing rules screen carries the list + dialog labels
+# from the Straye Routing rules artboards and specs/routing-rules.md.
+ROUTING_JSX="$ROOT/internal/console/ui/src/pages/RoutingRules.tsx"
+[ -f "$ROUTING_JSX" ] || { printf 'FAIL: missing %s\n' "$ROUTING_JSX"; exit 1; }
+for want in 'Create rule' 'Rule identifier' 'Routing target' 'Fallbacks' \
+            'Add fallback' 'Probe' 'Delete rule' 'Tried top to bottom · drag to reorder'; do
+  grep -q "$want" "$ROUTING_JSX" && ok "Routing rules page has '$want'" || bad "Routing rules page missing '$want'"
+done
+
 exit "$fail"

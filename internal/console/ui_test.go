@@ -116,6 +116,21 @@ func TestUIPageServed(t *testing.T) {
 		"clients call the rule identifier instead of a model id",
 		"Delete rule ", "will get a \"model not found\" error until they",
 		"Probing rule ", "Probe passed via fallback — ",
+		// Routing rule create/edit dialog (Y7, ADR-9 / O20/O22/O18)
+		"Routing target", "Add fallback",
+		"No fallbacks. The target is the only model tried.",
+		"Rule identifier must be unique.",
+		"Use lowercase letters, digits, hyphens and dots (max 48).",
+		"Remove fallback ", "Reorder fallback ",
+		"This fallback repeats an earlier target.",
+		"Tried top to bottom · drag to reorder",
+		"moved to position ",
+		" of ",
+		"Select a provider for the target.",
+		"Select a model for the target.",
+		"Select a model for fallback ",
+		"Clear target",
+		"This provider has no models. Add models to the provider first.",
 	} {
 		if !strings.Contains(js, want) {
 			t.Errorf("built JS missing %q", want)
