@@ -89,6 +89,7 @@ type RouteHop struct {
 // RoutingRule is one rule in the proxy's routing snapshot, hops ordered by
 // position (0 = target, 1..N = fallbacks).
 type RoutingRule struct {
+	ID         int64
 	Identifier string
 	Hops       []RouteHop
 }
@@ -374,7 +375,7 @@ func (s *Store) RoutingSnapshot() ([]RoutingRule, uint64) {
 	for i, r := range snap {
 		hops := make([]RouteHop, len(r.Hops))
 		copy(hops, r.Hops)
-		out[i] = RoutingRule{Identifier: r.Identifier, Hops: hops}
+		out[i] = RoutingRule{ID: r.ID, Identifier: r.Identifier, Hops: hops}
 	}
 	return out, gen
 }
@@ -427,8 +428,8 @@ func (s *Store) loadRouting(ctx context.Context) ([]RoutingRule, error) {
 		if err := rows.Scan(&ruleID, &identifier, &providerID, &providerName, &model); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
-		if len(out) == 0 || out[len(out)-1].Identifier != identifier {
-			out = append(out, RoutingRule{Identifier: identifier})
+		if len(out) == 0 || out[len(out)-1].ID != ruleID {
+			out = append(out, RoutingRule{ID: ruleID, Identifier: identifier})
 		}
 		last := &out[len(out)-1]
 		last.Hops = append(last.Hops, RouteHop{ProviderID: providerID, ProviderName: providerName, Model: model})

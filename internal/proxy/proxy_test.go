@@ -315,7 +315,7 @@ func TestInvalidRequest(t *testing.T) {
 
 func TestUnsupportedEndpoint(t *testing.T) {
 	e := newEnv(t)
-	resp := e.do(http.MethodGet, "/v1/models", "", e.bearer())
+	resp := e.do(http.MethodGet, "/v1/embeddings", "", e.bearer())
 	if resp.StatusCode != 404 || decodeError(t, resp)["code"] != "unsupported_endpoint" {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}

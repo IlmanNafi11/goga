@@ -13,7 +13,6 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 
-	"goga/internal/registry"
 	"goga/pkg/openaiapi"
 )
 
@@ -31,13 +30,13 @@ const sseBuf = 4 << 10
 // The log row is submitted from inside the stream writer, when the stream has
 // actually ended: fasthttp serves the body after the handler returns, so the
 // handler cannot wait for the outcome without delaying the response.
-func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, conns []registry.Connection) error {
+func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, cands []candidate) error {
 	// Idle timeout: cancel the upstream request when no chunk arrives for
 	// p.idleTimeout. Reset on every line read.
 	ctx, cancel := context.WithCancel(c.Context())
 	timer := time.AfterFunc(p.idleTimeout, cancel)
 
-	resp, ok := p.openStream(ctx, c, st, body, conns)
+	resp, ok := p.openStream(ctx, c, st, body, cands)
 	if !ok {
 		timer.Stop()
 		cancel()
@@ -120,14 +119,17 @@ func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, conns 
 // retryable upstream responses (connect error, 401, 429, 5xx). A
 // non-retryable non-200 is relayed as-is. ok=false means the response was
 // already written and logged.
-func (p *Proxy) openStream(ctx context.Context, c fiber.Ctx, st *requestState, body []byte, conns []registry.Connection) (*http.Response, bool) {
-	for _, conn := range p.fo.order(conns) {
+func (p *Proxy) openStream(ctx context.Context, c fiber.Ctx, st *requestState, body []byte, cands []candidate) (*http.Response, bool) {
+	for _, cand := range cands {
 		if st.attempts >= maxAttempts {
 			break
 		}
-		resp, err := p.streamAttempt(ctx, c, st, body, conn)
+		resp, err := p.streamAttempt(ctx, c, st, body, cand)
 		if err != nil {
 			continue
+		}
+		if resp.StatusCode == http.StatusOK && cand.model != "" {
+			st.resolvedModel = cand.model
 		}
 		if retryable(resp.StatusCode, nil) {
 			resp.Body.Close()
@@ -141,13 +143,18 @@ func (p *Proxy) openStream(ctx context.Context, c fiber.Ctx, st *requestState, b
 	return nil, false
 }
 
-// streamAttempt sends the request and returns the open upstream response
-// (body still unread) or a transport error.
-func (p *Proxy) streamAttempt(ctx context.Context, c fiber.Ctx, st *requestState, body []byte, conn registry.Connection) (*http.Response, error) {
+// streamAttempt sends the request to one candidate and returns the open
+// upstream response (body still unread) or a transport error.
+func (p *Proxy) streamAttempt(ctx context.Context, c fiber.Ctx, st *requestState, body []byte, cand candidate) (*http.Response, error) {
+	conn := cand.conn
 	st.attempts++
 	st.conn = &conn
 	url := strings.TrimRight(conn.BaseURL, "/") + "/chat/completions"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	payload := body
+	if cand.model != "" {
+		payload = rewriteModel(body, cand.model)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
