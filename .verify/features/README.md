@@ -28,6 +28,7 @@ is the gate. A feature marked here as mapped must be driven by a file in
 | F4 Users and API keys | [f4-keys.md](f4-keys.md) | `.verify/drives/f4-keys.sh` |
 | F5 Request log | [f5-logs.md](f5-logs.md) | `.verify/drives/f5-logs.sh` |
 | F6 Dashboard and 24-hour metrics | [f6-dashboard.md](f6-dashboard.md) | `.verify/drives/f6-dashboard.sh` |
+| F7 Routing rules | [f7-routing-rules.md](f7-routing-rules.md) | `.verify/drives/f7-routing-rules.sh` |
 
 Adding a feature: copy the shape of an existing file, add a drive under
 `.verify/drives/`, call it from `.verify/smoke.sh` in dependency order, and add

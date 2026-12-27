@@ -79,6 +79,7 @@ ones need earlier state):
 | `f3-chat.sh` | F3 | creates a user + key, then `POST /v1/chat/completions` (auth/body errors, non-stream, stream, `/v1/models`, unsupported endpoint 404, failover) |
 | `f5-logs.sh` | F5 | `GET /admin/api/logs` with status/status_group/model/time filters, cursor, limit, 401 |
 | `f6-dashboard.sh` | F6 | `GET /admin/api/dashboard` matches the log rows; 401 without session; bundle labels |
+| `f7-routing-rules.sh` | F7 | creates models + a routing rule over them, `GET /v1/models` includes the rule identifier, chats via the rule identifier and checks the log row (`model`, `routing_rule_id`, `resolved_model`), probes the rule (O24), updates (O22) and deletes (O23) it |
 | `f4-keys.sh` | F4 | user, issue/list/revoke keys, key works then is refused (and stays listed revoked), key is not a console session |
 
 Stable handles used: HTTP paths and methods, HTTP status codes, JSON fields
