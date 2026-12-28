@@ -795,3 +795,84 @@ func TestProviderModelRefsCacheInvalidated(t *testing.T) {
 		t.Fatalf("cache corrupted by caller mutation: %+v", got)
 	}
 }
+
+// Snapshot returns the cached slice without copying (copy-on-write, O3): two
+// calls in the same generation share the backing array, and a reload after
+// Invalidate swaps in a new slice while the old one keeps its values.
+func TestSnapshotNoCopyPerCall(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	p := mustProvider(t, s, "p1", conn("sk-a-123456789"))
+	if _, err := s.AddModel(ctx, p.ID, ModelInput{Model: "gpt-4o"}); err != nil {
+		t.Fatal(err)
+	}
+	_, gen := s.Snapshot()
+
+	snap1, gen1 := s.Snapshot()
+	snap2, gen2 := s.Snapshot()
+	if gen1 != gen || gen2 != gen {
+		t.Fatalf("generation changed without Invalidate: %d, %d, want %d", gen1, gen2, gen)
+	}
+	if len(snap1) == 0 || len(snap2) == 0 {
+		t.Fatalf("snapshots empty: %d, %d", len(snap1), len(snap2))
+	}
+	if &snap1[0] != &snap2[0] {
+		t.Fatalf("Snapshot copied the slice: %p != %p", &snap1[0], &snap2[0])
+	}
+	old := snap1[0]
+
+	s.Invalidate()
+	snap3, gen3 := s.Snapshot()
+	if gen3 == gen {
+		t.Fatalf("generation did not rise on Invalidate")
+	}
+	if &snap3[0] == &snap1[0] {
+		t.Fatalf("reload reused the old backing array")
+	}
+	if snap1[0] != old {
+		t.Fatalf("old snapshot mutated by reload: %+v, want %+v", snap1[0], old)
+	}
+}
+
+// RoutingSnapshot returns the cached slice without copying (copy-on-write):
+// rules and their hop slices are shared within a generation and replaced on
+// reload.
+func TestRoutingSnapshotNoCopyPerCall(t *testing.T) {
+	s, p1, p2, ctxFn := newRoutingStore(t)
+	if _, err := s.CreateRule(ctxFn(), sampleRuleInput(p1, p2)); err != nil {
+		t.Fatal(err)
+	}
+	s.RoutingSnapshot()
+
+	rules1, gen1 := s.RoutingSnapshot()
+	rules2, gen2 := s.RoutingSnapshot()
+	if gen1 != gen2 {
+		t.Fatalf("generation changed without Invalidate: %d, %d", gen1, gen2)
+	}
+	if len(rules1) == 0 || len(rules1[0].Hops) == 0 {
+		t.Fatalf("rules empty: %+v", rules1)
+	}
+	if &rules1[0] != &rules2[0] {
+		t.Fatalf("RoutingSnapshot copied the slice: %p != %p", &rules1[0], &rules2[0])
+	}
+	if &rules1[0].Hops[0] != &rules2[0].Hops[0] {
+		t.Fatalf("RoutingSnapshot copied the hops: %p != %p", &rules1[0].Hops[0], &rules2[0].Hops[0])
+	}
+	oldRule, oldHop := rules1[0], rules1[0].Hops[0]
+
+	s.Invalidate()
+	rules3, gen3 := s.RoutingSnapshot()
+	if gen3 == gen1 {
+		t.Fatalf("generation did not rise on Invalidate")
+	}
+	if len(rules3) == 0 || &rules3[0] == &rules1[0] {
+		t.Fatalf("reload reused the old rules backing array")
+	}
+	if &rules3[0].Hops[0] == &rules1[0].Hops[0] {
+		t.Fatalf("reload reused the old hops backing array")
+	}
+	if rules1[0].ID != oldRule.ID || rules1[0].Identifier != oldRule.Identifier ||
+		len(rules1[0].Hops) != len(oldRule.Hops) || rules1[0].Hops[0] != oldHop {
+		t.Fatalf("old routing snapshot mutated by reload: %+v", rules1[0])
+	}
+}

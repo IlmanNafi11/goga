@@ -120,9 +120,9 @@ func (s *Store) Snapshot() ([]Connection, uint64) {
 		gen, snap = s.generation, s.snapshot
 		s.mu.RUnlock()
 	}
-	out := make([]Connection, len(snap))
-	copy(out, snap)
-	return out, gen
+	// Copy-on-write: the slice is shared and read-only; reload builds a new
+	// one and swaps it under the lock (O3).
+	return snap, gen
 }
 
 // reloadOnce is single-flight: concurrent callers that need a reload wait for

@@ -414,13 +414,9 @@ func (s *Store) RoutingSnapshot() ([]RoutingRule, uint64) {
 		gen, snap = s.generation, s.routingSnapshot
 		s.mu.RUnlock()
 	}
-	out := make([]RoutingRule, len(snap))
-	for i, r := range snap {
-		hops := make([]RouteHop, len(r.Hops))
-		copy(hops, r.Hops)
-		out[i] = RoutingRule{ID: r.ID, Identifier: r.Identifier, Hops: hops}
-	}
-	return out, gen
+	// Copy-on-write: rules and their hop slices are shared and read-only;
+	// reload builds new slices and swaps them under the lock (O3).
+	return snap, gen
 }
 
 // reloadRoutingOnce is the single-flight routing snapshot reload.
