@@ -328,36 +328,23 @@ func (s *Store) saveConnections(ctx context.Context, tx *platform.Tx, providerID
 
 // updateConnection updates one existing connection in place.
 func (s *Store) updateConnection(ctx context.Context, tx *platform.Tx, providerID int64, in ConnectionInput, enabled int, ts string) error {
-	if in.APIKey == "" {
-		var err error
-		if in.Weight != nil {
-			_, err = tx.ExecContext(ctx,
-				`UPDATE connections SET enabled = ?, weight = ?, updated_at = ? WHERE id = ?`,
-				enabled, *in.Weight, ts, in.ID)
-		} else {
-			_, err = tx.ExecContext(ctx,
-				`UPDATE connections SET enabled = ?, updated_at = ? WHERE id = ?`,
-				enabled, ts, in.ID)
-		}
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-		}
-		return nil
-	}
-	sealed, err := s.aead.seal([]byte(in.APIKey), aad(in.ID, providerID))
-	if err != nil {
-		return err
-	}
+	sets := []string{"enabled = ?", "updated_at = ?"}
+	args := []any{enabled, ts}
 	if in.Weight != nil {
-		_, err = tx.ExecContext(ctx,
-			`UPDATE connections SET secret_enc = ?, secret_fingerprint = ?, api_key_prefix = ?, enabled = ?, weight = ?, updated_at = ? WHERE id = ?`,
-			sealed, fingerprint(in.APIKey), prefixOf(in.APIKey), enabled, *in.Weight, ts, in.ID)
-	} else {
-		_, err = tx.ExecContext(ctx,
-			`UPDATE connections SET secret_enc = ?, secret_fingerprint = ?, api_key_prefix = ?, enabled = ?, updated_at = ? WHERE id = ?`,
-			sealed, fingerprint(in.APIKey), prefixOf(in.APIKey), enabled, ts, in.ID)
+		sets = append(sets, "weight = ?")
+		args = append(args, *in.Weight)
 	}
-	if err != nil {
+	if in.APIKey != "" {
+		sealed, err := s.aead.seal([]byte(in.APIKey), aad(in.ID, providerID))
+		if err != nil {
+			return err
+		}
+		sets = append(sets, "secret_enc = ?", "secret_fingerprint = ?", "api_key_prefix = ?")
+		args = append(args, sealed, fingerprint(in.APIKey), prefixOf(in.APIKey))
+	}
+	args = append(args, in.ID)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE connections SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...); err != nil {
 		if platform.IsUniqueViolation(err) {
 			return fmt.Errorf("%w: connection secret already exists for this provider", ErrConflict)
 		}

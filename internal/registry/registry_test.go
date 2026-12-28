@@ -876,3 +876,123 @@ func TestRoutingSnapshotNoCopyPerCall(t *testing.T) {
 		t.Fatalf("old routing snapshot mutated by reload: %+v", rules1[0])
 	}
 }
+
+// updateConnection keeps its stored fields across the four combinations of
+// APIKey (empty / set) and Weight (nil / set) (A31, audit 5.1).
+func TestUpdateConnectionCombinations(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	w := func(n int) *int { return &n }
+
+	p := mustProvider(t, s, "p1", ConnectionInput{APIKey: "sk-a-123456789", Enabled: true, Weight: w(30)})
+	connID := p.Connections[0].ID
+	prefixOfSecret := p.Connections[0].APIKeyPrefix
+
+	// (1) no key, no weight: weight and secret stay.
+	p2, err := s.SaveProvider(ctx, p.ID, "p1", "https://api.example.com/v1",
+		[]ConnectionInput{{ID: connID, Enabled: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p2.Connections[0].Weight != 30 || p2.Connections[0].APIKeyPrefix != prefixOfSecret || !p2.Connections[0].Enabled {
+		t.Fatalf("(1) = %+v, want weight 30 / same prefix / enabled", p2.Connections[0])
+	}
+
+	// (2) no key, weight set: weight changes, secret stays.
+	p3, err := s.SaveProvider(ctx, p.ID, "p1", "https://api.example.com/v1",
+		[]ConnectionInput{{ID: connID, Enabled: false, Weight: w(70)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p3.Connections[0].Weight != 70 || p3.Connections[0].APIKeyPrefix != prefixOfSecret || p3.Connections[0].Enabled {
+		t.Fatalf("(2) = %+v, want weight 70 / same prefix / disabled", p3.Connections[0])
+	}
+
+	// (3) key set, no weight: secret/prefix change, weight stays.
+	p4, err := s.SaveProvider(ctx, p.ID, "p1", "https://api.example.com/v1",
+		[]ConnectionInput{{ID: connID, APIKey: "sk-b-987654321", Enabled: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p4.Connections[0].Weight != 70 || p4.Connections[0].APIKeyPrefix == prefixOfSecret || !p4.Connections[0].Enabled {
+		t.Fatalf("(3) = %+v, want weight 70 / new prefix / enabled", p4.Connections[0])
+	}
+	prefixOfSecret = p4.Connections[0].APIKeyPrefix
+
+	// (4) key set, weight set: both change.
+	p5, err := s.SaveProvider(ctx, p.ID, "p1", "https://api.example.com/v1",
+		[]ConnectionInput{{ID: connID, APIKey: "sk-c-111222333", Enabled: true, Weight: w(15)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p5.Connections[0].Weight != 15 || p5.Connections[0].APIKeyPrefix == prefixOfSecret || !p5.Connections[0].Enabled {
+		t.Fatalf("(4) = %+v, want weight 15 / new prefix / enabled", p5.Connections[0])
+	}
+
+	// The fingerprint follows the secret, not the weight.
+	var fp string
+	if err := s.db.QueryRow(`SELECT secret_fingerprint FROM connections WHERE id = ?`, connID).Scan(&fp); err != nil {
+		t.Fatal(err)
+	}
+	if fp != fingerprint("sk-c-111222333") {
+		t.Fatalf("fingerprint = %q, want fingerprint of the last secret", fp)
+	}
+}
+
+// updateConnection surfaces a duplicate secret as ErrConflict and an unusable
+// store as ErrStoreUnavailable (A31, audit 5.1).
+func TestUpdateConnectionErrors(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	p := mustProvider(t, s, "p1", conn("sk-a-123456789"), conn("sk-b-987654321"))
+	c1, c2 := p.Connections[0].ID, p.Connections[1].ID
+
+	// Updating one connection to the other's secret is a conflict.
+	_, err := s.SaveProvider(ctx, p.ID, "p1", "https://api.example.com/v1",
+		[]ConnectionInput{{ID: c1, APIKey: "sk-b-987654321", Enabled: true}, {ID: c2, Enabled: true}})
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate secret on update: %v, want ErrConflict", err)
+	}
+
+	// A closed DB makes the UPDATE fail with ErrStoreUnavailable.
+	s.db.Close()
+	_, err = s.SaveProvider(ctx, p.ID, "p1", "https://api.example.com/v1",
+		[]ConnectionInput{{ID: c1, Enabled: true}})
+	if !errors.Is(err, ErrStoreUnavailable) {
+		t.Fatalf("closed store: %v, want ErrStoreUnavailable", err)
+	}
+}
+
+// A failed UPDATE (not a unique violation) surfaces as ErrStoreUnavailable
+// (A31, audit 5.1).
+func TestUpdateConnectionStoreUnavailable(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	p := mustProvider(t, s, "p1", conn("sk-a-123456789"))
+	if _, err := s.db.ExecContext(ctx,
+		`CREATE TRIGGER fail_conn_update BEFORE UPDATE ON connections BEGIN SELECT RAISE(ABORT, 'boom'); END`); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.SaveProvider(ctx, p.ID, "p1", "https://api.example.com/v1",
+		[]ConnectionInput{{ID: p.Connections[0].ID, Enabled: true}})
+	if !errors.Is(err, ErrStoreUnavailable) {
+		t.Fatalf("failed update: %v, want ErrStoreUnavailable", err)
+	}
+}
+
+// A nonce generation failure surfaces as a seal error, not a silent empty
+// secret (A31, audit 5.1).
+func TestUpdateConnectionSealError(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	p := mustProvider(t, s, "p1", conn("sk-a-123456789"))
+	old := randRead
+	randRead = func([]byte) (int, error) { return 0, errors.New("no entropy") }
+	defer func() { randRead = old }()
+
+	_, err := s.SaveProvider(ctx, p.ID, "p1", "https://api.example.com/v1",
+		[]ConnectionInput{{ID: p.Connections[0].ID, APIKey: "sk-new-123456789", Enabled: true}})
+	if err == nil || !strings.Contains(err.Error(), "nonce") {
+		t.Fatalf("seal failure = %v, want a nonce error", err)
+	}
+}
