@@ -147,7 +147,7 @@ Checklist dari `plan.md §Routing v9` (audit-verify atas laporan audit codebase 
 
 - [x] A23 — UI: markup `<table>` native memakai komponen bersama `table.tsx` (temuan 4.11 bagian 1) (M, none)
 - [x] A24 — UI: header grid `role="table"` + wrapper `TableCard` bersama (temuan 4.11 bagian 2) (M, A23)
-- [ ] A25 — UI: banner error RuleDialog memakai `InlineError` (sisa temuan 4.2) (XS, A24)
+- [x] A25 — UI: banner error RuleDialog memakai `InlineError` (sisa temuan 4.2) (XS, A24)
 - [ ] A26 — Registry: snapshot immutable tanpa salin per panggilan (sisa temuan 3.6) (M, none)
 - [ ] A27 — Platform/UsageLog: literal layout timestamp tersisa pakai `platform.FormatTS` (sisa temuan 4.7) (XS, none)
 - [ ] A28 — Console: helper `notFound` menggantikan 16 respons 404 berulang (temuan 5.2 bagian 1) (S, none)
@@ -157,7 +157,7 @@ Checklist dari `plan.md §Routing v9` (audit-verify atas laporan audit codebase 
 - [ ] A32 — UI: pecah `Providers.tsx` jadi section ≤700 baris (sisa temuan 5.3) (M, A24)
 - [ ] A33 — Sisa dead code: field `dropped`/`mu`, dependency npm tak terpakai, drift tipe `ProviderView` (sisa temuan 6/A16/A17) (S, A32)
 - [ ] A34 — Docs sinkron dengan kode + tick todo v9 (M, A33)
-- [ ] **CP-V9-1** — `make verify` + `go test -race ./...` (setelah A25)
+- [x] **CP-V9-1** — `make verify` + `go test -race ./...` (setelah A25)
 - [ ] **CP-V9-2** — `make verify && ./scripts/verify.sh` (setelah A27)
 - [ ] **CP-V9-3** — `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` (setelah A30)
 - [ ] **CP-V9-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...` (setelah A34)

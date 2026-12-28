@@ -8,6 +8,7 @@ import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { InlineError } from "@/components/ui/inline-error"
 import { Combobox } from "@/components/ui/combobox"
 import {
   Dialog,
@@ -370,14 +371,7 @@ export function RoutingRuleDialog({
             </DialogDescription>
           </DialogHeader>
           <DialogBody className="gap-5 px-6 py-5">
-            {bannerError && (
-              <div
-                role="alert"
-                className="rounded-[var(--radius-md)] bg-[var(--color-destructive-muted)] px-3 py-2 text-sm text-[var(--color-destructive-muted-foreground)]"
-              >
-                {bannerError}
-              </div>
-            )}
+            <InlineError message={bannerError} />
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="rule-identifier" className="text-xs font-medium">
                 Rule identifier
