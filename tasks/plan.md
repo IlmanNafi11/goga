@@ -1146,3 +1146,141 @@ Paralel aman: A26, A27, A31 (file berbeda). Harus berurutan: A23 → A24 (kompon
 | A32 pecah Providers jadi section | M | A24 | `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(wc -l < internal/console/ui/src/pages/Providers.tsx)" -le 700` |
 | A33 sisa dead code + deps + tipe | S | A32 | `go test ./internal/usagelog/ ./internal/console/ && go test -race ./internal/usagelog/ && (cd internal/console/ui && bun install --frozen-lockfile && bun run build)` |
 | A34 docs sync + tick todo | M | A33 | `! grep -rn 'ErrQueueFull\|usagelog\.Summary\b\|98 vars\|no backend implementation yet\|belum didefinisikan\|belum ada di' docs/ .verify/features/ && ./scripts/contract-check.sh && ./scripts/arch-check.sh && ./scripts/data-check.sh && ./scripts/ui-parity-check.sh` |
+
+## Routing v10 (2026-12-28) — Penutupan regresi dan sisa audit v8/v9 secara nyata
+
+Restated request: semua temuan yang masih tersisa/regresi setelah remediasi v8/v9 (R1 path DB relatif, R2 bobot failover multi-hop, R3 sisa InlineError, R4 sisa wrapper empty-state/card, R5 docs drift ui-system, R6 sisa blok parseID 422, R7 tipe openaiapi dead di produksi, R8 TooltipProvider tanpa konsumen, R9 ketidaksesuaian plan/di luar cakupan) ditutup dengan perubahan yang dibuktikan check otomatis, dan repo tetap hijau di setiap unit.
+
+Bukti sisa (diverifikasi 2026-12-28 di HEAD `f9b0959`, branch `dev`, working tree bersih):
+1. **R1 (KRITIS, regresi A1):** `internal/platform/platform.go:138-140` `sqliteDSN` memakai `url.URL{Scheme:"file", Path:path}` tanpa `OmitHost`, sehingga path relatif menghasilkan `file://goga.db?...`. `modernc.org/sqlite` menolak: `SQL logic error: invalid uri authority`. Binary build dengan `GOGA_DB` default `goga.db` (`cmd/goga/main.go:54`, `README.md:24`) exit 1: `platform: inspect schema_migrations: SQL logic error: invalid uri authority: goga.db?...`. `TestPragmasApplyToEveryPoolConnection` memakai `t.TempDir()` (absolut), jadi lolos.
+2. **R2 (TINGGI, regresi A7):** `internal/proxy/failover.go:49-59` `order` memangkas `f.weights` terhadap `conns` (subset per hop). `internal/proxy/handler.go:229-240` memanggil `order(subset)` per hop pada routing rule, sehingga panggilan hop fallback memangkas bobot connection hop target setiap request. Uji sementara: weight 10:20 satu hop tanpa fallback → `[2 1 2 2 1 2]`; dengan fallback → `[2 2 2 2 2 2]`. `internal/registry/probe.go:128-137` `pickWeighted` punya pola sama (pemangkasan terhadap `conns` provider yang di-probe).
+3. **R3 (RENDAH, sisa 4.2):** `internal/console/ui/src/pages/dialogs/VirtualKeyDialog.tsx:359-365` menyalin kelas `InlineError` (`rounded-[var(--radius-md)] bg-[var(--color-destructive-muted)] px-3 py-2 ...`) alih-alih memakai `<InlineError>`.
+4. **R4 (RENDAH, sisa 4.11):** 5 blok empty-state `flex flex-col items-center gap-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-card)] ... text-center` masih inline di `Providers.tsx:447`, `sections/ProviderKeysSection.tsx:63`, `Logs.tsx:536`, `RoutingRules.tsx:209`, `VirtualKeys.tsx:161`, padahal `components/ui/empty-state.tsx` ada (dipakai Dashboard/Logs); 2 blok error card `items-start ... p-6` juga inline di `RoutingRules.tsx:202`, `VirtualKeys.tsx:154`.
+5. **R5 (RENDAH, docs drift):** `docs/architecture/ui-system.md:18` masih menyebut "rows marked **gap**" padahal grep `\*\*gap\*\*` = 0; tabel shadcn (`ui-system.md:36-62`) belum mencantumkan `components/ui/table.tsx` (`Table/TableHead/TH/TableCard/GridTableHeader`, dipakai 6 file).
+6. **R6 (RENDAH, sisa 5.2):** 12 blok identik `if err != nil { return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error()) }` di `internal/console/handlers.go:122,154,171,188,209,232,239,250,302,429,504` dan `internal/console/virtual_keys.go:106`.
+7. **R7 (RENDAH, assumption P2):** `pkg/openaiapi/types.go:22,30,40` (`Choice`, `Completion`, `Chunk`) hanya dipakai `pkg/openaiapi/errors_test.go:100-148`; tidak ada kode produksi. (`Message` TETAP dipakai `ChatRequest.Messages []Message` di `pkg/openaiapi/types.go:52` — bukan dead code.)
+8. **R8 (RENDAH, assumption P5):** `internal/console/ui/src/App.tsx:3,38,61` membungkus app dengan `TooltipProvider`; `components/ui/tooltip.tsx` hanya mengekspor `TooltipProvider`; `@radix-ui/react-tooltip` di `internal/console/ui/package.json:23` dan `bun.lock:19,115`; 0 konsumen Tooltip.
+9. **R9 (INFO):** `tasks/plan.md:1120` menulis `ProviderView` TS "6 field" (padahal 5: `internal/console/ui/src/lib/types.ts:64-70`); `internal/console/ui/src/pages/Logs.tsx` 721 baris (>700, P5).
+
+Primary skill: `se-test-first` (setiap unit mulai dari check yang merah tanpa perubahan), lalu `se-implement-in-slices`. Tidak ada perubahan kontrak publik `/v1` atau skema DB.
+
+### Asumsi dan keputusan (perlu persetujuan owner sebelum mulai)
+
+| # | Asumsi / keputusan | Dampak bila owner menolak |
+|---|---|---|
+| P1 | R7: hapus `openaiapi.Choice`, `Completion`, `Chunk` + `TestCompletionAndChunkRoundTrip` dan helper `ptr` di `pkg/openaiapi/errors_test.go`; `Message` dipertahankan karena dipakai `ChatRequest`. Kontrak wire O1 tetap didokumentasikan di `contracts.md` dan divalidasi `contract-check.sh`; `ChatRequest`, `Usage`, `Message`, `Model`, `ModelList`, error envelope tetap ada. | Bila owner ingin tipe itu tetap ada: batalkan A40 dan catat sebagai keputusan permanen di docs (temuan 6 bagian itu tetap "retained by decision"). |
+| P2 | R8: hapus `TooltipProvider` dari `App.tsx`, hapus `components/ui/tooltip.tsx`, hapus `@radix-ui/react-tooltip` dari `package.json` + `bun.lock` (`bun install` lalu `bun run build`), perbarui `docs/architecture/ui-system.md:51`. | Bila owner ingin TooltipProvider tetap ada: batalkan A41 dan biarkan sebagai keputusan P5 permanen. |
+| P3 | R9: `Logs.tsx` 721 baris: pecah `DetailSheet` (baris 89-186) ke `internal/console/ui/src/pages/dialogs/DetailSheet.tsx` agar `Logs.tsx` ≤ 700 baris dan konsisten dengan konvensi `pages/dialogs/`. | Bila owner menerima Logs.tsx >700: batalkan A39 dan koreksi P5 di plan agar mencatat angka 721 yang diterima. |
+| P4 | R2: pruning bobot `failover.weights`/`probeWeights` memakai daftar seluruh connection aktif (bukan subset hop). `failover.order(conns, live)` menerima `live` = seluruh connection snapshot; `pickWeighted(conns, live)` menerima `live` = seluruh id connection aktif. Perilaku cooldown dan maxAttempts tidak berubah. | Bila owner ingin pruning hanya saat `Invalidate()`: ganti desain A36 agar proxy/registry memanggil `Prune(live)` di jalur invalidasi; tetap harus membersihkan terhadap seluruh connection aktif. |
+| P5 | R1: `sqliteDSN` memakai `url.URL{Scheme:"file", Path:path, OmitHost:true}` (relatif → `file:goga.db`, absolut → `file:/tmp/a%20b/goga.db`). Test regresi wajib memakai `t.Chdir(t.TempDir())` agar path relatif benar-benar diuji, termasuk lewat binary e2e. | Tidak ada alasan menolak; tanpa perbaikan ini binary tidak bisa start dengan default README. |
+
+### Dependency graph
+
+```mermaid
+flowchart TD
+  A35[A35 fix sqliteDSN relatif + tests] --> CP1[CP-V10-1]
+  A36[A36 fix prune bobot failover/probe] --> CP1
+  A37[A37 sisa InlineError + EmptyState/ErrorState]
+  A38[A38 buang blocks parseID 422]
+  A39[A39 pecah DetailSheet Logs <=700]
+  A40[A40 hapus tipe openaiapi dead]
+  A41[A41 hapus TooltipProvider + dep]
+  A42[A42 docs drift + koreksi plan]
+  CP1 --> CP2[CP-V10-2]
+  A37 --> A39
+  A37 --> A41
+  A37 --> A42
+  A38 --> A42
+  A39 --> A42
+  A40 --> A42
+  A41 --> A42
+  A39 --> CP3[CP-V10-3]
+  A40 --> CP3
+  A41 --> CP4[CP-V10-4 final]
+  A42 --> CP4
+```
+
+Paralel aman: A35, A36 (file berbeda: platform vs proxy/registry), A37 (UI), A38 (console), A40 (pkg/openaiapi). Harus berurutan: A37 → A39 (keduanya `Logs.tsx`/bundle), A37 → A41 (bundle), A42 terakhir (docs setelah semua perilaku final).
+
+### Checkpoints
+
+| CP | Setelah | Isi |
+|---|---|---|
+| CP-V10-1 | A36 | `make verify && go test -race ./...` (memastikan R1/R2 tertutup dan tidak ada regresi data/proxy) |
+| CP-V10-2 | A38 | `make verify && ./scripts/verify.sh && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI` |
+| CP-V10-3 | A40 | `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` |
+| CP-V10-4 | A42 | final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...` |
+
+### Units
+
+### A35: Platform — perbaiki DSN SQLite untuk path relatif (regresi A1 / temuan 1.1)
+
+- Does: ubah `sqliteDSN` di `internal/platform/platform.go:138-151` agar `url.URL` menyertakan `OmitHost: true` (relatif `"goga.db"` → `"file:goga.db?_pragma=..."`, absolut `"/tmp/a b/goga.db"` → `"file:/tmp/a%20b/goga.db?_pragma=..."`, berspasi tetap ter-encode). Tambahkan test regresi `TestOpenRelativePath` di `internal/platform/platform_test.go` yang `t.Chdir(t.TempDir())`, memanggil `Open(Config{Path: "goga.db"})`, `Open(Config{Path: "./sub/x.db"})`, dan `Open(Config{Path: "dir with space/y.db"})`, memastikan ketiganya berhasil, pragma terpasang, dan file dibuat di direktori yang benar. Tambahkan e2e test `TestRelativeDBPathStartup` di `test/e2e/e2e_test.go` yang `t.Chdir(t.TempDir())` lalu menjalankan binary dengan `GOGA_DB=goga.db` (path relatif) dan memastikan `/healthz` 200 (gagal sebelum perbaikan dengan `invalid uri authority`).
+- Done when: `TestOpenRelativePath` dan `TestRelativeDBPathStartup` baru gagal pada kode lama (`invalid uri authority`) dan hijau setelah perubahan; `TestPragmasApplyToEveryPoolConnection` tetap hijau; binary hasil build start normal dengan `GOGA_DB` default relatif.
+- Proof: `go test ./internal/platform/ -run 'TestOpenRelativePath|TestPragmasApplyToEveryPoolConnection' -count=1 && go test ./test/e2e/ -run TestRelativeDBPathStartup -count=1`
+- Touches: `internal/platform/platform.go`, `internal/platform/platform_test.go`, `test/e2e/e2e_test.go`
+- Depends on: none. Size: S.
+
+### A36: Proxy/Registry — pruning bobot berbasis seluruh connection aktif, bukan subset hop (regresi A7 / temuan 2.2)
+
+- Does: `internal/proxy/failover.go` `order(conns []registry.Connection, live []registry.Connection)` memangkas `f.weights` terhadap `live` (bukan `conns` subset hop); `internal/proxy/handler.go` `candidates` meneruskan snapshot penuh `conns` sebagai `live` ke setiap `p.fo.order(subset, conns)` dan `p.fo.order(filtered, conns)`. `internal/registry/probe.go` `pickWeighted(conns []Connection, live []Connection)` memangkas `s.probeWeights` terhadap `live`; `ProbeModel` dan `probeHop` memuat `live` dari seluruh connection aktif (query `SELECT c.id, c.provider_id, c.weight FROM connections c JOIN providers p ON p.id = c.provider_id WHERE p.enabled = 1 AND c.enabled = 1` atau helper `probeLiveConnections`). Tambahkan test regresi:
+  - `TestFailoverWeightsKeptAcrossHopSubsets` di `internal/proxy/proxy_test.go`: `f.order([]Connection{c1,c2}, live)` lalu `f.order([]Connection{c3}, live)` (live = c1,c2,c3) → `f.weights` tetap berisi id 1 dan 2; distribusi 10:20 atas `c1,c2` selama 300 permintaan = 100/200.
+  - `TestRoutingRuleWeightedSplitWithFallback` di `internal/proxy/routing_test.go`: rule dengan target provider 2 connection weight 10:20 + fallback provider; 6 request → connection target dipilih 2× connection 1 dan 4× connection 2, fallback tidak dipanggil (sebelum perbaikan: 6× connection 1).
+  - `TestProbeWeightsKeptAcrossProviders` di `internal/registry/registry_test.go`: `pickWeighted(connsA, live)` lalu `pickWeighted(connsB, live)` dengan `live` = gabungan A+B mempertahankan entri `connsA`.
+- Done when: ketiga test baru gagal pada kode saat ini dan hijau setelah perubahan; semua test `internal/proxy/` dan `internal/registry/` hijau; `TestWeightedSelection` (10:20 = 100/200) tetap hijau.
+- Proof: `go test ./internal/proxy/ ./internal/registry/ -count=1 && go test -race ./internal/proxy/ ./internal/registry/ -count=1`
+- Touches: `internal/proxy/failover.go`, `internal/proxy/handler.go`, `internal/proxy/proxy_test.go`, `internal/proxy/routing_test.go`, `internal/registry/probe.go`, `internal/registry/routing_probe.go`, `internal/registry/registry_test.go`
+- Depends on: none. Size: M.
+
+### A37: UI — ganti sisa banner InlineError dan wrapper empty-state/error card dengan komponen bersama (sisa temuan 4.2 dan 4.11)
+
+- Does: (a) di `internal/console/ui/src/pages/dialogs/VirtualKeyDialog.tsx:359-365` ganti `<div role="alert" className="rounded-[var(--radius-md)] bg-[var(--color-destructive-muted)] px-3 py-2 text-sm text-[var(--color-destructive-muted-foreground)]">Revoked keys cannot be changed.</div>` dengan `<InlineError message="Revoked keys cannot be changed." />`; (b) pakai `EmptyState` (`internal/console/ui/src/components/ui/empty-state.tsx`, boleh ditambah prop `titleClassName`/`className`) untuk 5 empty-state berulang di `Providers.tsx:447`, `sections/ProviderKeysSection.tsx:63`, `Logs.tsx:536`, `RoutingRules.tsx:209`, `VirtualKeys.tsx:161`, dan komponen baru `internal/console/ui/src/components/ui/error-state.tsx` (judul + tombol Retry) untuk 2 error card identik di `RoutingRules.tsx:202` dan `VirtualKeys.tsx:154`; (c) tidak mengubah string, heading, ukuran, atau perilaku.
+- Done when: `grep -rn 'bg-\[var(--color-destructive-muted)\] px-3 py-2' internal/console/ui/src` hanya 1 hasil (komponen `inline-error.tsx`); `grep -rn 'flex flex-col items-center gap-2 rounded-\[var(--radius-lg)\]' internal/console/ui/src/pages` = 0 hasil; `grep -rn 'flex flex-col items-start gap-3 rounded-\[var(--radius-lg)\]' internal/console/ui/src/pages` = 0 hasil; `bun run build` sukses; `go test ./internal/console/ -run UI` hijau; `./scripts/ui-parity-check.sh` hijau.
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(grep -rn 'bg-\[var(--color-destructive-muted)\] px-3 py-2' internal/console/ui/src | wc -l)" -eq 1 && test "$(grep -rn 'flex flex-col items-center gap-2 rounded-\[var(--radius-lg)\]' internal/console/ui/src/pages | wc -l)" -eq 0`
+- Touches: `internal/console/ui/src/pages/dialogs/VirtualKeyDialog.tsx`, `internal/console/ui/src/components/ui/empty-state.tsx`, `internal/console/ui/src/components/ui/error-state.tsx` (baru), `internal/console/ui/src/pages/{Providers,RoutingRules,VirtualKeys,Logs}.tsx`, `internal/console/ui/src/pages/sections/ProviderKeysSection.tsx`, `internal/console/static/` (build)
+- Depends on: none. Size: M.
+
+### A38: Console — helper `parseIDOrFail` menggantikan 12 blok parseID + 422 berulang (sisa temuan 5.2)
+
+- Does: tambahkan helper di `internal/console/helpers.go` (mis. `func (k *Console) parseIDOrFail(c fiber.Ctx, raw, msg string, allowZero bool) (int64, bool, error)`) yang menjalankan `parseID` dan bila error menulis `422 validation_failed` dengan `err.Error()`; ganti 12 blok identik di `internal/console/handlers.go:122,154,171,188,209,232,239,250,302,429,504` dan `internal/console/virtual_keys.go:106`. Tambahkan unit test `TestParseIDOrFail` (non-angka/0/negatif → 422 dengan pesan persis; nilai valid → id benar); pesan error dan kode tetap persis sama.
+- Done when: `grep -rn 'CodeValidationFailed, err.Error()' internal/console/*.go | grep -v _test` = 0 hasil; semua test `internal/console/` dan `test/e2e/` hijau; `TestParseIDHelpers` dan semua test pesan id (`id ... tidak valid`, `user_id tidak valid`, `model_id tidak valid`) tetap hijau.
+- Proof: `go test ./internal/console/ ./test/e2e/ -count=1 && test "$(grep -rn 'CodeValidationFailed, err\.Error()' internal/console/*.go | grep -v _test | wc -l)" -eq 0`
+- Touches: `internal/console/helpers.go`, `internal/console/handlers.go`, `internal/console/virtual_keys.go`, `internal/console/console_test.go`
+- Depends on: none (urut setelah A37 untuk konflik checkpoint). Size: S.
+
+### A39: UI — pecah `DetailSheet` dari `Logs.tsx` agar ≤700 baris (sisa P5 / R9)
+
+- Does: pindahkan `function DetailSheet` (`internal/console/ui/src/pages/Logs.tsx:89-186`) ke `internal/console/ui/src/pages/dialogs/DetailSheet.tsx` (export `DetailSheet`), impor di `Logs.tsx`; tidak mengubah markup, string, atau perilaku. Perbarui `scripts/ui-parity-check.sh` agar grep string Logs (`Request details`, `Close request detail`, `TTFT`, `Copy request id`, `Copied`) mencakup `Logs.tsx` dan `DetailSheet.tsx` bila string pindah file (script saat ini grep hanya `LOGS_JSX` di baris 136-142). Tambahkan file `DetailSheet.tsx` ke `docs/architecture/ui-system.md:66` daftar dialog.
+- Done when: `wc -l internal/console/ui/src/pages/Logs.tsx` ≤ 700; `grep -n '^function DetailSheet' internal/console/ui/src/pages/Logs.tsx` = 0; `bun run build` sukses; `go test ./internal/console/ -run UI` hijau; `./scripts/ui-parity-check.sh` hijau.
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(wc -l < internal/console/ui/src/pages/Logs.tsx)" -le 700`
+- Touches: `internal/console/ui/src/pages/Logs.tsx`, `internal/console/ui/src/pages/dialogs/DetailSheet.tsx` (baru), `scripts/ui-parity-check.sh`, `docs/architecture/ui-system.md`, `internal/console/static/` (build)
+- Depends on: A37. Size: S.
+
+### A40: Published language — hapus tipe `openaiapi` yang tidak dipakai produksi (temuan 6 / P1)
+
+- Does: hapus `Choice`, `Completion`, `Chunk` dari `pkg/openaiapi/types.go` dan test `TestCompletionAndChunkRoundTrip` + helper `ptr` di `pkg/openaiapi/errors_test.go`; pertahankan `Message` (dipakai `ChatRequest.Messages []Message` di `types.go:52`), `Usage`, `ChatRequest`, `Model`, `ModelList`, dan seluruh error envelope. Perbarui komentar paket bila perlu.
+- Done when: `grep -rn 'type \(Choice\|Completion\|Chunk\) struct' pkg/openaiapi --include='*.go'` = 0 hasil; `grep -rn 'openaiapi\.\(Choice\|Completion\|Chunk\)' internal pkg cmd test --include='*.go'` = 0 hasil; `go test ./pkg/openaiapi/ ./internal/proxy/ ./test/e2e/ -count=1` hijau; `./scripts/arch-check.sh` dan `./scripts/contract-check.sh` hijau.
+- Proof: `go test ./pkg/openaiapi/ ./internal/proxy/ ./test/e2e/ -count=1 && ./scripts/arch-check.sh && ./scripts/contract-check.sh && test "$(grep -rn 'type \(Choice\|Completion\|Chunk\) struct' pkg/openaiapi --include='*.go' | wc -l)" -eq 0`
+- Touches: `pkg/openaiapi/types.go`, `pkg/openaiapi/errors_test.go`
+- Depends on: none. Size: XS.
+
+### A41: UI — hapus `TooltipProvider` dan dependency `@radix-ui/react-tooltip` yang tanpa konsumen (temuan 6 / P2)
+
+- Does: hapus import/wrapper `<TooltipProvider>` di `internal/console/ui/src/App.tsx:3,38,61`, hapus `internal/console/ui/src/components/ui/tooltip.tsx`, hapus `"@radix-ui/react-tooltip"` dari `internal/console/ui/package.json:23`, jalankan `bun install` agar `bun.lock` sinkron lalu `bun run build`; perbarui `docs/architecture/ui-system.md:51` (hapus baris TooltipProvider).
+- Done when: `grep -rn "TooltipProvider\|react-tooltip" internal/console/ui/src internal/console/ui/package.json internal/console/ui/bun.lock docs/architecture/ui-system.md` = 0 hasil; `bun install --frozen-lockfile && bun run build` sukses; `go test ./internal/console/ -run UI` hijau; `./scripts/ui-parity-check.sh` hijau.
+- Proof: `(cd internal/console/ui && bun install --frozen-lockfile && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(grep -rn 'TooltipProvider\|react-tooltip' internal/console/ui/src internal/console/ui/package.json internal/console/ui/bun.lock docs/architecture/ui-system.md | wc -l)" -eq 0`
+- Touches: `internal/console/ui/src/App.tsx`, `internal/console/ui/src/components/ui/tooltip.tsx` (hapus), `internal/console/ui/package.json`, `internal/console/ui/bun.lock`, `docs/architecture/ui-system.md`, `internal/console/static/` (build)
+- Depends on: A37. Size: S.
+
+### A42: Docs — perbaiki drift `ui-system.md` dan koreksi plan A33 (R5, R9)
+
+- Does: perbarui `docs/architecture/ui-system.md:18` (hapus klaim "rows marked **gap**" yang sudah tidak ada); tambahkan `Table`/`TableHead`/`TH`/`TableCard`/`GridTableHeader` (`src/components/ui/table.tsx`), `EmptyState`/`ErrorState` ke tabel komponen; perbarui `tasks/plan.md:1120` dari "6 field" → "5 field"; perbarui daftar `ui-system.md:66` bila A37/A39 menambah file; catat keputusan owner tentang konflik penomoran 4.12 (lihat catatan).
+- Done when: `grep -n '\*\*gap\*\*' docs/architecture/ui-system.md` = 0; baris A33 di `tasks/plan.md` (baris 1120) berbunyi "5 field" dan tidak lagi "6 field"; `./scripts/contract-check.sh && ./scripts/arch-check.sh && ./scripts/data-check.sh && ./scripts/ui-parity-check.sh` exit 0.
+- Proof: `! grep -n '\*\*gap\*\*' docs/architecture/ui-system.md && sed -n '1120p' tasks/plan.md | grep -q "5 field" && ! sed -n '1120p' tasks/plan.md | grep -q "6 field" && ./scripts/contract-check.sh && ./scripts/arch-check.sh && ./scripts/data-check.sh && ./scripts/ui-parity-check.sh`
+- Touches: `docs/architecture/ui-system.md`, `tasks/plan.md`, `tasks/todo.md`
+- Depends on: A37, A39, A40, A41. Size: S.
+
+### Catatan tambahan yang harus dikonfirmasi owner:
+
+- **4.12 laporan audit versi awal vs laporan final:** laporan audit versi awal (sebelum revisi) punya butir berbeda per nomor (mis. 4.12 = pesan error ID/EN campur, 4.5 = `isUnique`, 4.6 = timestamp, 4.10 = card/table/separator, 4.11 = queryWindow). Laporan final yang dirujuk `tasks/plan.md` v8 menomori 4.12 = `queryWindow` dan sudah ditutup A20. Bila owner ingin butir "pesan error Bahasa Indonesia vs Inggris tidak konsisten" juga ditutup, tambahkan unit terpisah (bukan bagian v10 ini) karena menyentuh pesan kontrak & test UI. Catat keputusan owner sebelum A42.
+- **`TooltipProvider`** (P2) dan **tipe `openaiapi` Choice/Completion/Chunk** (P1) sebelumnya diputuskan dipertahankan di v9; v10 memilih menghapusnya agar temuan 6 ditutup nyata. Unit A40/A41 bisa dibatalkan tanpa memengaruhi A35–A39 bila owner memilih mempertahankan.

@@ -161,3 +161,20 @@ Checklist dari `plan.md §Routing v9` (audit-verify atas laporan audit codebase 
 - [x] **CP-V9-2** — `make verify && ./scripts/verify.sh` (setelah A27)
 - [x] **CP-V9-3** — `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` (setelah A30)
 - [x] **CP-V9-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...` (setelah A34)
+
+## v10 — Penutupan regresi dan sisa audit v8/v9 secara nyata (2026-12-28) ([plan.md §Routing v10](plan.md))
+
+Checklist dari `plan.md §Routing v10`. Unit maju hanya bila proof command exit 0; satu unit = satu commit. Semua kotak di bawah belum dikerjakan dan menunggu persetujuan owner atas asumsi P1–P5 di plan.
+
+- [ ] A35 — Platform: perbaiki `sqliteDSN` untuk path relatif + test regresi (regresi A1 / temuan 1.1) (S, none)
+- [ ] A36 — Proxy/Registry: pruning bobot berdasarkan seluruh connection aktif, bukan subset hop (regresi A7 / temuan 2.2) (M, none)
+- [ ] A37 — UI: sisa banner `InlineError` + wrapper empty-state/error card memakai komponen bersama (sisa temuan 4.2, 4.11) (M, none)
+- [ ] A38 — Console: helper `parseIDOrFail` menggantikan 12 blok parseID + 422 berulang (sisa temuan 5.2) (S, none)
+- [ ] A39 — UI: pecah `DetailSheet` dari `Logs.tsx` agar ≤700 baris (sisa P5 / R9) (S, A37)
+- [ ] A40 — Published language: hapus `openaiapi.Choice/Completion/Chunk` yang tidak dipakai produksi (temuan 6 / P1) (XS, none)
+- [ ] A41 — UI: hapus `TooltipProvider` dan dependency `@radix-ui/react-tooltip` (temuan 6 / P2) (S, A37)
+- [ ] A42 — Docs: perbaiki drift `ui-system.md` dan koreksi plan A33 (R5, R9) (S, A37, A39, A40, A41)
+- [ ] **CP-V10-1** — `make verify && go test -race ./...` (setelah A36)
+- [ ] **CP-V10-2** — `make verify && ./scripts/verify.sh && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI` (setelah A38)
+- [ ] **CP-V10-3** — `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` (setelah A40)
+- [ ] **CP-V10-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...` (setelah A42)
