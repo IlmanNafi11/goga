@@ -982,3 +982,167 @@ Paralel aman: A5, A6, A7, A8 (state proxy/UI), A17 (dead code UI). Harus berurut
 | A20 shared helpers + DRY UI | M | A17 | `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
 | A21 pecah halaman besar | M | A20 | `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
 | A22 docs + bundle + gate final | M | A19, A21 | `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...` |
+
+## Routing v9 (2026-12-28) — Penutupan sisa temuan audit v8 (audit-verify 2026-12-27)
+
+Restated request: seluruh temuan laporan audit codebase yang masih tersisa setelah v8 (temuan 4.11, paruh copy-on-write 3.6, sisa literal 4.7, helper 5.2 yang belum dibuat, sisa cabang 5.1, sisa komponen besar 5.3, sisa dead code A16 dan docs drift) ditutup dengan perubahan yang dibuktikan check otomatis, dan repo tetap hijau di setiap unit.
+
+Bukti sisa (diverifikasi 2026-12-28 di HEAD 44d686c): 4.11 tidak disebut di `tasks/plan.md`/`tasks/todo.md` (0 hasil) sementara 3 `<table>` + 3 `role="table"` + 6 wrapper card identik masih ada; `Snapshot`/`RoutingSnapshot` masih `make`+`copy` per panggilan; literal `"2006-01-02T15:04:05.000Z"` masih 2× di luar const `TSLayout`; `helpers.go` hanya berisi `parsePageQuery`+`parseIDParam` dengan 16 string 404 dan 10 string body-JSON identik; `updateConnection` masih 4 `UPDATE connections`; `Providers.tsx` 1166 baris (>700); field `dropped`+`mu` di `usagelog.go` dan 2 dependency npm tak terpakai masih ada; `ProviderView` TS punya `created_at`/`updated_at` yang tidak dikirim backend; docs masih menyebut `ErrQueueFull`, `usagelog.Summary`, gap token yang sudah ada, dan "Models table ... no backend implementation yet".
+
+Primary skill: `se-test-first` (tiap unit mulai dari check merah), lalu `se-implement-in-slices`. Tidak ada perubahan kontrak `/v1` atau skema DB; O7/O3 hanya penegasan teks read-only.
+
+### Asumsi dan pertanyaan terbuka (minta persetujuan sebelum mulai A23)
+
+| # | Asumsi / pertanyaan | Dampak bila salah |
+|---|---|---|
+| P1 | A26 (3.6 COW): `Snapshot()`/`RoutingSnapshot()` mengembalikan slice snapshot internal (tanpa salin per panggilan); pemanggil wajib menganggapnya read-only, reload mengganti slice (copy-on-write). `ProviderModelRefs()` tetap menyalin karena test `TestProviderModelRefsCacheInvalidated` mengunci kontrak mutation-safe. | Bila owner ingin semua pemanggil tetap dapat memutasi hasil, batalkan A26 dan dokumentasikan biaya salin per request di O3. |
+| P2 | A33: `ProviderView.created_at`/`updated_at` di `types.ts` dihapus (backend O7 tidak pernah mengirimnya; UI tidak membacanya). Alternatif: tambahkan field ke backend + kontrak O7 (menambah operasi/field publik). | Bila owner ingin field itu ada, A33 jadi perubahan kontrak O7 (tambah field + docs + test). |
+| P3 | A32: nama file baru `internal/console/ui/src/pages/sections/ProviderKeysSection.tsx` dan `ProviderModelsSection.tsx`; `scripts/ui-parity-check.sh` diubah agar ikut grep file section (pola sama seperti dialog). | Bila owner ingin nama lain/lokasi lain, ganti nama sebelum A32. |
+| P4 | A34: ADR-5/ADR-11 hanya diberi anotasi koreksi (bukan menulis ulang keputusan); keputusan aslinya tetap. | Bila owner ingin ADR lama tidak disentuh sama sekali, A34 hanya memperbaiki ui-system.md, contracts.md, dan .verify/features. |
+| P5 | Di luar cakupan (tidak ditandai laporan): `Logs.tsx` 728 baris (>700) tidak dipecah; `TooltipProvider` tetap dipertahankan (dipakai `App.tsx`). | Bila owner ingin Logs ikut dipecah, tambahkan unit setelah A32. |
+
+### Dependency graph
+
+```mermaid
+flowchart TD
+  A23[A23 shared native table markup] --> A24[A24 shared grid header + TableCard]
+  A24 --> A25[A25 RuleDialog banner pakai InlineError]
+  A25 --> CP1[CP-V9-1]
+  A26[A26 snapshot COW tanpa copy] --> CP2[CP-V9-2]
+  A27[A27 literal timestamp → FormatTS] --> CP2
+  CP2 --> A28[A28 notFound helper 404]
+  A28 --> A29[A29 decode body helper 400]
+  A29 --> A30[A30 parseID helper + pesan model_id]
+  A30 --> CP3[CP-V9-3]
+  CP3 --> A31[A31 updateConnection satu jalur]
+  A31 --> A32[A32 pecah Providers jadi section]
+  A32 --> A33[A33 sisa dead code + deps + tipe]
+  A33 --> A34[A34 docs sync + tick todo]
+  A34 --> CP4[CP-V9-4 final]
+```
+
+Paralel aman: A26, A27, A31 (file berbeda). Harus berurutan: A23 → A24 (komponen bersama di `table.tsx`); A28 → A29 → A30 (semua menyentuh `helpers.go`/`handlers.go`); A32 setelah A24 (Providers.tsx sama); A34 terakhir.
+
+### Checkpoints
+
+| CP | Setelah | Isi |
+|---|---|---|
+| CP-V9-1 | A25 | `make verify && go test -race ./...` |
+| CP-V9-2 | A27 | `make verify && ./scripts/verify.sh` |
+| CP-V9-3 | A30 | `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` |
+| CP-V9-4 | A34 | `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...` |
+
+### Units
+
+### A23: UI — markup `<table>` native memakai komponen bersama (temuan 4.11 bagian 1)
+
+- Does: tambah `internal/console/ui/src/components/ui/table.tsx` berisi `TableCard` (wrapper `overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-card)]`), `Table`, `TableHead` (`<thead className="bg-[var(--color-muted)]">`) dan `TH` (kelas standar `text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]` + prop align/width/children); pakai di 2 tabel `Providers.tsx` (Configuration keys ~596, Models ~824) dan 1 tabel `RoutingRules.tsx` (~222) beserta wrapper card-nya. Tidak mengubah copy, label, `scope="col"`, `aria-label`, ukuran baris, atau urutan kolom.
+- Done when: `grep -rn '<table' internal/console/ui/src/pages/*.tsx` = 0; `grep -rn '<thead className="bg-\[var(--color-muted)\]"' internal/console/ui/src/pages/*.tsx` = 0; `grep -rn 'overflow-hidden rounded-\[var(--radius-lg)\]' internal/console/ui/src/pages/Providers.tsx internal/console/ui/src/pages/RoutingRules.tsx` = 0; bundle build sukses; `go test ./internal/console/ -run UI` hijau; `./scripts/ui-parity-check.sh` hijau (string Providers tetap ada di file yang dicari script).
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(grep -rn '<table' internal/console/ui/src/pages/*.tsx | wc -l)" -eq 0`
+- Touches: `internal/console/ui/src/components/ui/table.tsx` (baru), `internal/console/ui/src/pages/Providers.tsx`, `internal/console/ui/src/pages/RoutingRules.tsx`, `internal/console/static/` (build)
+- Depends on: none. Size: M.
+
+### A24: UI — header grid `role="table"` dan wrapper card memakai komponen bersama (temuan 4.11 bagian 2)
+
+- Does: tambah `GridTableHeader` (baris header `role="row"` berkelas `grid ... bg-[var(--color-muted)] px-4` dengan array kolom + align kanan untuk kolom numerik) di `table.tsx`; ganti baris header `role="table"` di `Dashboard.tsx` (~34), `Logs.tsx` (~572), `VirtualKeys.tsx` (~181) dan ganti 3 wrapper `overflow-hidden rounded-[var(--radius-lg)] ...` (Dashboard ~407, Logs ~565, VirtualKeys ~171) dengan `TableCard`. Markup sel/baris lain tidak berubah.
+- Done when: `grep -rn 'bg-\[var(--color-muted)\] px-4' internal/console/ui/src/pages/*.tsx` = 0; `grep -rn 'overflow-hidden rounded-\[var(--radius-lg)\]' internal/console/ui/src/pages/*.tsx` = 0; build + UI tests + parity hijau.
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(grep -rn 'bg-\[var(--color-muted)\] px-4' internal/console/ui/src/pages/*.tsx | wc -l)" -eq 0 && test "$(grep -rn 'overflow-hidden rounded-\[var(--radius-lg)\]' internal/console/ui/src/pages/*.tsx | wc -l)" -eq 0`
+- Touches: `internal/console/ui/src/components/ui/table.tsx`, `internal/console/ui/src/pages/Dashboard.tsx`, `internal/console/ui/src/pages/Logs.tsx`, `internal/console/ui/src/pages/VirtualKeys.tsx`, `internal/console/static/` (build)
+- Depends on: A23. Size: M.
+
+### A25: UI — banner error RuleDialog memakai `InlineError` (sisa temuan 4.2)
+
+- Does: ganti blok `<div role="alert" className="rounded-[var(--radius-md)] bg-[var(--color-destructive-muted)] ...">{bannerError}</div>` di `internal/console/ui/src/pages/dialogs/RuleDialog.tsx` (~373-380) dengan `<InlineError message={bannerError} />` (komponen yang sama, kelas identik).
+- Done when: `grep -c 'bg-\[var(--color-destructive-muted)\]' internal/console/ui/src/pages/dialogs/RuleDialog.tsx` = 0 dan `grep -c '<InlineError'` ≥ 1; build + UI tests + parity hijau.
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(grep -c 'bg-\[var(--color-destructive-muted)\]' internal/console/ui/src/pages/dialogs/RuleDialog.tsx)" -eq 0`
+- Touches: `internal/console/ui/src/pages/dialogs/RuleDialog.tsx`, `internal/console/static/` (build)
+- Depends on: A24. Size: XS.
+
+### A26: Registry — snapshot immutable, tanpa salin per panggilan (sisa temuan 3.6)
+
+- Does: `internal/registry/registry.go` `Snapshot()` dan `internal/registry/routing.go` `RoutingSnapshot()` mengembalikan slice `s.snapshot`/`s.routingSnapshot` langsung (tanpa `make`+`copy` per panggilan); reload tetap membangun slice baru lalu menukar pointer di bawah lock (copy-on-write). Perbarui teks `docs/architecture/contracts.md` O3: slice yang dikembalikan read-only dan dipakai bersama, pemanggil tidak boleh memutasi; reload mengganti slice. `ProviderModelRefs()` tidak diubah (tetap menyalin; test mutation-safety dipertahankan).
+- Done when: test baru `TestSnapshotNoCopyPerCall` dan `TestRoutingSnapshotNoCopyPerCall`: dua panggilan dalam generasi sama berbagi backing array (`&snap1[0] == &snap2[0]`; untuk rule juga `&rules1[0].Hops[0] == &rules2[0].Hops[0]`), setelah `Invalidate()` backing array baru dan slice lama tetap berisi nilai lama; tidak ada `out := make([]Connection` / `out := make([]RoutingRule` di kedua fungsi; semua test registry/proxy/console hijau dan `go test -race ./internal/registry/` hijau.
+- Proof: `go test ./internal/registry/ ./internal/proxy/ ./internal/console/ && go test -race ./internal/registry/ && ! grep -n 'out := make(\[\]Connection\|out := make(\[\]RoutingRule' internal/registry/registry.go internal/registry/routing.go`
+- Touches: `internal/registry/registry.go`, `internal/registry/routing.go`, `internal/registry/registry_test.go`, `internal/registry/routing_test.go`, `docs/architecture/contracts.md`
+- Depends on: none. Size: M.
+
+### A27: Platform/UsageLog — literal layout timestamp tersisa pakai `platform.FormatTS` (sisa temuan 4.7)
+
+- Does: ganti `time.Now().UTC().Format("2006-01-02T15:04:05.000Z")` di `internal/platform/platform.go:224` (`recordVersion`, pakai `FormatTS(...)`) dan di `internal/usagelog/usagelog.go:333` (`PurgeOnce` cutoff, pakai `platform.FormatTS(...)`) sehingga literal hanya ada di definisi `TSLayout`.
+- Done when: literal `"2006-01-02T15:04:05.000Z"` muncul tepat 1× di Go non-test (const `TSLayout`); `go test ./internal/platform/ ./internal/usagelog/` hijau.
+- Proof: `go test ./internal/platform/ ./internal/usagelog/ && test "$(grep -rn '"2006-01-02T15:04:05.000Z"' internal pkg cmd --include='*.go' | grep -v _test | wc -l)" -eq 1`
+- Touches: `internal/platform/platform.go`, `internal/usagelog/usagelog.go`
+- Depends on: none. Size: XS.
+
+### A28: Console — helper `notFound(c)` menggantikan 16 respons 404 berulang (temuan 5.2 bagian 1)
+
+- Does: tambah `func (k *Console) notFound(c fiber.Ctx) error` di `internal/console/helpers.go` yang mengembalikan `404 not_found "resource admin tidak dikenal"`; ganti 16 pemanggilan identik di `console.go` (1), `handlers.go` (12), `virtual_keys.go` (3).
+- Done when: string `"resource admin tidak dikenal"` muncul 1× di Go non-test (hanya `helpers.go`); test baru `TestNotFoundHelper` (rute admin tak dikenal → 404 `not_found` dengan pesan sama) hijau; semua test console/e2e hijau.
+- Proof: `go test ./internal/console/ ./test/e2e/ && test "$(grep -rn 'resource admin tidak dikenal' internal/console/*.go | grep -v _test | wc -l)" -eq 1`
+- Touches: `internal/console/helpers.go`, `internal/console/console.go`, `internal/console/handlers.go`, `internal/console/virtual_keys.go`, `internal/console/console_test.go`
+- Depends on: none (setelah CP-V9-2). Size: S.
+
+### A29: Console — helper decode body menggantikan 10 penanganan body invalid (temuan 5.2 bagian 2)
+
+- Does: tambah helper di `helpers.go` (mis. `decodeBodyOrFail(c, label, decode func([]byte) error)` untuk decoder registry/virtual key dan `bindBodyOrFail(c, dst, label)` untuk `c.Bind().Body`) yang memetakan body invalid ke `400 invalid_request` dengan teks pesan yang ada (`"body bukan JSON <label> yang valid"`, tanpa label bila kosong); ganti 10 blok di `handlers.go` (user, apikey, probe, routing rule ×2, provider, model ×2) dan `virtual_keys.go` (×2). Semua teks pesan per resource identik dengan sebelumnya.
+- Done when: string `body bukan JSON` hanya ada di `helpers.go`; test baru `TestInvalidBodyMessages` memeriksa tiap resource (user, apikey generik, probe, routing rule, provider, model, virtual key) → 400 `invalid_request` dengan pesan persis lama; `c.Bind().Body` hanya dipanggil di `helpers.go`; semua test console/e2e hijau.
+- Proof: `go test ./internal/console/ ./test/e2e/ && test "$(grep -rn 'body bukan JSON' internal/console/*.go | grep -v _test | wc -l)" -eq 1 && test "$(grep -rn 'c.Bind().Body' internal/console/*.go | grep -v _test | wc -l)" -eq 1`
+- Touches: `internal/console/helpers.go`, `internal/console/handlers.go`, `internal/console/virtual_keys.go`, `internal/console/console_test.go`
+- Depends on: A28. Size: S.
+
+### A30: Console — helper parse ID untuk sisa 9 `strconv.ParseInt` + pesan `model_id` (temuan 5.2 bagian 3)
+
+- Does: perluas `helpers.go` (mis. `parseIDMsg(raw, msg string)` atau `parseIDParam` dengan pesan eksplisit) agar 9 pemanggilan `strconv.ParseInt` di `handlers.go` (user_id ×2, id apikey, id provider ×4 — `PUT /providers/{id}` harus tetap menerima id 0 untuk create, id query user_id di logs) memakai helper dengan pesan persis seperti sekarang; pulihkan pesan `model_id tidak valid` (kini berubah jadi `id model tidak valid` sejak A18) lewat helper tersebut. `auth.go` (parse klaim token) tidak disentuh.
+- Done when: `grep -c 'strconv.ParseInt'` di `handlers.go` dan `virtual_keys.go` = 0; test baru `TestParseIDHelpers` (non-angka/0/negatif untuk tiap pesan) hijau; test lama `PUT /admin/api/providers/0` (create), `/providers/abc/models`, `/routing-rules/abc`, `/virtual-keys/abc` tetap hijau; `go test ./internal/console/ ./test/e2e/` hijau.
+- Proof: `go test ./internal/console/ ./test/e2e/ && test "$(grep -rn 'strconv.ParseInt' internal/console/handlers.go internal/console/virtual_keys.go | wc -l)" -eq 0`
+- Touches: `internal/console/helpers.go`, `internal/console/handlers.go`, `internal/console/virtual_keys.go`, `internal/console/console_test.go`
+- Depends on: A29. Size: S.
+
+### A31: Registry — `updateConnection` satu jalur UPDATE dinamis (sisa temuan 5.1)
+
+- Does: tulis ulang `updateConnection` (`internal/registry/registry.go:330-367`) agar membangun daftar `SET` dinamis (atau satu UPDATE metadata enabled/weight/updated_at + satu UPDATE secret hanya bila `APIKey != ""`), menghapus 4 cabang SQL yang nyaris identik; perilaku tersimpan (secret, fingerprint, prefix, enabled, weight, updated_at) tidak berubah.
+- Done when: `updateConnection` memuat ≤2 `UPDATE connections`; test baru `TestUpdateConnectionCombinations` (tabel: APIKey kosong/isi × Weight nil/isi) memverifikasi weight dipertahankan/diubah, fingerprint secret dipertahankan/diubah, enabled berubah; semua test registry hijau dan `go tool cover` untuk `updateConnection` 100%.
+- Proof: `go test ./internal/registry/ && test "$(sed -n '/^func (s \*Store) updateConnection/,/^}/p' internal/registry/registry.go | grep -c 'UPDATE connections')" -le 2`
+- Touches: `internal/registry/registry.go`, `internal/registry/registry_test.go`
+- Depends on: none (setelah CP-V9-3). Size: S.
+
+### A32: UI — pecah `Providers.tsx` menjadi section ≤700 baris (sisa temuan 5.3)
+
+- Does: pindahkan `<section aria-label="Configuration keys">` (~551-760) ke `internal/console/ui/src/pages/sections/ProviderKeysSection.tsx` dan `<section aria-label="Models">` (~761-1069) ke `ProviderModelsSection.tsx` dengan props/callback yang sama (selected, models*, probing, runProbe, dialog openers, delete targets) sehingga `Providers.tsx` ≤700 baris; perbarui `scripts/ui-parity-check.sh` agar ikut grep file section untuk string Providers (pola sama dengan dialog). Tidak mengubah copy, label, `aria-label`, struktur visual, atau perilaku.
+- Done when: `wc -l internal/console/ui/src/pages/Providers.tsx` ≤ 700 dan tiap file baru ≤ 700 (catat angka di commit); build + UI tests + parity hijau; `./scripts/verify.sh` (smoke f0–f8) hijau.
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(wc -l < internal/console/ui/src/pages/Providers.tsx)" -le 700`
+- Touches: `internal/console/ui/src/pages/Providers.tsx`, `internal/console/ui/src/pages/sections/ProviderKeysSection.tsx` (baru), `internal/console/ui/src/pages/sections/ProviderModelsSection.tsx` (baru), `scripts/ui-parity-check.sh`, `internal/console/static/` (build)
+- Depends on: A24 (dan A25). Size: M.
+
+### A33: Sisa dead code — field `dropped`/`mu`, dependency npm tak terpakai, drift tipe `ProviderView` (sisa temuan 6/A16/A17)
+
+- Does: hapus field `dropped` + `mu sync.Mutex` dan lock di `Submit` pada `internal/usagelog/usagelog.go` (yatim setelah `Store.Dropped()` dihapus di A16); hapus dependency `@radix-ui/react-separator` dan `@radix-ui/react-tabs` dari `internal/console/ui/package.json` + `bun.lock`; hapus `created_at`/`updated_at` dari `ProviderView` di `internal/console/ui/src/lib/types.ts` agar sama dengan `registry.ProviderView` (O7).
+- Done when: tidak ada `dropped`/`s.mu` di `usagelog.go`; tidak ada `react-separator`/`react-tabs` di package.json/bun.lock; `ProviderView` TS punya 6 field (`id,name,base_url,enabled,connections`); `go test ./internal/usagelog/ ./internal/console/`, `go test -race ./internal/usagelog/`, `bun install --frozen-lockfile && bun run build`, `ui-parity-check.sh` hijau.
+- Proof: `go test ./internal/usagelog/ ./internal/console/ && go test -race ./internal/usagelog/ && (cd internal/console/ui && bun install --frozen-lockfile && bun run build) && ! grep -q 'react-separator\|react-tabs' internal/console/ui/package.json internal/console/ui/bun.lock && ! grep -n 'dropped\|s\.mu' internal/usagelog/usagelog.go`
+- Touches: `internal/usagelog/usagelog.go`, `internal/console/ui/package.json`, `internal/console/ui/bun.lock`, `internal/console/ui/src/lib/types.ts`, `internal/console/static/` (build)
+- Depends on: A32 (hindari konflik build static). Size: S.
+
+### A34: Docs sinkron dengan kode + tick todo v9 (docs drift v8/v9)
+
+- Does: perbarui `docs/architecture/ui-system.md` (hapus klaim gap token `--opacity-muted/--opacity-disabled/--font-weight-*/fontFeature-numeric/--ease-linear/--text-body--letter-spacing` yang sudah ada di `globals.css`; perbaiki jumlah var `@theme` ke angka nyata; ganti `usagelog.Summary(ctx, from)` → `usagelog.SummaryWindow(ctx, from, to)`; ganti baris "Models table ... no backend implementation yet" menjadi implemented X1–X8), `docs/architecture/contracts.md` (O4 Failures: buang simbol `ErrQueueFull` yang sudah dihapus A16, jelaskan fallback sinkron saat antrean penuh), `docs/architecture/decisions/ADR-5-...md` (hapus `ErrQueueFull` dari checklist), `ADR-11-...md` (anotasi `Summary(ctx, from)` dihapus A16; hanya `SummaryWindow`), `.verify/features/f6-dashboard.md` (rujuk `SummaryWindow`); tick `tasks/todo.md` v9.
+- Done when: `grep -rn 'ErrQueueFull\|usagelog\.Summary\b\|98 vars\|no backend implementation yet\|belum didefinisikan\|belum ada di'` di `docs/` dan `.verify/features/` = 0; `./scripts/contract-check.sh`, `./scripts/arch-check.sh`, `./scripts/data-check.sh`, `./scripts/ui-parity-check.sh` exit 0; semua kotak v9 di `tasks/todo.md` `[x]`.
+- Proof: `! grep -rn 'ErrQueueFull\|usagelog\.Summary\b\|98 vars\|no backend implementation yet\|belum didefinisikan\|belum ada di' docs/ .verify/features/ && ./scripts/contract-check.sh && ./scripts/arch-check.sh && ./scripts/data-check.sh && ./scripts/ui-parity-check.sh`
+- Touches: `docs/architecture/ui-system.md`, `docs/architecture/contracts.md`, `docs/architecture/decisions/ADR-5-async-request-log-1-day-retention.md`, `docs/architecture/decisions/ADR-11-log-enrichment-dashboard-logs.md`, `.verify/features/f6-dashboard.md`, `tasks/todo.md`
+- Depends on: A33 (dan semua unit sebelumnya). Size: M.
+
+**Checkpoint CP-V9-4 (final)** — setelah A34: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh` + `go test -race ./...`; update `tasks/todo.md`.
+
+| Unit | Size | Depends on | Proof |
+|---|---|---|---|
+| A23 shared native table markup | M | none | `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(grep -rn '<table' internal/console/ui/src/pages/*.tsx | wc -l)" -eq 0` |
+| A24 shared grid header + TableCard | M | A23 | `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(grep -rn 'bg-\[var(--color-muted)\] px-4' internal/console/ui/src/pages/*.tsx | wc -l)" -eq 0` |
+| A25 RuleDialog banner InlineError | XS | A24 | `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(grep -c 'bg-\[var(--color-destructive-muted)\]' internal/console/ui/src/pages/dialogs/RuleDialog.tsx)" -eq 0` |
+| A26 snapshot COW tanpa salin | M | none | `go test ./internal/registry/ ./internal/proxy/ ./internal/console/ && go test -race ./internal/registry/ && ! grep -n 'out := make(\[\]Connection\|out := make(\[\]RoutingRule' internal/registry/registry.go internal/registry/routing.go` |
+| A27 literal timestamp → FormatTS | XS | none | `go test ./internal/platform/ ./internal/usagelog/ && test "$(grep -rn '"2006-01-02T15:04:05.000Z"' internal pkg cmd --include='*.go' | grep -v _test | wc -l)" -eq 1` |
+| A28 notFound helper 404 | S | none | `go test ./internal/console/ ./test/e2e/ && test "$(grep -rn 'resource admin tidak dikenal' internal/console/*.go | grep -v _test | wc -l)" -eq 1` |
+| A29 decode body helper 400 | S | A28 | `go test ./internal/console/ ./test/e2e/ && test "$(grep -rn 'body bukan JSON' internal/console/*.go | grep -v _test | wc -l)" -eq 1` |
+| A30 parseID helper + pesan model_id | S | A29 | `go test ./internal/console/ ./test/e2e/ && test "$(grep -rn 'strconv.ParseInt' internal/console/handlers.go internal/console/virtual_keys.go | wc -l)" -eq 0` |
+| A31 updateConnection satu jalur | S | none | `go test ./internal/registry/ && test "$(sed -n '/^func (s \*Store) updateConnection/,/^}/p' internal/registry/registry.go | grep -c 'UPDATE connections')" -le 2` |
+| A32 pecah Providers jadi section | M | A24 | `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(wc -l < internal/console/ui/src/pages/Providers.tsx)" -le 700` |
+| A33 sisa dead code + deps + tipe | S | A32 | `go test ./internal/usagelog/ ./internal/console/ && go test -race ./internal/usagelog/ && (cd internal/console/ui && bun install --frozen-lockfile && bun run build)` |
+| A34 docs sync + tick todo | M | A33 | `! grep -rn 'ErrQueueFull\|usagelog\.Summary\b\|98 vars\|no backend implementation yet\|belum didefinisikan\|belum ada di' docs/ .verify/features/ && ./scripts/contract-check.sh && ./scripts/arch-check.sh && ./scripts/data-check.sh && ./scripts/ui-parity-check.sh` |

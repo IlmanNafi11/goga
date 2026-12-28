@@ -140,3 +140,24 @@ Checklist dari `plan.md §Routing v8`. Unit maju hanya bila proof command exit 0
 - [x] **CP-A2** — `make verify && ./scripts/verify.sh` (setelah A14)
 - [x] **CP-A3** — `(cd internal/console/ui && bun run build) && make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` (setelah A21)
 - [x] **CP-A4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...`
+
+## v9 — Penutupan sisa temuan audit v8 (2026-12-28) ([plan.md §Routing v9](plan.md))
+
+Checklist dari `plan.md §Routing v9` (audit-verify atas laporan audit codebase 2026-12-27). Unit maju hanya bila proof command exit 0; satu unit = satu commit.
+
+- [ ] A23 — UI: markup `<table>` native memakai komponen bersama `table.tsx` (temuan 4.11 bagian 1) (M, none)
+- [ ] A24 — UI: header grid `role="table"` + wrapper `TableCard` bersama (temuan 4.11 bagian 2) (M, A23)
+- [ ] A25 — UI: banner error RuleDialog memakai `InlineError` (sisa temuan 4.2) (XS, A24)
+- [ ] A26 — Registry: snapshot immutable tanpa salin per panggilan (sisa temuan 3.6) (M, none)
+- [ ] A27 — Platform/UsageLog: literal layout timestamp tersisa pakai `platform.FormatTS` (sisa temuan 4.7) (XS, none)
+- [ ] A28 — Console: helper `notFound` menggantikan 16 respons 404 berulang (temuan 5.2 bagian 1) (S, none)
+- [ ] A29 — Console: helper decode body menggantikan 10 penanganan body invalid (temuan 5.2 bagian 2) (S, A28)
+- [ ] A30 — Console: helper parse ID untuk sisa 9 `strconv.ParseInt` + pesan `model_id` (temuan 5.2 bagian 3) (S, A29)
+- [ ] A31 — Registry: `updateConnection` satu jalur UPDATE dinamis (sisa temuan 5.1) (S, none)
+- [ ] A32 — UI: pecah `Providers.tsx` jadi section ≤700 baris (sisa temuan 5.3) (M, A24)
+- [ ] A33 — Sisa dead code: field `dropped`/`mu`, dependency npm tak terpakai, drift tipe `ProviderView` (sisa temuan 6/A16/A17) (S, A32)
+- [ ] A34 — Docs sinkron dengan kode + tick todo v9 (M, A33)
+- [ ] **CP-V9-1** — `make verify` + `go test -race ./...` (setelah A25)
+- [ ] **CP-V9-2** — `make verify && ./scripts/verify.sh` (setelah A27)
+- [ ] **CP-V9-3** — `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` (setelah A30)
+- [ ] **CP-V9-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...` (setelah A34)
