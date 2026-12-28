@@ -330,7 +330,7 @@ func nullStr(v string) any {
 // returns how many rows it removed. It never deletes a row younger than the
 // window (cutoff computed from one clock read).
 func (s *Store) PurgeOnce(ctx context.Context) (int64, error) {
-	cutoff := time.Now().UTC().Add(-s.cfg.Retention).Format("2006-01-02T15:04:05.000Z")
+	cutoff := platform.FormatTS(time.Now().Add(-s.cfg.Retention))
 	var total int64
 	for {
 		res, err := s.db.ExecContext(ctx, `

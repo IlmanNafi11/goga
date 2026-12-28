@@ -221,7 +221,7 @@ func (d *DB) migrate() error {
 func (d *DB) recordVersion(version int, name string) error {
 	if _, err := d.Exec(
 		`INSERT INTO schema_migrations(version, name, applied_at) SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = ?)`,
-		version, name, time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), version,
+		version, name, FormatTS(time.Now()), version,
 	); err != nil {
 		return fmt.Errorf("platform: record schema v%d: %w", version, err)
 	}
