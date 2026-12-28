@@ -48,7 +48,6 @@ Defined once in `internal/console/ui/src/styles/globals.css` under `@theme` and 
 | Dialog | `src/components/ui/dialog.tsx` | `@radix-ui/react-dialog` | Create/Edit dialogs, Logs detail sheet |
 | AlertDialog | `src/components/ui/alert-dialog.tsx` | `@radix-ui/react-alert-dialog` | destructive confirms |
 | DropdownMenu | `src/components/ui/dropdown-menu.tsx` | `@radix-ui/react-dropdown-menu` | theme menu, account menu, row actions |
-| TooltipProvider | `src/components/ui/tooltip.tsx` | `@radix-ui/react-tooltip` | app root (`App.tsx`); no Tooltip consumers currently |
 | Popover | `src/components/ui/popover.tsx` | `@radix-ui/react-popover` | filter popovers |
 | Command | `src/components/ui/command.tsx` | `cmdk` | comboboxes (W10) |
 | Combobox | `src/components/ui/combobox.tsx` | Popover + Command | provider/model pickers (Routing rules, Virtual keys) |

@@ -1,6 +1,5 @@
 import * as React from "react"
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router-dom"
-import { TooltipProvider } from "@/components/ui/tooltip"
 import { Toaster } from "@/components/ui/sonner"
 import { ThemeProvider } from "@/lib/theme"
 import { AuthProvider, useAuth } from "@/lib/auth"
@@ -35,30 +34,28 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
 export function App() {
   return (
     <ThemeProvider>
-      <TooltipProvider>
-        <BrowserRouter basename="/admin">
-          <AuthProvider>
-            <Routes>
-              <Route path="/login" element={<SignIn />} />
-              <Route
-                element={
-                  <RequireAuth>
-                    <AppShell />
-                  </RequireAuth>
-                }
-              >
-                <Route path="/" element={<Dashboard />} />
-                <Route path="/providers" element={<Providers />} />
-                <Route path="/routing-rules" element={<RoutingRules />} />
-                <Route path="/virtual-keys" element={<VirtualKeys />} />
-                <Route path="/logs" element={<Logs />} />
-                <Route path="*" element={<NotFound />} />
-              </Route>
-            </Routes>
-            <Toaster />
-          </AuthProvider>
-        </BrowserRouter>
-      </TooltipProvider>
+      <BrowserRouter basename="/admin">
+        <AuthProvider>
+          <Routes>
+            <Route path="/login" element={<SignIn />} />
+            <Route
+              element={
+                <RequireAuth>
+                  <AppShell />
+                </RequireAuth>
+              }
+            >
+              <Route path="/" element={<Dashboard />} />
+              <Route path="/providers" element={<Providers />} />
+              <Route path="/routing-rules" element={<RoutingRules />} />
+              <Route path="/virtual-keys" element={<VirtualKeys />} />
+              <Route path="/logs" element={<Logs />} />
+              <Route path="*" element={<NotFound />} />
+            </Route>
+          </Routes>
+          <Toaster />
+        </AuthProvider>
+      </BrowserRouter>
     </ThemeProvider>
   )
 }
