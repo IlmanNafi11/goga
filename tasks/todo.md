@@ -150,7 +150,7 @@ Checklist dari `plan.md §Routing v9` (audit-verify atas laporan audit codebase 
 - [x] A25 — UI: banner error RuleDialog memakai `InlineError` (sisa temuan 4.2) (XS, A24)
 - [x] A26 — Registry: snapshot immutable tanpa salin per panggilan (sisa temuan 3.6) (M, none)
 - [x] A27 — Platform/UsageLog: literal layout timestamp tersisa pakai `platform.FormatTS` (sisa temuan 4.7) (XS, none)
-- [ ] A28 — Console: helper `notFound` menggantikan 16 respons 404 berulang (temuan 5.2 bagian 1) (S, none)
+- [x] A28 — Console: helper `notFound` menggantikan 16 respons 404 berulang (temuan 5.2 bagian 1) (S, none)
 - [ ] A29 — Console: helper decode body menggantikan 10 penanganan body invalid (temuan 5.2 bagian 2) (S, A28)
 - [ ] A30 — Console: helper parse ID untuk sisa 9 `strconv.ParseInt` + pesan `model_id` (temuan 5.2 bagian 3) (S, A29)
 - [ ] A31 — Registry: `updateConnection` satu jalur UPDATE dinamis (sisa temuan 5.1) (S, none)

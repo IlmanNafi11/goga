@@ -112,7 +112,7 @@ func (k *Console) Handler() fiber.Handler {
 		case path == "/dashboard" && c.Method() == fiber.MethodGet:
 			return k.handleDashboard(c)
 		default:
-			return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+			return k.notFound(c)
 		}
 	}
 }

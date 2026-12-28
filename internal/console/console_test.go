@@ -112,6 +112,17 @@ func errorCode(t *testing.T, v map[string]any) string {
 	return code
 }
 
+// errorMessage returns the human message of the error envelope.
+func errorMessage(t *testing.T, v map[string]any) string {
+	t.Helper()
+	body, ok := v["error"].(map[string]any)
+	if !ok {
+		t.Fatalf("no error envelope: %v", v)
+	}
+	msg, _ := body["message"].(string)
+	return msg
+}
+
 func (e *env) mkUser(email string) access.User {
 	e.t.Helper()
 	u, err := e.access.CreateUser(context.Background(), email, "")
@@ -918,5 +929,18 @@ func TestParsePageQuery(t *testing.T) {
 			t.Errorf("parsePageQuery(%q) = (%d, %d, %q), want (%d, %d, %q)",
 				tc.query, gotPage, gotSize, gotMsg, tc.page, tc.size, tc.msg)
 		}
+	}
+}
+
+// The notFound helper carries the single 404 message for every unknown admin
+// resource (A28, audit 5.2).
+func TestNotFoundHelper(t *testing.T) {
+	e := newEnv(t)
+	resp, v := e.do(http.MethodGet, "/admin/api/nope", "", "ok")
+	if resp.StatusCode != 404 || errorCode(t, v) != "not_found" {
+		t.Fatalf("= %d %v", resp.StatusCode, v)
+	}
+	if msg := errorMessage(t, v); msg != "resource admin tidak dikenal" {
+		t.Fatalf("message = %q, want %q", msg, "resource admin tidak dikenal")
 	}
 }

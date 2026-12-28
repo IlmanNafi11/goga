@@ -112,7 +112,7 @@ func (k *Console) handleUsers(c fiber.Ctx, rest string) error {
 		if len(parts) == 2 && parts[1] == "apikeys" && c.Method() == fiber.MethodGet {
 			return k.handleListAPIKeys(c, parts[0])
 		}
-		return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+		return k.notFound(c)
 	}
 }
 
@@ -165,7 +165,7 @@ func (k *Console) handleListAPIKeys(c fiber.Ctx, idStr string) error {
 func (k *Console) handleAPIKeys(c fiber.Ctx, rest string) error {
 	idStr := strings.Trim(rest, "/")
 	if idStr == "" || c.Method() != fiber.MethodDelete {
-		return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+		return k.notFound(c)
 	}
 	id, err := strconv.ParseInt(idStr, 10, 64)
 	if err != nil {
@@ -189,7 +189,7 @@ func (k *Console) handleProviders(c fiber.Ctx, rest string) error {
 			return k.fail(c, 422, openaiapi.CodeValidationFailed, "id provider tidak valid")
 		}
 		if c.Method() != fiber.MethodPost {
-			return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+			return k.notFound(c)
 		}
 		var body struct {
 			Model string `json:"model"`
@@ -214,7 +214,7 @@ func (k *Console) handleProviders(c fiber.Ctx, rest string) error {
 		if len(parts) == 3 {
 			modelIDStr = parts[2]
 		} else if len(parts) > 3 {
-			return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+			return k.notFound(c)
 		}
 		return k.handleProviderModels(c, id, modelIDStr)
 	}
@@ -256,7 +256,7 @@ func (k *Console) handleProviders(c fiber.Ctx, rest string) error {
 		}
 		return c.SendStatus(204)
 	}
-	return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+	return k.notFound(c)
 }
 
 // handleRoutingRules serves O19-O24: list/create, get/update/delete and the
@@ -294,13 +294,13 @@ func (k *Console) handleRoutingRules(c fiber.Ctx, rest string) error {
 			return c.JSON(view)
 
 		default:
-			return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+			return k.notFound(c)
 		}
 	}
 
 	parts := strings.Split(trimmed, "/")
 	if len(parts) > 2 {
-		return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+		return k.notFound(c)
 	}
 	ruleID, err := parseIDParam(parts[0], "routing rule")
 	if err != nil {
@@ -310,7 +310,7 @@ func (k *Console) handleRoutingRules(c fiber.Ctx, rest string) error {
 	// POST /routing-rules/{id}/probe (O24).
 	if len(parts) == 2 {
 		if parts[1] != "probe" || c.Method() != fiber.MethodPost {
-			return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+			return k.notFound(c)
 		}
 		res, err := k.deps.Registry.ProbeRule(c.Context(), ruleID)
 		if err != nil {
@@ -349,7 +349,7 @@ func (k *Console) handleRoutingRules(c fiber.Ctx, rest string) error {
 		return c.SendStatus(204)
 
 	default:
-		return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+		return k.notFound(c)
 	}
 }
 
@@ -419,7 +419,7 @@ func (k *Console) handleDashboard(c fiber.Ctx) error {
 // handleLogs is O8: filters + cursor pagination.
 func (k *Console) handleLogs(c fiber.Ctx) error {
 	if c.Method() != fiber.MethodGet {
-		return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+		return k.notFound(c)
 	}
 	f := usagelog.QueryFilter{
 		Model:       c.Query("model"),
@@ -505,7 +505,7 @@ func (k *Console) handleProviderModels(c fiber.Ctx, providerID int64, modelIDStr
 			return c.JSON(view)
 
 		default:
-			return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+			return k.notFound(c)
 		}
 	}
 
@@ -536,6 +536,6 @@ func (k *Console) handleProviderModels(c fiber.Ctx, providerID int64, modelIDStr
 		return c.SendStatus(204)
 
 	default:
-		return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+		return k.notFound(c)
 	}
 }

@@ -94,12 +94,12 @@ func (k *Console) handleVirtualKeys(c fiber.Ctx, rest string) error {
 		case fiber.MethodPost:
 			return k.createVirtualKey(c)
 		default:
-			return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+			return k.notFound(c)
 		}
 	}
 	parts := strings.Split(trimmed, "/")
 	if len(parts) != 1 {
-		return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+		return k.notFound(c)
 	}
 	id, err := parseIDParam(parts[0], "virtual key")
 	if err != nil {
@@ -120,7 +120,7 @@ func (k *Console) handleVirtualKeys(c fiber.Ctx, rest string) error {
 		}
 		return c.SendStatus(204)
 	default:
-		return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+		return k.notFound(c)
 	}
 }
 

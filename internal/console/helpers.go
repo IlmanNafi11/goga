@@ -9,6 +9,8 @@ import (
 	"strconv"
 
 	"github.com/gofiber/fiber/v3"
+
+	"goga/pkg/openaiapi"
 )
 
 // parsePageQuery reads page and page_size with defaults 1 and 10. An invalid
@@ -41,4 +43,9 @@ func parseIDParam(raw, label string) (int64, error) {
 		return 0, fmt.Errorf("id %s tidak valid", label)
 	}
 	return n, nil
+}
+
+// notFound answers 404 not_found for an unknown admin resource.
+func (k *Console) notFound(c fiber.Ctx) error {
+	return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
 }
