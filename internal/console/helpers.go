@@ -37,11 +37,6 @@ func parsePageQuery(c fiber.Ctx) (page, pageSize int, msg string) {
 	return page, pageSize, ""
 }
 
-// parseIDParam parses a URL path id segment as a positive integer.
-func parseIDParam(raw, label string) (int64, error) {
-	return parseID(raw, "id "+label+" tidak valid", false)
-}
-
 // parseID parses a path/query id with the handler's own message. Zero is
 // rejected unless allowZero is set (PUT /providers/0 means "create").
 func parseID(raw, msg string, allowZero bool) (int64, error) {
@@ -50,6 +45,16 @@ func parseID(raw, msg string, allowZero bool) (int64, error) {
 		return 0, errors.New(msg)
 	}
 	return n, nil
+}
+
+// parseIDOrFail parses a path/query id and, on failure, writes the shared 422
+// validation_failed answer. ok=false means the caller must return err.
+func (k *Console) parseIDOrFail(c fiber.Ctx, raw, msg string, allowZero bool) (int64, bool, error) {
+	id, err := parseID(raw, msg, allowZero)
+	if err != nil {
+		return 0, false, k.fail(c, 422, openaiapi.CodeValidationFailed, msg)
+	}
+	return id, true, nil
 }
 
 // notFound answers 404 not_found for an unknown admin resource.

@@ -117,9 +117,9 @@ func (k *Console) handleUsers(c fiber.Ctx, rest string) error {
 
 // handleIssueAPIKey is O5: plaintext returned once.
 func (k *Console) handleIssueAPIKey(c fiber.Ctx, idStr string) error {
-	userID, err := parseID(idStr, "user_id tidak valid", false)
-	if err != nil {
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
+	userID, ok, err := k.parseIDOrFail(c, idStr, "user_id tidak valid", false)
+	if !ok {
+		return err
 	}
 	var body struct {
 		ExpiresAt *string `json:"expires_at"`
@@ -149,9 +149,9 @@ func (k *Console) handleIssueAPIKey(c fiber.Ctx, idStr string) error {
 }
 
 func (k *Console) handleListAPIKeys(c fiber.Ctx, idStr string) error {
-	userID, err := parseID(idStr, "user_id tidak valid", false)
-	if err != nil {
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
+	userID, ok, err := k.parseIDOrFail(c, idStr, "user_id tidak valid", false)
+	if !ok {
+		return err
 	}
 	keys, err := k.deps.Access.ListAPIKeys(c.Context(), userID)
 	if err != nil {
@@ -166,9 +166,9 @@ func (k *Console) handleAPIKeys(c fiber.Ctx, rest string) error {
 	if idStr == "" || c.Method() != fiber.MethodDelete {
 		return k.notFound(c)
 	}
-	id, err := parseID(idStr, "id tidak valid", false)
-	if err != nil {
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
+	id, ok, err := k.parseIDOrFail(c, idStr, "id tidak valid", false)
+	if !ok {
+		return err
 	}
 	if err := k.deps.Access.RevokeAPIKey(c.Context(), id); err != nil {
 		return k.failAccess(c, err)
@@ -183,9 +183,9 @@ func (k *Console) handleProviders(c fiber.Ctx, rest string) error {
 	trimmed := strings.Trim(rest, "/")
 	// /providers/{id}/probe — O18.
 	if parts := strings.Split(trimmed, "/"); len(parts) == 2 && parts[1] == "probe" {
-		id, err := parseID(parts[0], "id provider tidak valid", false)
-		if err != nil {
-			return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
+		id, ok, err := k.parseIDOrFail(c, parts[0], "id provider tidak valid", false)
+		if !ok {
+			return err
 		}
 		if c.Method() != fiber.MethodPost {
 			return k.notFound(c)
@@ -204,9 +204,9 @@ func (k *Console) handleProviders(c fiber.Ctx, rest string) error {
 	}
 	// /providers/{id}/models[/{model_id}] — O14-O17.
 	if parts := strings.Split(trimmed, "/"); len(parts) >= 2 && parts[1] == "models" {
-		id, err := parseID(parts[0], "id provider tidak valid", false)
-		if err != nil {
-			return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
+		id, ok, err := k.parseIDOrFail(c, parts[0], "id provider tidak valid", false)
+		if !ok {
+			return err
 		}
 		var modelIDStr string
 		if len(parts) == 3 {
@@ -227,16 +227,16 @@ func (k *Console) handleProviders(c fiber.Ctx, rest string) error {
 		return k.putProvider(c, 0)
 	}
 	if c.Method() == fiber.MethodPut {
-		id, err := parseID(trimmed, "id provider tidak valid", true)
-		if err != nil {
-			return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
+		id, ok, err := k.parseIDOrFail(c, trimmed, "id provider tidak valid", true)
+		if !ok {
+			return err
 		}
 		return k.putProvider(c, id)
 	}
 	if c.Method() == fiber.MethodGet {
-		id, err := parseID(trimmed, "id provider tidak valid", false)
-		if err != nil {
-			return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
+		id, ok, err := k.parseIDOrFail(c, trimmed, "id provider tidak valid", false)
+		if !ok {
+			return err
 		}
 		p, err := k.deps.Registry.GetProvider(c.Context(), id)
 		if err != nil {
@@ -245,9 +245,9 @@ func (k *Console) handleProviders(c fiber.Ctx, rest string) error {
 		return c.JSON(p)
 	}
 	if trimmed != "" && c.Method() == fiber.MethodDelete {
-		id, err := parseID(trimmed, "id provider tidak valid", false)
-		if err != nil {
-			return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
+		id, ok, err := k.parseIDOrFail(c, trimmed, "id provider tidak valid", false)
+		if !ok {
+			return err
 		}
 		if err := k.deps.Registry.DeleteProvider(c.Context(), id); err != nil {
 			return k.failRegistry(c, err)
@@ -297,9 +297,9 @@ func (k *Console) handleRoutingRules(c fiber.Ctx, rest string) error {
 	if len(parts) > 2 {
 		return k.notFound(c)
 	}
-	ruleID, err := parseIDParam(parts[0], "routing rule")
-	if err != nil {
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
+	ruleID, ok, err := k.parseIDOrFail(c, parts[0], "id routing rule tidak valid", false)
+	if !ok {
+		return err
 	}
 
 	// POST /routing-rules/{id}/probe (O24).
@@ -424,9 +424,9 @@ func (k *Console) handleLogs(c fiber.Ctx) error {
 	}
 	parse := func(name string) (string, bool) { return c.Query(name), c.Query(name) != "" }
 	if v, ok := parse("user_id"); ok {
-		n, err := parseID(v, "user_id tidak valid", false)
-		if err != nil {
-			return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
+		n, ok, err := k.parseIDOrFail(c, v, "user_id tidak valid", false)
+		if !ok {
+			return err
 		}
 		f.UserID = n
 	}
@@ -499,9 +499,9 @@ func (k *Console) handleProviderModels(c fiber.Ctx, providerID int64, modelIDStr
 	}
 
 	// Item: PUT update (O16), DELETE (O17).
-	modelID, err := parseID(modelIDStr, "model_id tidak valid", false)
-	if err != nil {
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
+	modelID, ok, err := k.parseIDOrFail(c, modelIDStr, "model_id tidak valid", false)
+	if !ok {
+		return err
 	}
 	switch c.Method() {
 	case fiber.MethodPut:

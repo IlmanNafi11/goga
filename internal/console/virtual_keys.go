@@ -101,9 +101,9 @@ func (k *Console) handleVirtualKeys(c fiber.Ctx, rest string) error {
 	if len(parts) != 1 {
 		return k.notFound(c)
 	}
-	id, err := parseIDParam(parts[0], "virtual key")
-	if err != nil {
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error())
+	id, ok, err := k.parseIDOrFail(c, parts[0], "id virtual key tidak valid", false)
+	if !ok {
+		return err
 	}
 	switch c.Method() {
 	case fiber.MethodGet:

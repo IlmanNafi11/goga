@@ -992,7 +992,7 @@ func TestInvalidBodyMessages(t *testing.T) {
 // "create" (PUT /providers/0).
 func TestParseIDHelpers(t *testing.T) {
 	cases := []struct {
-		raw, msg string
+		raw, msg  string
 		allowZero bool
 		want      int64
 		wantErr   bool
@@ -1027,5 +1027,49 @@ func TestParseIDHelpers(t *testing.T) {
 		if err != nil || got != c.want {
 			t.Fatalf("parseID(%q,%q,%v) = %d, %v, want %d", c.raw, c.msg, c.allowZero, got, err, c.want)
 		}
+	}
+}
+
+// parseIDOrFail answers 422 validation_failed with the exact message on a bad
+// id, and returns ok=false so the caller stops (A38, audit 5.2).
+func TestParseIDOrFail(t *testing.T) {
+	e := newEnv(t)
+	k, err := Mount(Deps{Access: e.access, Registry: e.reg, UsageLog: e.logs, Session: e.sess, Secret: make([]byte, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The real handler path: GET /admin/api/providers/abc/models returns 422
+	// with the provider id message; /routing-rules/abc the routing rule one.
+	for _, tc := range []struct{ path, msg string }{
+		{"/admin/api/providers/abc/models", "id provider tidak valid"},
+		{"/admin/api/routing-rules/abc", "id routing rule tidak valid"},
+		{"/admin/api/virtual-keys/abc", "id virtual key tidak valid"},
+	} {
+		resp, v := e.do(http.MethodGet, tc.path, "", "ok")
+		if resp.StatusCode != 422 || errorCode(t, v) != "validation_failed" {
+			t.Fatalf("%s = %d %v, want 422 validation_failed", tc.path, resp.StatusCode, v)
+		}
+		if msg := errorMessage(t, v); msg != tc.msg {
+			t.Fatalf("%s message = %q, want %q", tc.path, msg, tc.msg)
+		}
+	}
+
+	// And the helper itself returns the id when parsing succeeds.
+	called := false
+	e.app.Get("/test/:raw", func(c fiber.Ctx) error {
+		called = true
+		id, ok, ferr := k.parseIDOrFail(c, c.Params("raw"), "user_id tidak valid", false)
+		if !ok {
+			return ferr
+		}
+		return c.JSON(fiber.Map{"id": id})
+	})
+	resp, v := e.do(http.MethodGet, "/test/12", "", "")
+	if !called || resp.StatusCode != 200 || v["id"] != float64(12) {
+		t.Fatalf("valid id = %d %v (called=%v), want 200 id 12", resp.StatusCode, v, called)
+	}
+	resp, v = e.do(http.MethodGet, "/test/0", "", "")
+	if resp.StatusCode != 422 || errorMessage(t, v) != "user_id tidak valid" {
+		t.Fatalf("zero id = %d %v, want 422 user_id tidak valid", resp.StatusCode, v)
 	}
 }
