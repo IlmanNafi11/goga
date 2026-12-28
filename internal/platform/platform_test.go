@@ -621,3 +621,42 @@ func TestFormatParseTSRoundTrip(t *testing.T) {
 		t.Fatal("ParseTS(garbage) = nil error, want error")
 	}
 }
+
+// Relative paths (including ones with a space) must produce a DSN that
+// modernc.org/sqlite accepts, and the pragmas must still be applied.
+func TestOpenRelativePath(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.MkdirAll("./sub", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll("dir with space", 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"goga.db", "goga.db"},
+		{"./sub/x.db", filepath.Join("sub", "x.db")},
+		{"dir with space/y.db", filepath.Join("dir with space", "y.db")},
+	} {
+		db, err := Open(Config{Path: tc.path})
+		if err != nil {
+			t.Fatalf("Open(%q): %v", tc.path, err)
+		}
+		var fk int
+		if err := db.QueryRow(`PRAGMA foreign_keys`).Scan(&fk); err != nil {
+			db.Close()
+			t.Fatalf("%s: pragma foreign_keys: %v", tc.path, err)
+		}
+		if fk != 1 {
+			db.Close()
+			t.Fatalf("%s: foreign_keys = %d, want 1", tc.path, fk)
+		}
+		db.Close()
+		if _, err := os.Stat(tc.want); err != nil {
+			t.Fatalf("%s: file not created at %s: %v", tc.path, tc.want, err)
+		}
+	}
+}

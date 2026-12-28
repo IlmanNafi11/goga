@@ -136,7 +136,7 @@ func Open(cfg Config) (*DB, error) {
 // applies the pragmas on open, not just the one prepare() ran on. The path
 // is encoded as a file: URI so relative and spaced paths stay intact.
 func sqliteDSN(path string) string {
-	u := url.URL{Scheme: "file", Path: path}
+	u := url.URL{Scheme: "file", Path: path, OmitHost: true}
 	q := url.Values{}
 	for _, p := range []string{
 		"busy_timeout(5000)",

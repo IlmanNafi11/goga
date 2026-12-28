@@ -1413,3 +1413,22 @@ func TestLogEnrichmentDashboardSummary(t *testing.T) {
 		t.Fatalf("O32 without session = %d, want 401", resp.StatusCode)
 	}
 }
+
+// A relative GOGA_DB (the README default "goga.db") must start the binary.
+func TestRelativeDBPathStartup(t *testing.T) {
+	t.Chdir(t.TempDir())
+	g := newGoogleStub(t)
+	inst := start(t, "goga.db", g)
+
+	resp, err := http.Get(inst.url("/healthz"))
+	if err != nil {
+		t.Fatalf("healthz: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("healthz = %d, want 200", resp.StatusCode)
+	}
+	if _, err := os.Stat("goga.db"); err != nil {
+		t.Fatalf("goga.db not created in cwd: %v", err)
+	}
+}
