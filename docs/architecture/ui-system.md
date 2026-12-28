@@ -15,7 +15,7 @@ Decision record: [ADR-7](decisions/ADR-7-google-signin-only.md) (Google-only adm
 
 ## Design tokens (light + dark)
 
-Defined once in `internal/console/ui/src/styles/globals.css` under `@theme` and `.dark`, sourced from `docs/design/tokens.json`. The colour, space, radius, elevation, density, breakpoint, container, typography and motion values already match `tokens.json` exactly (checked by `scripts/ui-parity-check.sh`); the rows marked **gap** are values present in `tokens.json` and Straye that `globals.css` does not define yet:
+Defined once in `internal/console/ui/src/styles/globals.css` under `@theme` and `.dark`, sourced from `docs/design/tokens.json`. The colour, space, radius, elevation, density, breakpoint, container, typography and motion values all match `tokens.json` exactly (checked by `scripts/ui-parity-check.sh`):
 
 | Token group | CSS variables | Values |
 |---|---|---|
@@ -56,7 +56,9 @@ Defined once in `internal/console/ui/src/styles/globals.css` under `@theme` and 
 | Pagination | `src/components/ui/pagination.tsx` | Select + Button | all tables |
 | StatCard | `src/components/ui/stat-card.tsx` | — | Dashboard stat cards (ADR-11) |
 | StatusBadge | `src/components/ui/status-badge.tsx` | Badge | Logs/Dashboard status (ADR-11) |
-| EmptyState | `src/components/ui/empty-state.tsx` | — | empty lists (ADR-11) |
+| EmptyState | `src/components/ui/empty-state.tsx` | — | empty lists (ADR-11, A37) |
+| ErrorState | `src/components/ui/error-state.tsx` | — | load-failure cards with Retry (A37) |
+| Table | `src/components/ui/table.tsx` | native table + Card/Head/TH/GridTableHeader | Providers, Routing rules, Dashboard, Logs, Virtual keys (A23/A24) |
 | ScopeChecklist | `src/components/ui/scope-checklist.tsx` | Checkbox | Virtual keys scope (ADR-10) |
 | RateLimitRow | `src/components/ui/rate-limit-row.tsx` | Input + Select | Virtual keys limits (ADR-10) |
 

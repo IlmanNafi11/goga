@@ -173,8 +173,9 @@ Checklist dari `plan.md §Routing v10`. Unit maju hanya bila proof command exit 
 - [x] A39 — UI: pecah `DetailSheet` dari `Logs.tsx` agar ≤700 baris (sisa P5 / R9) (S, A37)
 - [x] A40 — Published language: hapus `openaiapi.Choice/Completion/Chunk` yang tidak dipakai produksi (temuan 6 / P1) (XS, none)
 - [x] A41 — UI: hapus `TooltipProvider` dan dependency `@radix-ui/react-tooltip` (temuan 6 / P2) (S, A37)
-- [ ] A42 — Docs: perbaiki drift `ui-system.md` dan koreksi plan A33 (R5, R9) (S, A37, A39, A40, A41)
+- [x] A42 — Docs: perbaiki drift `ui-system.md` dan koreksi plan A33 (R5, R9) (S, A37, A39, A40, A41)
+- Keputusan owner (A42): penomoran 4.12 mengikuti laporan audit final (`queryWindow`, sudah ditutup A20); butir "pesan error ID/EN campur" dari versi awal laporan tidak dijadikan unit v10.
 - [x] **CP-V10-1** — `make verify && go test -race ./...` (setelah A36)
 - [x] **CP-V10-2** — `make verify && ./scripts/verify.sh && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI` (setelah A38)
 - [x] **CP-V10-3** — `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` (setelah A40)
-- [ ] **CP-V10-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...` (setelah A42)
+- [x] **CP-V10-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...` (setelah A42)
