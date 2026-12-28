@@ -63,7 +63,7 @@ Checklist dari [plan.md §Routing v4](plan.md) dan ADR-8. Unit maju hanya bila p
 ^- [x] X6 — UI Providers models table + Probe toast + phone layout (L, X4 X5)
 ^- [x] X7 — UI System parity sisanya (sidebar, bottom nav labels, dll) (M, X1)
 ^- [x] X8 — e2e + harness + docs final (M, X4 X6 X7)
-^- [ ] **CP-X** — final gate: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`
+^- [x] **CP-X** — final gate: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`
 
 ## v5 — Routing rules: halaman lengkap + domain backend ([plan.md §Routing v5](plan.md))
 
