@@ -182,7 +182,7 @@ Checklist dari `plan.md §Routing v10`. Unit maju hanya bila proof command exit 
 
 ## v11 — Perbaikan temuan issue: layout console + Refresh models provider (2026-12-28) ([plan.md §Routing v11](plan.md))
 
-Checklist dari `plan.md §Routing v11`. Unit maju hanya bila proof command exit 0; satu unit = satu commit. Menutup 3 temuan issue (I1 konten center, I2 sub sidebar terdorong, I3 Refresh models disabled) + menutup harness gap I4. Menunggu persetujuan owner atas asumsi P1–P6 di plan.
+Checklist dari `plan.md §Routing v11`. Unit maju hanya bila proof command exit 0; satu unit = satu commit. Menutup 3 temuan issue (I1 konten center, I2 sub sidebar terdorong, I3 Refresh models disabled) + menutup harness gap I4. Keputusan owner 2026-12-28 (P1): refresh = sinkronisasi penuh — provider sumber kebenaran (tambah model baru, hapus yang tidak tersedia lagi, context/biaya manual baris yang tetap ada tidak disentuh). Sisanya menunggu persetujuan atas asumsi P2–P6 di plan.
 
 - [ ] R11-0 — Harness layout browser (playwright-core + Chromium sistem; mode ketat exit 1 saat layout salah) (S, none)
 - [ ] R11-1 — ADR-12 (model discovery) + contracts O34 + architecture/fitness index (M, none)
