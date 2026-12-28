@@ -1,6 +1,6 @@
 # 6. Admin identity: local password auth with seeded admin; users carry no IdP identity; no bootstrap route
 
-- Status: accepted
+- Status: superseded by ADR-7
 - Date: 2026-12-21
 - Deciders: pemilik repo (solo)
 - Related: [constraints.md](../../constraints.md), [domain.md](../../domain.md), [contracts.md](../../contracts.md), [data.md](../../data.md), [ADR-2](ADR-2-local-apikey-auth-auth0-admin-only.md), [ADR-4](ADR-4-additive-contract-evolution.md)

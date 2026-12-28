@@ -238,3 +238,1049 @@ Turunan: [contracts.md](../docs/architecture/contracts.md) O9–O11 + sesi cooki
 | V3 console auth API | L | V2 | `go test ./internal/console/` |
 | V4 UI multi-page | L | V3 | `go test ./internal/console/ -run UI` |
 | V5 e2e + runbook | M | V4 | `go test ./test/e2e/` |
+
+## Routing v3 (2026-12-26) — Direct Google sign-in + UI System dari Straye
+
+Restated request: admin console Goga berhenti memakai email + password dan hanya menerima **Google sign-in langsung (direct Google OAuth/OIDC)** sesuai keputusan pemilik 2026-12-26 ("direct google auth"); UI console dibangun ulang mengikuti design system Goga yang sudah digambar di Straye (shadcn/ui, light/dark/system, desktop + mobile, tabel ber-pagination, komponen reusable), dan didahului dokumen arsitektur desain sebelum kode apa pun ditulis.
+
+Routed skill: `arch-record-decision` (ADR-7 mengubah model identitas admin dari ADR-6) + propagasi `arch-choose-technology` (technology.md: direct Google OIDC vs Auth0 broker vs Firebase), `arch-design-interfaces` (contracts.md O9/O10 baru), `arch-design-data` (data.md + schema v3), `arch-design-module-boundaries` (building-blocks.md), `arch-model-domain` (domain.md), `arch-define-fitness-functions` (fitness.md), `arch-diagram-system` + `arch-diagram-flow` (docs/architecture/diagrams/). Sumber UI: `/data/home/projects/design/goga/docs/design/` (brief, tokens, components, specs, Straye file `m974yrdhjpw4wh9maryfngv6cx8mr7na`). Rincian routing + asumsi A1–A5: `docs/architecture/plan.md` §Routing v3.
+
+Urutan dependensi:
+
+```mermaid
+flowchart TD
+  W1[W1 ADR-7] --> W2[W2 technology.md]
+  W1 --> W3[W3 schema v3]
+  W1 --> W4[W4 access google_sub]
+  W3 --> W4
+  W4 --> W5[W5 Google OAuth start/callback]
+  W5 --> W6[W6 console API + env]
+  W6 --> W7[W7 UI build pipeline + shadcn shell]
+  W7 --> W8[W8 Sign in + Dashboard UI]
+  W8 --> W9[W9 Providers + Logs UI]
+  W9 --> W10[W10 UI contracts gaps + tests + harness]
+  W2 --> W11[W11 contracts/domain/building-blocks/fitness/diagrams]
+  W6 --> W11
+  W10 --> W12[W12 e2e + runbook + gate]
+  W11 --> W12
+```
+
+### W1: ADR-7 — Google sign-in langsung (direct Google OAuth/OIDC)
+
+- Does: tulis `docs/architecture/decisions/ADR-7-google-signin-only.md`: Context (ADR-6 password primary; ADR-2's Auth0-for-console; owner request Google-only 2026-12-26), Options (A direct Google OAuth/OIDC dengan client Goga sendiri (`GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`/`GOOGLE_REDIRECT_URI`), B Auth0 generic OIDC broker Google, C Firebase Authentication, D tetap password + Google sekunder — ditolak), Decision (A + allowlist `admins` + cookie `goga_session` tetap milik Goga, Auth0 adapter dihapus total termasuk env `AUTH0_DOMAIN`/`AUTH0_AUDIENCE`), Consequences (harder: Goga memegang Google OAuth client secret, setup Google Cloud Console OAuth consent + redirect URI, verifikasi ID token ke JWKS Google; `GOGA_BOOTSTRAP_ADMIN` tetap jadi allowlist email; checks: contracts O9/O10, data-check, arch-check). ADR-6 diberi status `superseded by ADR-7` (jangan diedit isinya selain baris status), ADR-2 diberi catatan bahwa Auth0 tidak lagi di jalur admin dan adapter-nya dihapus.
+- Done when: ADR-7 ada dengan semua seksi, ≥3 opsi, tiap rejected punya alasan; `architecture.md` menautkan ADR-7 dengan nomor/title/status/date dan ADR-6 ber-status superseded.
+- Proof: `grep -c '^## Rejected options' docs/architecture/decisions/ADR-7-google-signin-only.md && grep -c 'ADR-7' docs/architecture/architecture.md`
+- Touches: `docs/architecture/decisions/ADR-7-google-signin-only.md`, `docs/architecture/decisions/ADR-6-admin-local-auth-no-bootstrap.md` (status line only), `docs/architecture/architecture.md`
+- Depends on: none. Size: S.
+
+### W2: technology.md — pilihan mekanisme Google sign-in
+
+- Does: tulis `docs/architecture/technology.md`: job statement (admin Goga login dengan akun Google, tanpa password, tetap single binary), kriteria berbobot dari `constraints.md`/`quality-attributes.md` (free tier, tanpa infra baru, maintainability solo, latency console, exit cost), kandidat **direct Google OIDC (boring option: pakai Google OAuth langsung, tanpa IdP tambahan)** / Auth0 broker / Firebase, skor dengan bukti, biaya 5 tahun, exit path. Decision = direct Google OIDC (owner 2026-12-26), taut ADR-7.
+- Done when: `technology.md` punya tabel skor ≥3 kandidat + boring option, total 5 tahun, exit path bulan + data; decision menaut ADR-7.
+- Proof: `test -f docs/architecture/technology.md && grep -c '^| ' docs/architecture/technology.md && grep -c 'ADR-7' docs/architecture/technology.md`
+- Touches: `docs/architecture/technology.md`
+- Depends on: W1. Size: S.
+
+### W3: Schema v3 dan rehearsal data
+
+- Does: ubah `docs/architecture/schema.sql` dan salin byte-identik ke `internal/platform/schema.sql`: tabel `admins` baru (`id`, `email` UNIQUE lower, `google_sub` TEXT UNIQUE NULL, `created_at`, `updated_at`) tanpa `password_hash` dan `must_change_password`; `data.md`: owner, shape, arti NULL (`google_sub` NULL = admin allowlisted tapi belum pernah login Google), invariants (`admins` = allowlist email + sub Google terikat; tidak ada password), migrasi v2→v3 (backup `.bak-3`, buat `admins_v3`, salin email + `auth0_sub` → `google_sub`, ganti nama; rollback restore `.bak-3`); update `scripts/data-check.sh` untuk skema v3 (negatif: duplikat email dan duplikat `google_sub` ditolak; assert kolom password tidak ada).
+- Done when: `docs/architecture/schema.sql` dan `internal/platform/schema.sql` byte-identik; data-check exit 0 pada skema v3; data.md memuat tabel migrasi dengan verifikasi + rollback per baris.
+- Proof: `cmp -s docs/architecture/schema.sql internal/platform/schema.sql && echo identical && ./scripts/data-check.sh`
+- Touches: `docs/architecture/schema.sql`, `internal/platform/schema.sql`, `docs/architecture/data.md`, `scripts/data-check.sh`
+- Depends on: W1. Size: M.
+
+### W4: Access — allowlist admin Google
+
+- Does: di `internal/access/access.go`: ganti admin API menjadi `GetAdminByEmail`, `GetAdminByGoogleSub`, `BindGoogleSub(ctx, adminID, sub)` (idempoten, menolak bila sub sudah terikat ke admin lain); hapus `AuthenticateAdmin`, `SetPassword`, `LinkAuth0`, `MinPasswordLen`, `ErrInvalidCredentials`, `ErrWeakPassword` yang tidak dibutuhkan; `Admin` tanpa `PasswordHash`/`MustChangePassword`. `platform.SeedAdmin` tetap men-seed email (idempoten). Update test `internal/access/access_test.go` (tanpa test password; test `BindGoogleSub` idempoten dan konflik sub).
+- Done ketika: `go test ./internal/access/` hijau; grep tidak menemukan `bcrypt`/`password_hash`/`must_change_password` di `internal/access` dan `internal/platform` (selain komentar migrasi historis).
+- Proof: `go test ./internal/access/ && ! grep -rnE 'bcrypt|password_hash|AuthenticateAdmin' internal/access/*.go`
+- Touches: `internal/access/access.go`, `internal/access/access_test.go`, `internal/platform/platform.go`, `internal/platform/platform_test.go`
+- Depends on: W3. Size: M.
+
+### W5: Google OAuth — start dan callback
+
+- Does: di `internal/console/auth.go`: ganti `CookieSession` + `Auth0Session` bearer menjadi alur **direct Google OAuth 2.0 / OIDC** (Authorization Code + PKCE): `GET /admin/api/auth/google` membuat state+nonce+code_verifier, simpan state bertanda tangan/expiry 10 menit (cookie atau HMAC-signed state), redirect 302 ke `https://accounts.google.com/o/oauth2/v2/auth?client_id=<GOOGLE_CLIENT_ID>&redirect_uri=<GOOGLE_REDIRECT_URI>&response_type=code&scope=openid+email+profile&state=…&nonce=…&code_challenge=…&code_challenge_method=S256&prompt=select_account`; `GET /admin/api/auth/callback` menukar `code` di `https://oauth2.googleapis.com/token` (client_id + client_secret + code_verifier), verifikasi ID token RS256 terhadap JWKS `https://www.googleapis.com/oauth2/v3/certs` + `iss` (`https://accounts.google.com`/`accounts.google.com`), `aud` = `GOOGLE_CLIENT_ID`, `exp`, `nonce`, ambil `email` (harus `email_verified=true`) + `sub`, cek allowlist (`admins` by email), ikat `google_sub`, terbitkan cookie `goga_session` HMAC (format sama, TTL 12 jam) lalu redirect ke `/admin/`. State invalid/expired → 401 `oauth_state_invalid`; `error=access_denied` → 401 `oauth_denied`; email tidak di allowlist → 403 `forbidden_admin`.
+- Done when: test dengan server Google palsu lokal (`httptest` untuk authorize redirect, token exchange, JWKS) membuktikan alur penuh: start → callback valid → cookie sesi → `/admin/api/users` 200; sub/google_sub tersimpan; email tidak di allowlist 403; state salah 401; tanpa sesi 401 `unauthorized_admin`.
+- Proof: `go test ./internal/console/ -run 'Google|OAuth'`
+- Touches: `internal/console/auth.go`, `internal/console/auth_test.go`, `internal/console/console.go`, `internal/console/session.go`
+- Depends on: W4. Size: L.
+
+### W6: Console API dan env config dipangkas ke Google-only
+
+- Does: `cmd/goga/main.go` env: hapus `AUTH0_DOMAIN`/`AUTH0_AUDIENCE` (Auth0 dihapus total), tambah `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI` (opsional default `<GOGA_PUBLIC_URL>/admin/api/auth/callback`), hapus wiring password; `internal/console/auth.go`: hapus `Auth0Config`, `Auth0Session`, `NewAuth0Session`, `jwksCache` yang hanya milik Auth0 (JWKS Google dibuat baru), dan chain sesi dipangkas ke `CookieSession` saja; `internal/console/console.go`: hapus route `POST /admin/api/auth/login` dan `POST /admin/api/auth/password`, tambah `GET /admin/api/auth/google` dan `GET /admin/api/auth/callback`, pertahankan `POST /admin/api/auth/logout`, hapus gate `password_required`; `handlers.go`: hapus `handleLogin`/`handleSetPassword`; `pkg/openaiapi/errors.go`: tambah kode `oauth_state_invalid` dan `oauth_denied` (daftar tertutup + `Status`), hapus `invalid_credentials`/`password_required`/`weak_password` bila tidak dipakai; update `internal/console/console_test.go` (test login/password lama diganti test route yang dihapus 404/401 dan alur Google).
+- Done when: `go test ./internal/console/` dan `go vet ./...` hijau; tidak ada string `auth/password` atau `password_required` di kode produksi; `arch-check.sh` hijau.
+- Proof: `go test ./internal/console/ && ./scripts/arch-check.sh`
+- Touches: `cmd/goga/main.go`, `internal/console/console.go`, `internal/console/handlers.go`, `internal/console/console_test.go`, `pkg/openaiapi/errors.go`
+- Depends on: W5. Size: L.
+
+**Checkpoint CP-W1** — setelah W6: `make verify` (semua unit `go test ./...` hijau, 3 arch script hijau).
+
+### W7: Pipeline build UI + design tokens + shadcn shell
+
+- Does: buat UI React + Vite + Tailwind v4 + shadcn/ui di `internal/console/ui/` (source) dengan `go:embed` output ke `internal/console/static/` (atau folder embed baru); salin `tokens.json` dari `/data/home/projects/design/goga/docs/design/tokens.json` ke token CSS variabel light/dark; tambahkan `components.json` shadcn; pasang komponen dasar via shadcn (button, input, select, switch, badge, card, table, dialog, alert-dialog, dropdown-menu, sonner, skeleton, sidebar, pagination, tooltip, popover, command); implement shell (sidebar desktop 240px, icon rail 768–1023px, bottom nav <768px) dengan 5 destinasi tetap: Dashboard, Providers, Routing rules, Virtual keys, Logs; theme menu Light/Dark/System; account menu (email + Sign out). Update `internal/console/pages.go` untuk serve output. `ui_test.go` baru: page 200, tidak ada `auth0_sub`, tidak ada `sk-goga-`, static asset served, 404 traversal.
+- Done when: `go test ./internal/console/ -run UI` hijau; bundle build reproducible (`bun run build` atau `npm run build`); page memuat token `--color-primary`/`--color-background` dan nama 5 destinasi; `docs/architecture/ui-system.md` mendata mapping komponen shadcn yang dipakai.
+- Proof: `go test ./internal/console/ -run UI && (cd internal/console/ui && bun run build)`
+- Touches: `internal/console/ui/` (source + `components.json` + `package.json`), `internal/console/pages.go`, `internal/console/ui_test.go`, `docs/architecture/ui-system.md`
+- Depends on: W6. Size: L.
+
+### W8: Halaman Sign in (Google) + Dashboard (UI)
+
+- Does: halaman Sign in sesuai `specs/sign-in.md` (card 400px, mark OpenAI-style knot, `h1` "Sign in to Goga", tombol "Continue with Google" → `GET /admin/api/auth/google`, loading "Redirecting to Google…", error banner dari `?error=` mapping, `?reason=expired` info); halaman Dashboard sesuai `specs/dashboard.md` (4 stat card Total requests/Success rate/Avg latency/Total tokens + Recent Requests table dengan pagination). Karena backend dashboard metrics belum ada, UI memakai endpoint baru `GET /admin/api/dashboard` (tambahkan di `internal/console/handlers.go` + `usagelog` aggregate) atau state kosong `0`/`—` dengan banner "metrics endpoint pending" — catat pilihan di `ui-system.md`.
+- Done when: test UI memuat teks `Continue with Google`, tidak ada input email/password; route `/admin/api/auth/google` mengembalikan 302 ke `https://accounts.google.com/o/oauth2/v2/auth`; dashboard merender 4 kartu + tabel.
+- Proof: `go test ./internal/console/ -run 'UI|Google' && ./scripts/arch-check.sh`
+- Touches: `internal/console/ui/src/` (SignIn, Dashboard), `internal/console/handlers.go`
+- Depends on: W7. Size: L.
+
+### W9: Halaman Providers + Logs (UI)
+
+- Does: Providers sesuai `specs/providers.md` (sub-sidebar daftar provider + footer sticky "Add new provider", detail provider header dengan Enabled switch, configuration keys table, models table, dialog Create provider / Add key / Add model, Probe toast). Logs sesuai `specs/logs.md` (filter Status + Time range + Reset filters, tabel Time/Type/Model/Latency/Tokens/IP/Status, detail sheet, pagination). Endpoint Go yang belum ada (model list/cost/context, probe, metrics per model) ditambahkan atau ditandai gap di `ui-system.md` dan di-route sebagai ADR berikutnya.
+- Done ketika: `go test ./internal/console/ -run UI` hijau; UI memuat label `Providers`, `Add new provider`, `Refresh models`, `Add model`, `Probe`; Logs memuat `Status`, `Time range`, `Reset filters`; tidak ada hardcoded secret.
+- Proof: `go test ./internal/console/ -run UI && ./scripts/arch-check.sh`
+- Touches: `internal/console/ui/src/` (Providers, Logs), `internal/console/handlers.go`, `internal/registry/registry.go` (bila endpoint model/probe ditambah)
+- Depends on: W8. Size: L.
+
+### W10: Halaman Routing rules + Virtual keys (UI) dan gap kontrak
+
+- Does: buat state UI untuk Routing rules (`specs/routing-rules.md`) dan Virtual keys (`specs/virtual-keys.md`) — tabel + dialog create/edit sesuai spec. Backend domain untuk routing rules dan virtual keys scope/rate limit belum ada di Go; unit ini mendaftarkan gap di `ui-system.md` (tabel `routing_rules`, `virtual_keys`, scope, rate limit, allowed IPs — butuh ADR-8 + data schema) dan menampilkan empty state/halaman "coming from backend" bila endpoint belum ada, bukan data palsu.
+- Done when: `go test ./internal/console/ -run UI` hijau; `ui-system.md` memuat daftar gap backend dengan nama endpoint dan usulan ADR-8; tidak ada mock data hardcoded yang menyesatkan.
+- Proof: `go test ./internal/console/ -run UI && grep -c 'ADR-8' docs/architecture/ui-system.md`
+- Touches: `internal/console/ui/src/` (RoutingRules, VirtualKeys), `docs/architecture/ui-system.md`
+- Depends on: W9. Size: L.
+
+**Checkpoint CP-W2** — setelah W10: `make verify` + smoke UI nol horizontal scroll di 320/390px (build check).
+
+### W11: Propagasi dokumen arsitektur (contracts, domain, building-blocks, fitness, diagrams)
+
+- Does: perbarui `contracts.md` (seksi sesi admin Google-only; O9 `GET /admin/api/auth/google`; O10 `GET /admin/api/auth/callback`; hapus gate password; error codes baru; klasifikasi breaking di §Aturan perubahan), `domain.md` (term Admin/Google sign-in/Allowlist; hapus First login; boundary Admin Console; invariants `admins` tanpa password + allowlist + `google_sub`; context map Google OIDC), `building-blocks.md` (Admin Console allowed deps: Google OAuth + cookie; hapus Auth0), `fitness.md` (coverage + mekanisme check), `architecture.md` (index: ADR-7, technology.md, ui-system.md, diagrams, plan), dan dua diagram SVG baru di `docs/architecture/diagrams/` (flow-auth-google.svg, system-context.svg).
+- Done when: ketiga script fitness exit 0; `contract-check.sh` memvalidasi O9/O10 baru; architecture.md menaut semua file baru; diagram checkers pass.
+- Proof: `./scripts/arch-check.sh && ./scripts/contract-check.sh && ./scripts/data-check.sh && python3 /data/home/.agents/skills/arch-diagram-flow/references/check-flow.py docs/architecture/diagrams/flow-auth-google.svg && python3 /data/home/.agents/skills/arch-diagram-system/references/check-diagram.py docs/architecture/diagrams/system-context.svg`
+- Touches: `docs/architecture/contracts.md`, `docs/architecture/domain.md`, `docs/architecture/building-blocks.md`, `docs/architecture/fitness.md`, `docs/architecture/architecture.md`, `docs/architecture/diagrams/flow-auth-google.svg`, `docs/architecture/diagrams/system-context.svg`
+- Depends on: W2, W6. Size: L.
+
+### W12: e2e Google auth, harness, runbook, dan gate final
+
+- Does: update `test/e2e/e2e_test.go` (stub Google OAuth HTTP server lokal: authorize redirect, token exchange, JWKS `googleapis.com/oauth2/v3/certs`; test login → callback → console API → restart mempertahankan admin/google_sub), `.verify/lib.sh`/`drives/f1-admin-auth.sh`/`.verify/features/f1-admin-auth.md` (login via stub Google), `README.md` (env `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`/`GOOGLE_REDIRECT_URI`, alur login Google, seeding allowlist, hapus langkah password/first-login/Auth0), `Dockerfile` bila perlu; run semua check.
+- Done when: `go test ./test/e2e/` hijau; `.verify/smoke.sh` hijau (dengan stub Google); README tidak menyebut password/first-login; ketiga arch script + `go vet ./...` hijau.
+- Proof: `go test ./test/e2e/ && make verify`
+- Touches: `test/e2e/e2e_test.go`, `.verify/lib.sh`, `.verify/drives/f1-admin-auth.sh`, `.verify/features/f1-admin-auth.md`, `README.md`
+- Depends on: W11. Size: M.
+
+**Checkpoint CP-W3 (final)** — setelah W12: `make verify` + ketiga arch script + smoke; update `tasks/todo.md`.
+
+## Routing v4 (2026-12-26) — Providers page lengkap + UI System parity dengan Straye
+
+Restated request: halaman Providers console punya semua kemampuan desain Straye (provider sub-sidebar, configuration keys dengan Weight/Enabled/Action, manual model list dengan context/cost/cache + Probe, semua dialog) dan UI System console sama dengan design system Straye. Dirancang dulu lewat [ADR-8](../docs/architecture/decisions/ADR-8-provider-models-weight-probe.md) sebelum implementasi.
+
+Rincian lengkap + asumsi A1–A5: `docs/architecture/plan.md` §Routing v4.
+
+### X1: Tokens parity + komponen shell
+
+- Does: tambah `--opacity-muted` (70%), `--opacity-disabled` (55%), `--font-weight-regular/medium/semibold/bold` (400/500/600/700), `--ease-linear` (`linear`) di `internal/console/ui/src/styles/globals.css` `@theme`; perbaiki komponen shell agar sama dengan Straye (`ui-system.md` parity table): Switch size variant (36×20 desktop, 40×24 phone), Badge status, dsb.
+- Done when: `./scripts/ui-parity-check.sh` exit 0 (sebelumnya gagal karena 7 token hilang).
+- Proof: `./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/styles/globals.css`, `internal/console/ui/src/components/ui/*`
+- Depends on: none. Size: S.
+
+### X2: Registry `connections.weight` + weighted proxy selection
+
+- Does: `ConnectionInput`/`ConnectionView`/`Connection` mendapat `Weight int` (1..100, default 10); `SaveProvider` memvalidasi weight; O7 menerima `weight` opsional per connection; `internal/proxy` `failover.order` memilih connection enabled proporsional weight.
+- Done when: test registry menolak weight 0/101 dan menyimpan default 10; test proxy membuktikan distribusi ≈ weight (10:5 → 2:1); response provider memuat `weight`.
+- Proof: `go test ./internal/registry/ ./internal/proxy/`
+- Touches: `internal/registry/registry.go`, `internal/proxy/failover.go`, `internal/console/handlers.go`
+- Depends on: none (schema v4 sudah di platform). Size: M.
+
+### X3: Registry + console `provider_models` CRUD (O14–O17)
+
+- Does: tipe `ModelView`, `ListModels(ctx, providerID, page, pageSize)`, `AddModel`, `UpdateModel`, `DeleteModel`; handler O14–O17 di `internal/console/handlers.go`; validasi model 1..200 unik NOCASE per provider, context > 0, cost ≥ 0 maks 6 desimal (integer micro-USD di DB); `DeleteProvider` sudah CASCADE ke `provider_models`.
+- Done when: test registry/console membuktikan CRUD, pagination, validasi, 404 `not_found` untuk model yang bukan milik provider, 422 untuk cost negatif/desimal > 6, duplicate 409; response tidak pernah memuat secret.
+- Proof: `go test ./internal/registry/ ./internal/console/ -run 'Model'`
+- Touches: `internal/registry/registry.go`, `internal/console/handlers.go`, `internal/console/console_test.go`
+- Depends on: none (schema v4). Size: M.
+
+### X4: Registry + console Probe (O18)
+
+- Does: `ProbeModel(ctx, providerID, model)` di registry: satu attempt chat completion non-stream minimal ke `<base_url>/chat/completions` dengan connection enabled terpilih berbobot, timeout 30 s, ukur TTFT (byte pertama) + latency total, map status ke `openaiapi` code (`invalid_api_key` 401, `not_found` 404, `rate_limited` 429, `provider_unavailable` 5xx/timeout, `no_provider_configured` tanpa connection), tidak menulis `request_log`, tidak mengubah cooldown proxy; handler O18 `POST /admin/api/providers/{id}/probe`.
+- Done when: test dengan stub provider membuktikan sukses, 401, 404, 429, 5xx, timeout, tanpa connection enabled, model tidak ada di `provider_models`, secret tidak bocor di message, `request_log` tidak bertambah.
+- Proof: `go test ./internal/registry/ ./internal/console/ -run 'Probe'`
+- Touches: `internal/registry/registry.go`, `internal/registry/probe.go` (baru), `internal/console/handlers.go`, `internal/console/console_test.go`
+- Depends on: X2, X3. Size: M.
+
+### X5: UI Providers — sub-nav, header, dialogs key/provider
+
+- Does: `Providers.tsx` mengikuti parity table `ui-system.md`: sub-nav item 56px (frame 28×28 + dot 8px + host mono 11), count + filter > 12, footer `Add new provider`; header: badge Enabled (`success-muted`), meta `N configuration keys` / `N models`, Enabled switch tetap ada; Create provider dialog (judul `Add provider`, description baru), Edit provider; Add/Edit key dialog (`API key` reveal, `Weight` 1..100 default 10, `Enabled`), Delete key Alert Dialog; row action menu `Update` / `Delete`; all toasts/copy persis spec.
+- Done ketika: `bun run build` sukses, `go test ./internal/console/ -run UI` hijau.
+- Proof: `go test ./internal/console/ -run UI && (cd internal/console/ui && bun run build)`
+- Touches: `internal/console/ui/src/pages/Providers.tsx`, `internal/console/ui/src/lib/types.ts`, `internal/console/ui/src/lib/format.ts`
+- Depends on: X2, X3. Size: L.
+
+### X6: UI Providers — models table, model dialogs, Probe toast
+
+- Does: tabel Models dari O14 (kolom Model/Context/Input/Output/Cache read/Cache write/Probe/Update, pagination 48px); Add/Update/Delete model dialogs; tombol Probe → O18 dengan timeout client 30 s, loading state + toast loading setelah 600 ms, toast sukses/gagal sesuai copy spec; phone: provider chooser Select, stacked model cards; Refresh models tetap disabled coming-from-backend.
+- Done when: `ui_test.go` + `.verify/drives/f0-page.sh` mencakup label baru; `./scripts/verify.sh` hijau.
+- Proof: `go test ./internal/console/ -run UI && ./scripts/verify.sh`
+- Touches: `internal/console/ui/src/pages/Providers.tsx`, `internal/console/ui_test.go`, `.verify/drives/f0-page.sh`
+- Depends on: X4, X5. Size: L.
+
+### X7: UI System parity (sisa selisih vs Straye)
+
+- Does: terapkan parity table `ui-system.md` untuk hal di luar Providers: sidebar `WORKSPACE` label, `AI GATEWAY` wordmark, account row; phone bottom nav label `Rules`/`Keys`; ukuran Switch/table header/row; pagination dipakai di semua tabel; route `/providers/:id` (opsional A5).
+- Done when: `./scripts/ui-parity-check.sh` exit 0 dan `go test ./internal/console/ -run UI` hijau.
+- Proof: `./scripts/ui-parity-check.sh && go test ./internal/console/ -run UI`
+- Touches: `internal/console/ui/src/layouts/AppShell.tsx`, `internal/console/ui/src/components/ui/*`, `internal/console/ui/src/App.tsx`
+- Depends on: X1. Size: M.
+
+### X8: e2e + harness + docs final
+
+- Does: perluas `.verify/drives/f2-providers.sh` (weight, models CRUD, probe via `.verify/stub-provider.py`) + `.verify/features/f2-providers.md`; e2e test di `test/e2e/e2e_test.go`; update `ui-system.md` status implementasi; jalankan semua gate.
+- Done when: `make verify` dan `./scripts/verify.sh` hijau, hasil tercatat di commit message.
+- Proof: `make verify && ./scripts/verify.sh`
+- Touches: `.verify/drives/f2-providers.sh`, `.verify/features/f2-providers.md`, `test/e2e/e2e_test.go`, `docs/architecture/ui-system.md`
+- Depends on: X4, X6, X7. Size: M.
+
+**Checkpoint CP-X (final)** — setelah X8: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`; update `tasks/todo.md`.
+
+| Unit | Size | Depends on | Proof |
+|---|---|---|---|
+| X1 Tokens parity | S | none | `./scripts/ui-parity-check.sh` |
+| X2 Weight + weighted proxy | M | none | `go test ./internal/registry/ ./internal/proxy/` |
+| X3 provider_models CRUD | M | none | `go test ./internal/registry/ ./internal/console/ -run 'Model'` |
+| X4 Probe O18 | M | X2, X3 | `go test ./internal/registry/ ./internal/console/ -run 'Probe'` |
+| X5 UI Providers sub-nav/header/dialogs | L | X2, X3 | `go test ./internal/console/ -run UI` |
+| X6 UI Providers models + Probe | L | X4, X5 | `go test ./internal/console/ -run UI && ./scripts/verify.sh` |
+| X7 UI System parity | M | X1 | `./scripts/ui-parity-check.sh && go test ./internal/console/ -run UI` |
+| X8 e2e + harness + docs | M | X4, X6, X7 | `make verify && ./scripts/verify.sh` |
+
+| Unit | Size | Depends on | Proof |
+|---|---|---|---|
+| W1 ADR-7 | S | none | `grep -c '^## Rejected options' docs/architecture/decisions/ADR-7-google-signin-only.md && grep -c 'ADR-7' docs/architecture/architecture.md` |
+| W2 technology.md | S | W1 | `test -f docs/architecture/technology.md && grep -c 'ADR-7' docs/architecture/technology.md` |
+| W3 schema v3 | M | W1 | `cmp -s docs/architecture/schema.sql internal/platform/schema.sql && ./scripts/data-check.sh` |
+| W4 access google_sub | M | W3 | `go test ./internal/access/` |
+| W5 Google OAuth | L | W4 | `go test ./internal/console/ -run Google` |
+| W6 console API + env | L | W5 | `go test ./internal/console/ && ./scripts/arch-check.sh` |
+| W7 UI pipeline + shell | L | W6 | `go test ./internal/console/ -run UI` |
+| W8 Sign in + Dashboard | L | W7 | `go test ./internal/console/ -run UI` |
+| W9 Providers + Logs | L | W8 | `go test ./internal/console/ -run UI` |
+| W10 Routing rules + Virtual keys | L | W9 | `go test ./internal/console/ -run UI` |
+| W11 docs + diagrams | L | W2, W6 | `./scripts/arch-check.sh && ./scripts/contract-check.sh && ./scripts/data-check.sh` |
+| W12 e2e + harness + runbook | M | W11 | `go test ./test/e2e/ && make verify` |
+
+## Routing v5 (2026-12-27) — Routing rules: halaman lengkap + domain backend (ADR-9)
+
+Restated request: halaman Routing rules console punya semua kemampuan desain Straye (tabel rules ber-pagination, dialog create/edit target + fallback drag reorder, probe per target/fallback + chain probe, delete confirm) dan domain routing rules di backend Go (schema v5, CRUD admin O19–O24, resolusi rule identifier di proxy O1, `GET /v1/models` O25).
+
+Rincian lengkap + asumsi A1–A6: `docs/architecture/plan.md` §Routing v5. Keputusan: [ADR-9](../docs/architecture/decisions/ADR-9-routing-rules.md). UI blueprint: `docs/architecture/ui-system.md` §"Routing rules page — Straye parity & backend design".
+
+### Y1: Schema v5 + registry routing rules entity (O19–O23)
+
+- Does: migrasi v4→v5 di `internal/platform` (tabel `routing_rules`, `routing_rule_hops`, kolom `request_log.routing_rule_id`/`resolved_model`); di `internal/registry/routing.go`: `RoutingRule`, `RouteHop`, `RoutingRuleView`, `RoutingHopView`, `RoutingRulesPage`, `RoutingRuleInput`; `ValidateIdentifier` regex `^[a-z0-9][a-z0-9.-]{0,47}$`; `ListRules(ctx, page, pageSize)`, `GetRule(ctx, id)`, `CreateRule(ctx, in)`, `UpdateRule(ctx, id, in)` (full replace identifier + target + fallbacks), `DeleteRule(ctx, id)`, `RoutingSnapshot() ([]RoutingRule, uint64)`, `ListAvailableModels() ([]string, error)` (rule identifiers + provider_models model ids, sorted, deduped); `SaveProvider`/`DeleteProvider`/`AddModel`/`UpdateModel`/`DeleteModel` juga meng-invalidate snapshot routing. Validation: identifier format, unique NOCASE → ErrConflict; provider harus ada (ErrNotFound), model harus ada di `provider_models` provider itu (ErrValidation); fallback maks 9; simpan hops posisi 0..N dalam satu transaksi.
+- Done when: `go test ./internal/registry/ -run 'Routing'` hijau: create/get/list pagination/update/delete, duplikat identifier 409 `ErrConflict`, identifier invalid 422, provider tidak ada 404, model tidak ada 422, >9 fallback 422, hop tersimpan urut, delete rule cascade hops, delete provider tidak menghapus rule dan `RoutingSnapshot` tetap berisi rule dengan hop yatim (provider_missing), `ListAvailableModels` berisi identifier + model terdaftar unik terurut; data-check exit 0.
+- Proof: `go test ./internal/registry/ -run 'Routing' && ./scripts/data-check.sh`
+- Touches: `internal/registry/routing.go` (baru), `internal/registry/routing_test.go` (baru), `internal/registry/registry.go`, `internal/registry/models.go`, `internal/platform/platform.go`, `internal/platform/platform_test.go`, `scripts/data-check.sh`
+- Depends on: none. Size: L.
+
+### Y2: Proxy resolution + hop failover (O1)
+
+- Does: di `internal/proxy`: `Proxy` memegang `RuntimeSnapshot`/`RoutingSnapshot` dari registry; setelah parse body, bila `req.Model` cocok dengan `routing_rules.identifier` (exact/case-insensitive): susun kandidat connection per hop berurutan (target position 0 lalu fallback 1..N) dengan `failover.order` per subset provider + cooldown yang sama; hop tanpa provider/enabled connection dianggap gagal tanpa memakai `maxAttempts`; rewrite hanya field `model` di body JSON yang dikirim ke provider (chain yang menjawab); `requestState` menyimpan `routingRuleID int64` dan `resolvedModel string`; log row mengisi `routing_rule_id` + `resolved_model`, `model` tetap nilai client. Rule identifier menang atas nama model mentah. Nama tanpa rule: perilaku lama tidak berubah. Stream path: resolusi sebelum first byte di `openStream`, tidak retry antar-hop setelah first byte.
+- Done when: `go test ./internal/proxy/ -run 'Routing'` hijau: (a) target 500 → fallback 1 200: response 200, upstream fallback menerima `model: <fallback model>`, log row `model=<identifier>`, `routing_rule_id=<id>`, `resolved_model=<fallback model>`, `attempts` sesuai; (b) target 401/429/timeout → fallback; (c) target 400 (non-retryable) → 400 ke client tanpa mencoba fallback? — **spec: target 400 non-retryable dijalankan sesuai O1 saat ini; tetapi untuk rule chain, hop gagal (retryable atau non-200 non-2xx) lanjut ke hop berikutnya hanya bila `retryable`; 400 relay langsung**; test menegaskan; (d) semua hop gagal → 502 `provider_unavailable`, 1 log row, `resolved_model` NULL; (e) `maxAttempts=3` dihormati lintas hop; (f) model bukan rule → behavior lama (test lama tetap hijau); (g) stream pre-first-byte fallback.
+- Proof: `go test ./internal/proxy/`
+- Touches: `internal/proxy/handler.go`, `internal/proxy/stream.go`, `internal/proxy/failover.go`, `internal/proxy/proxy_test.go`, `internal/proxy/stream_test.go`, `internal/usagelog/usagelog.go` (`LogEvent`/`LogRow` field additive)
+- Depends on: Y1. Size: L.
+
+### Y3: Usage log additive columns (O4/O8/O12) + console `/v1/models` (O25)
+
+- Does: `usagelog.LogEvent` dan `LogRow` mendapat `RoutingRuleID int64` (0 = NULL) / `ResolvedModel string` ("" = NULL) dengan JSON `routing_rule_id`/`resolved_model` nullable; insert/query mapping; `internal/proxy`: route `GET /v1/models` (`Proxy.ModelsHandler()`) memanggil `Registry.ListAvailableModels()` dan mengembalikan `{"object":"list","data":[{"id", "object":"model", "created", "owned_by":"goga"}]}`; auth API key sama dengan O1; method selain GET → 405 `invalid_request`; tidak menulis `request_log`. Update `cmd/goga/main.go` route wiring.
+- Done when: `go test ./internal/usagelog/` hijau dengan kolom baru (NULL vs nilai); `go test ./internal/proxy/ -run 'Models'` hijau: tanpa key 401 `invalid_api_key`, key invalid 401, key expired 401, GET 200 memuat rule identifier dan model provider, urut, aliases tidak duplikat, method POST 405; `TestUnsupportedEndpoint` diperbarui ke `/v1/embeddings`; log row O8 memuat `routing_rule_id` dan `resolved_model`.
+- Proof: `go test ./internal/usagelog/ ./internal/proxy/ -run 'Models|Routing|Log'`
+- Touches: `internal/usagelog/usagelog.go`, `internal/usagelog/usagelog_test.go`, `internal/proxy/handler.go`, `internal/proxy/proxy_test.go`, `cmd/goga/main.go`, `pkg/openaiapi/types.go` (tipe `Model`/`ModelList` bila perlu)
+- Depends on: Y1. Size: M.
+
+### Y4: Registry + console — rule probe O24
+
+- Does: `internal/registry/probe.go` (atau `routing_probe.go`): `ProbeRule(ctx, ruleID) (RuleProbeResult, error)` — cek rule ada (ErrRuleNotFound → 404 `not_found`), iterasi hop urut, per hop: provider ada & enabled? model masih ada di `provider_models`? ada enabled connection? (tidak → hasil hop `ok:false`, `error_code` `not_found`/`provider_not_found`/`no_provider_configured`, `http_status` 0, tanpa call upstream); selain itu pakai `probeOnce` dengan model hop (timeout 30 s, weighted pick connection), hasil per hop; berhenti di hop pertama `ok:true`; tanpa tulis `request_log`, tanpa sentuh cooldown proxy. Handler `POST /admin/api/routing-rules/{id}/probe` (O24) + `failRegistry` mapping `ErrRuleNotFound` → 404 `not_found`.
+- Done when: `go test ./internal/registry/ ./internal/console/ -run 'Probe|RoutingRule'` hijau: target 200 → 1 hop ok; target 502 → fallback 1 200 → `ok:true`, `answered` hop 1, 2 hop results; semua gagal → `ok:false`, `answered:null`; provider/model hilang → hop error_code sesuai tanpa panggilan upstream; jumlah baris `request_log` sebelum = sesudah; unknown rule id 404 `not_found`; id non-angka 422; tanpa sesi 401.
+- Proof: `go test ./internal/registry/ ./internal/console/ -run 'Probe|RoutingRule'`
+- Touches: `internal/registry/probe.go` (atau `routing_probe.go`), `internal/registry/registry_test.go`, `internal/console/handlers.go`, `internal/console/console_test.go`
+- Depends on: Y1, Y2. Size: M.
+
+### Y5: Console handlers O19–O23 routing rules CRUD
+
+- Does: di `internal/console/handlers.go`: route `/admin/api/routing-rules` di `Handler()`; `GET` list (O19, query page/page_size 1..100), `POST` create (O20, decode body, 201), `GET /{id}` (O21), `PUT /{id}` (O22), `DELETE /{id}` (O23, 204), `POST /{id}/probe` (O24, dari Y4); body decode helper `registry.DecodeRoutingRuleInput` (ErrInvalidBody → 400 `invalid_request`); mapping error: `ErrRuleNotFound` → 404 `not_found`, `ErrNotFound` → 404 `provider_not_found`, `ErrConflict` → 409 `conflict`, `ErrValidation` → 422 `validation_failed`; id non-angka → 422 `validation_failed`.
+- Done when: `go test ./internal/console/ -run 'RoutingRule'` hijau: list pagination, create 201 view, create duplicate 409, create invalid identifier/model/provider 422/404, get/put/delete, delete unknown 404, non-numeric id 422, tanpa sesi 401, response tidak memuat secret provider.
+- Proof: `go test ./internal/console/ -run 'RoutingRule'`
+- Touches: `internal/console/console.go`, `internal/console/handlers.go`, `internal/console/console_test.go`
+- Depends on: Y1, Y4. Size: M.
+
+### Y6: UI Routing rules — list, table/cards, pagination, delete, toasts
+
+- Does: `internal/console/ui/src/lib/types.ts` tambah `RoutingRuleHopView`, `RoutingRuleView`, `RoutingRulesPage`, `RuleProbeHop`, `RuleProbeResult`; `lib/probe.ts` (extract `probeReason` + `formatProbeLatency` dari `Providers.tsx` agar reusable); `pages/RoutingRules.tsx`: fetch O19 dengan pagination server-side (page/page_size), header title + caption `N rules · clients call the rule identifier instead of a model id` + `Create rule`; tabel desktop (kolom Rule identifier, Target, Fallbacks + `+N more`, Created at, Probe, Update, Ellipsis menu) dan stacked cards <md sesuai ui-system.md; empty state, loading skeleton 5 rows, error block `Could not load routing rules.` + Retry; Delete AlertDialog + O23; toasts `Rule created`/`Rule saved`/`Rule deleted`; Probe row memanggil O24 + toast copy spec.
+- Done when: `bun run build` sukses; `go test ./internal/console/ -run UI` hijau (label `Create rule`, `Rule identifier`, `Routing target`, `Fallbacks`, `Add fallback`, `Delete rule` ada di bundle; teks placeholder `The backend has no routing-rule endpoint yet`/`coming from backend` untuk Routing rules hilang); `./scripts/ui-parity-check.sh` exit 0 (bila assertion label rule ditambahkan).
+- Proof: `cd internal/console/ui && bun run build && cd - && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/pages/RoutingRules.tsx`, `internal/console/ui/src/lib/types.ts`, `internal/console/ui/src/lib/probe.ts` (baru), `internal/console/ui/src/pages/Providers.tsx` (pakai helper bersama), `internal/console/ui/src/components/ui/combobox.tsx` (baru), `internal/console/ui_test.go`, `scripts/ui-parity-check.sh`
+- Depends on: Y5. Size: L.
+
+### Y7: UI Routing rules — create/edit dialog, combobox, drag reorder, validation, probe per row
+
+- Does: `components/ui/combobox.tsx` (Popover + Command, `role="combobox"`, `aria-expanded`, type-ahead, ↑↓ Enter Esc, item list, empty message); `RuleDialog` di `RoutingRules.tsx`: dialog 640px (`container-dialog-wide`) / sheet full-height <768px; fields Rule identifier (mono, max 48, helper, validation messages), ROUTING TARGET (Provider combobox, Model combobox disabled sampai provider dipilih, Probe → O18, Clear target X), FALLBACKS (caption `Tried top to bottom · drag to reorder`, rows dengan GripVertical handle, nomor, Provider/Model comboboxes, Probe → O18, Trash2 remove; drag-and-drop HTML5 + ArrowUp/ArrowDown keyboard + live region; `Add fallback`; duplicate pair hint `This fallback repeats an earlier target.`; list max-height 40vh scroll), error banner `role="alert"`, footer Cancel/Save (`Creating…`/`Saving…`), validasi client sesuai tabel spec, load models O14 per provider (page_size=100, `Loading models…`, empty `This provider has no models. Add models to the provider first.`), submit O20/O22.
+- Done when: `bun run build` sukses; `go test ./internal/console/ -run UI` hijau; bundle memuat semua label dialog (`Add fallback`, `No fallbacks. The target is the only model tried.`, `Rule identifier must be unique.`, `Use lowercase letters, digits, hyphens and dots (max 48).`, `Remove fallback`, `Reorder fallback`).
+- Proof: `cd internal/console/ui && bun run build && cd - && go test ./internal/console/ -run UI`
+- Touches: `internal/console/ui/src/components/ui/combobox.tsx`, `internal/console/ui/src/pages/RoutingRules.tsx`, `internal/console/ui_test.go`
+- Depends on: Y6. Size: L.
+
+### Y8: e2e + harness + docs final
+
+- Does: `test/e2e/e2e_test.go`: test baru `TestRoutingRules` — buat provider + model via admin API, buat rule (target + fallback), `GET /v1/models` memuat rule identifier + model, `POST /v1/chat/completions` dengan `model=<rule identifier>` mengarah ke stub provider (target 500 → fallback 200, assert log row via `/admin/api/logs`), probe rule via O24, update & delete rule; `.verify/drives/f2-providers.sh` (atau drive baru `f7-routing-rules.sh` + daftar di smoke.sh) mencakup CRUD rule, `/v1/models`, chat via alias; `.verify/features/f3-chat.md` update `/v1/models` sekarang 200; `docs/architecture/ui-system.md` gap table status diperbarui; `make verify` + `./scripts/verify.sh` hijau.
+- Done when: semua command proof exit 0 dan output tercatat di commit message.
+- Proof: `make verify && ./scripts/verify.sh`
+- Touches: `test/e2e/e2e_test.go`, `.verify/drives/`, `.verify/features/`, `docs/architecture/ui-system.md`, `tasks/todo.md`
+- Depends on: Y5, Y7. Size: M.
+
+**Checkpoint CP-Y (final)** — setelah Y8: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`; update `tasks/todo.md`.
+
+| Unit | Size | Depends on | Proof |
+|---|---|---|---|
+| Y1 Routing schema v5 + registry CRUD/snapshot | L | none | `go test ./internal/registry/ -run 'Routing' && ./scripts/data-check.sh` |
+| Y2 Proxy resolution + hop failover | L | Y1 | `go test ./internal/proxy/` |
+| Y3 Usage log columns + `/v1/models` | M | Y1 | `go test ./internal/usagelog/ ./internal/proxy/ -run 'Models|Routing|Log'` |
+| Y4 Rule probe O24 (registry + console) | M | Y1, Y2 | `go test ./internal/registry/ ./internal/console/ -run 'Probe|RoutingRule'` |
+| Y5 Console routing rules CRUD O19–O23 | M | Y1, Y4 | `go test ./internal/console/ -run 'RoutingRule'` |
+| Y6 UI list/table/cards/pagination/delete/probe | L | Y5 | `go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
+| Y7 UI create/edit dialog + combobox + drag reorder | L | Y6 | `go test ./internal/console/ -run UI` |
+| Y8 e2e + harness + docs final | M | Y5, Y7 | `make verify && ./scripts/verify.sh` |
+
+## Routing v6 (2026-12-27) — Virtual keys: halaman lengkap + domain backend + UI System parity (ADR-10)
+
+Restated request: halaman Virtual keys console Goga punya semua kemampuan desain Straye (tabel keys ber-pagination, dialog create/edit dengan Name, Expired, Scope providers+models & routing rules, tiga rate limit dengan reset period masing-masing, Allowed IPs, secret block sekali tampil) dan domain virtual keys di backend Go (perluasan `api_keys` + grant scope + rate limit + allowed IPs, penegakan scope di `/v1/models` dan `/v1/chat/completions`, rate limit & allowed IP di proxy, CRUD admin), dirancang lengkap sebagai dokumen arsitektur sebelum implementasi; UI System diselaraskan dengan Straye tanpa mengubah file Straye.
+
+Rincian lengkap + asumsi A1–A7: `docs/architecture/plan.md` §Routing v6. Keputusan: [ADR-10](../docs/architecture/decisions/ADR-10-virtual-keys.md). UI blueprint: `docs/architecture/ui-system.md` §"Virtual keys page — Straye parity & backend design".
+
+Aturan urutan: satu unit maju hanya bila check-nya hijau; check merah menghentikan urutan. Satu unit = satu commit.
+
+### Z1: Schema v6 + migrasi v5→v6 + Access virtual key entity
+
+- Does: di `internal/platform/platform.go`: `schemaVersion = 6`, `migrateV5toV6()` (rebuild `api_keys` v6: `name` DEFAULT `'key'` 1..64, `expires_at` nullable, `max_tokens`/`max_tokens_period`, `max_requests`/`max_requests_period`, `max_ips`/`max_ips_period`, `allowed_ips_json`, `updated_at`; backfill dari `id/user_id/key_prefix/key_hash/status/expires_at/revoked_at/created_at`; `DROP TABLE api_keys; ALTER TABLE api_keys_v6 RENAME TO api_keys`; `CREATE TABLE IF NOT EXISTS api_key_provider_models`, `api_key_routing_rules`); `docs/architecture/schema.sql` = `internal/platform/schema.sql` byte-identik; di `internal/access`: tipe `VirtualKeyView`, `VirtualKeyScopeView`, `VirtualKeyLimitsView`, `VirtualKeyInput`, `VirtualKeyPolicy`, `ModelPair`; `CreateVirtualKey(ctx, in) (IssuedVirtualKey, error)` (hash key, prefix 12, `expires_at` nil = Never, otomatis buat user internal bila `user_id` 0, insert grant tables dalam satu transaksi), `ListVirtualKeys(ctx, page, pageSize) (VirtualKeysPage, error)` (ORDER BY id, join grants), `GetVirtualKey(ctx, id)`, `UpdateVirtualKey(ctx, id, in)` (full replace grant dalam transaksi; revoked → ErrValidation `Revoked keys cannot be changed.`), `RevokeVirtualKey(ctx, id)` (idempoten, soft revoke; sama dengan RevokeAPIKey), `VirtualKeyPolicy(ctx, apiKeyID)` (cache in-mem + `InvalidatePolicies()`), `ValidateAPIKey` tetap (kembalikan `Principal.ExpiresAt` zero saat expires_at NULL); `IssueAPIKey` lama tetap jalan (`name` default `key`, `updated_at` diisi).
+- Done before/after: `go test ./internal/platform/ ./internal/access/` hijau: `TestOpenAppliesSchemaV3` 12 tabel + v6 kolom/constraint, `TestMigrateV5toV6` (baris lama dipertahankan, nama backfill dari prefix, expires_at nullable, `.bak-6`), `TestSchemaMatchesDesign`; access tests: create virtual key → hash tersimpan, plaintext sekali; list/get/update tidak memuat plaintext; expired_at NULL valid; grant cascade saat hapus; policy cache invalidate; limit/period invalid → ErrValidation.
+- Proof: `go test ./internal/platform/ ./internal/access/ && cmp -s docs/architecture/schema.sql internal/platform/schema.sql && ./scripts/data-check.sh`
+- Touches: `internal/platform/platform.go`, `internal/platform/platform_test.go`, `internal/platform/schema.sql`, `docs/architecture/schema.sql`, `internal/access/access.go`, `internal/access/virtual_keys.go` (baru), `internal/access/access_test.go`, `scripts/data-check.sh`
+- Depends on: none. Size: L.
+
+### Z2: Proxy — penegakan policy virtual key + `/v1/models` ter-scope
+
+- Does: di `internal/proxy`: helper `checkVirtualKey(c, principal, policy) (status int, code openaiapi.Code, message string)` yang menjalankan berurutan (a) allowed IPs terhadap `c.IP()` (parse `netip.Prefix`; kosong = semua), (b) rate limiter in-mem per `Principal.APIKeyID` (`rateLimiter` map key → `{windowStart, requests, tokens, ips map[string]struct{}}`; fixed window per `period` code `1m,5m,15m,30m,1h,6h,1d,7d,30d`; `max_requests` cek sebelum request; `max_ips` cek IP baru; `max_tokens` cek total tokens field; tambah token setelah response selesai via `addTokens`), (c) scope: `policy.Scope.Restricted` (ada grant) → `model` harus cocok rule identifier granted (`registry.RoutingSnapshot()` atau lookup id→identifier) atau `(provider_id, model)` granted di `provider_models`; selain itu 403 `model_not_allowed`. Dipanggil di `Handler` setelah `authenticate` + parse body, sebelum `candidates()`; penolakan menulis log row (status 403/429, error_code sesuai, attempts 1) dan amplop error tanpa upstream. `candidates()` saat restricted: untuk model mentah yang punya grant di sebagian provider, batasi connection ke provider yang punya grant `(provider_id, model)`; rule granted tetap memakai hops rule. `ModelsHandler` memakai `policy` untuk memfilter daftar `/v1/models` (unrestricted → `ListAvailableModels()`; restricted → `ListAvailableModelsFiltered(policy)` atau filter di proxy dari `ListAvailableModels` + grant set). Tambah kode `model_not_allowed` dan `ip_not_allowed` di `pkg/openaiapi/errors.go` (Status 403, errorType invalid_request_error).
+- Done when: `go test ./internal/proxy/` hijau: key ber-scope `/v1/models` hanya menampilkan model & rule granted; chat ke model tak di-grant 403 `model_not_allowed` + 1 log row; chat ke rule tak di-grant 403; key legacy tanpa grant melihat semua; `allowed_ips` salah → 403 `ip_not_allowed`; `max_requests=2` → request ke-3 429 `rate_limited`; `max_ips=1` dengan 2 IP → IP kedua 429; `max_tokens` tercapai → request berikutnya 429; `X-Forwarded-For` palsu tidak mengubah hasil; provider tidak dipanggil saat 403/429; `TestUnsupportedEndpoint` masih mengharapkan `/v1/embeddings` 404; test `pkg/openaiapi` status kode baru.
+- Proof: `go test ./pkg/openaiapi/ ./internal/proxy/`
+- Touches: `internal/proxy/handler.go`, `internal/proxy/stream.go` (token accounting setelah stream selesai), `internal/proxy/ratelimit.go` (baru), `internal/proxy/proxy_test.go`, `internal/proxy/models_test.go`, `internal/proxy/stream_test.go`, `pkg/openaiapi/errors.go`, `pkg/openaiapi/errors_test.go`
+- Depends on: Z1. Size: L.
+
+### Z3: Console — API O26–O30 virtual keys CRUD
+
+- Does: di `internal/console`: route `/admin/api/virtual-keys` di `Handler()`; `handleVirtualKeys`: `GET` list (O26, page/page_size), `POST` create (O27, validasi grant lintas Registry: provider via `ListProviders`/`providerExists`, model via `ListModels`/query, rule via `GetRule`; optional `user_id`), `GET /{id}` (O28), `PUT /{id}` (O29), `DELETE /{id}` (O30); helper `decodeVirtualKeyInput`, `buildVirtualKeyView` (join grant Access + provider/rule names Registry; `provider_missing`), mapping error: `ErrValidation` 422, `ErrConflict` 409, `ErrNotFound`/`ErrRuleNotFound` 404 `not_found`, `ErrProviderNotFound` 404 `provider_not_found`, `ErrUserNotFound` 404 `user_not_found`; invalidasi cache policy Access setelah tulis (Access melakukannya sendiri). `failAccess`/`failRegistry` melengkapi kode.
+- Done when: `go test ./internal/console/ -run 'VirtualKey'` hijau: list pagination; create 201 dengan `api_key` sekali dan hash; create tanpa scope → 422; create model/rule/provider tak ada → 422/404; create name kosong → 422; create expired_at lewat → 422; update full replace grant + revoked → 422; delete idempoten 204 + unknown 404; list/get/update tidak membocorkan plaintext; tanpa sesi 401; grant cascade saat key dihapus.
+- Proof: `go test ./internal/console/ -run 'VirtualKey'`
+- Touches: `internal/console/console.go`, `internal/console/handlers.go`, `internal/console/virtual_keys.go` (baru), `internal/console/virtual_keys_test.go` (baru)
+- Depends on: Z1, Z2 (kode error). Size: L.
+
+### Z4: Wire consumers di `/v1/models` dan `/v1/chat/completions` + `cmd/goga`
+
+- Does: pastikan `cmd/goga/main.go` tidak perlu route baru (sudah `/v1/models` + `/admin/api/*`); `Access.VirtualKeyPolicy` dipakai proxy; `request_log` log row 403/429 melewati `submitLog` (tidak ada perubahan skema log); update `tests/e2e/e2e_test.go` atau harness `.verify/drives/f4-keys.sh` agar key lama tanpa scope tetap 200 dan key scoped diuji; dokumentasikan `GET /v1/models` untuk key scoped.
+- Done when: `go test ./...` hijau; `.verify/drives/f4-keys.sh` dan drive baru `.verify/drives/f8-virtual-keys.sh` (daftar di `.verify/smoke.sh` dan `.verify/features/README.md`) lulus; `./scripts/verify.sh` hijau.
+- Proof: `make verify && ./scripts/verify.sh`
+- Touches: `cmd/goga/main.go` (bila perlu), `test/e2e/e2e_test.go`, `.verify/drives/f4-keys.sh`, `.verify/drives/f8-virtual-keys.sh` (baru), `.verify/smoke.sh`, `.verify/features/f4-keys.md`, `.verify/features/f8-virtual-keys.md` (baru)
+- Depends on: Z2, Z3. Size: M.
+
+### Z5: UI Virtual keys — reusable components (ScopeChecklist, RateLimitRow) + types + format helpers
+
+- Does: `lib/types.ts` tambah `VirtualKeyView`, `VirtualKeysPage`, `VirtualKeyScopeView`, `VirtualKeyLimitsView`, `VirtualKeyScopeInput`, `VirtualKeyLimitsInput`, `IssuedVirtualKey`; `lib/format.ts` tambah `formatScopeSummary`, `formatLimitsSummary`, `maskedKey(prefix)`, `formatExpiry(iso)`, `formatResetPeriod(code)`; `components/ui/scope-checklist.tsx` (daftar provider + model checkbox, indeterminate provider, `Select all models`, counts `aria-live="polite"`, empty copy, max-height 240px scroll); `components/ui/rate-limit-row.tsx` (Input number + Select period 9 pilihan, disabled `—` saat kosong).
+- Done when: `cd internal/console/ui && bun run build` sukses (tsc + vite); komponen tidak di-import halaman lain selain VirtualKeys (Z6).
+- Proof: `cd internal/console/ui && bun run build`
+- Touches: `internal/console/ui/src/lib/types.ts`, `internal/console/ui/src/lib/format.ts`, `internal/console/ui/src/components/ui/scope-checklist.tsx` (baru), `internal/console/ui/src/components/ui/rate-limit-row.tsx` (baru)
+- Depends on: none. Size: M.
+
+### Z6: UI Virtual keys — list, table/cards, pagination, delete
+
+- Does: `VirtualKeys.tsx` dibangun ulang sesuai Straye/spec: hapus daftar users + banner notice; fetch O26 dengan pagination server-side; header `Virtual keys` + caption `N keys · each key sees only the models and rules in its scope` + `Create virtual key`; tabel desktop 7 kolom (Name + KeyRound, Key masked mono `sk-goga-…`, Expires `Never`/date/`In Nd`/badge `Expired`, Scope summary, Rate limits summary, Created at, Update + Ellipsis menu Delete) + stacked cards `<md`; empty/loading/error states per spec; Delete AlertDialog → O30 + toast `Virtual key deleted`; pagination; toast `Virtual key created` / `Virtual key saved`.
+- Done when: `bun run build` sukses; `go test ./internal/console/ -run UI` hijau (label baru ada di bundle; tidak ada lagi "coming from backend" untuk Virtual keys); `./scripts/ui-parity-check.sh` exit 0 (assertion VirtualKeys.tsx ditambahkan).
+- Proof: `cd internal/console/ui && bun run build && cd - && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/pages/VirtualKeys.tsx`, `internal/console/ui_test.go`, `scripts/ui-parity-check.sh`
+- Depends on: Z3, Z5. Size: L.
+
+### Z7: UI Virtual keys — create/edit dialog, scope checklists, rate limits, allowed IPs, secret block
+
+- Does: dialog 560px (`container-dialog`) / sheet full-height <768px: Name, Expired Select (`Never` default, 7/30/90 days, `Custom date…`), Scope section (Providers and models checklist dari `GET /admin/api/providers` + O14 per provider page_size 100, Routing rules checklist dari O19 page_size 100, counts, `Clear`, empty copy), Rate limits 3 baris + helper `0 or empty means unlimited`, Allowed IPs textarea mono 4 baris + validasi per baris `Line N is not a valid IP or CIDR range.`, validasi blocking sesuai spec, submit O27/O29, secret block menggantikan body setelah create (`Virtual key created`, warning, key + Copy → `Copied` 2s, scope reminder, footer `Done`), focus ke Copy.
+- Done when: `bun run build` sukses; `go test ./internal/console/ -run UI` hijau mencakup label spec (`Store this key now. It will not be shown again.`, `Maximum tokens`, `Maximum requests`, `Maximum IPs`, `Reset period`, `Every 5 minutes`, `Every 6 hours`, `Line N is not a valid IP or CIDR range.`, `No providers yet. Add a provider before creating a key.`).
+- Proof: `cd internal/console/ui && bun run build && cd - && go test ./internal/console/ -run UI`
+- Touches: `internal/console/ui/src/pages/VirtualKeys.tsx`, `internal/console/ui_test.go`
+- Depends on: Z6. Size: L.
+
+### Z8: Docs akhir + harness + e2e
+
+- Does: `docs/architecture/ui-system.md` status Virtual keys diperbarui ke implemented; `.verify/features/f4-keys.md` dan `f8-virtual-keys.md`; `scripts/verify.sh`/smoke mencakup drive baru; `tasks/todo.md` diperbarui.
+- Done when: semua command proof exit 0 dan output tercatat di commit message.
+- Proof: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh`
+- Touches: `docs/architecture/ui-system.md`, `.verify/drives/`, `.verify/features/`, `.verify/smoke.sh`, `tasks/todo.md`
+- Depends on: Z4, Z7. Size: M.
+
+**Checkpoint CP-Z (final)** — setelah Z8: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`; update `tasks/todo.md`.
+
+| Unit | Size | Depends on | Proof |
+|---|---|---|---|
+| Z1 Schema v6 + Access virtual keys | L | none | `go test ./internal/platform/ ./internal/access/ && ./scripts/data-check.sh` |
+| Z2 Proxy policy enforcement + scoped `/v1/models` | L | Z1 | `go test ./pkg/openaiapi/ ./internal/proxy/` |
+| Z3 Console CRUD O26–O30 | L | Z1, Z2 | `go test ./internal/console/ -run 'VirtualKey'` |
+| Z4 e2e + harness wiring | M | Z2, Z3 | `make verify && ./scripts/verify.sh` |
+| Z5 UI reusable components + types | M | none | `cd internal/console/ui && bun run build` |
+| Z6 UI list/table/cards/pagination/delete | L | Z3, Z5 | `go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
+| Z7 UI dialog + scope + rate limits + secret | L | Z6 | `go test ./internal/console/ -run UI` |
+| Z8 docs + harness + todos | M | Z4, Z7 | `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` |
+
+## Routing v7 (2026-12-27) — Dashboard & Logs: halaman lengkap + enrichment log + UI System parity (ADR-11)
+
+Restated request: halaman Dashboard dan Logs console Goga punya semua kemampuan desain Straye (Dashboard: caption `Last 24 hours · updated HH.MM.SS`, Refresh, 4 stat card ber-icon dengan konteks nyata dari O12, card Recent requests dengan `View all logs`, tabel 8 kolom + stacked cards phone, pagination 52px; Logs: caption jumlah request, filter Status/Time range + Reset, tabel 44px + stacked cards phone, detail sheet lengkap termasuk TTFT) dan backend Go menyediakan data yang ditampilkan (IP client, TTFT, nama provider/virtual key/rule, count, p95, error count, split input/output, perbandingan 24 jam sebelumnya) tanpa mengubah file Straye.
+
+Rincian lengkap + asumsi A1–A7: `docs/architecture/plan.md` §Routing v7. Keputusan: [ADR-11](../docs/architecture/decisions/ADR-11-log-enrichment-dashboard-logs.md). UI blueprint: `docs/architecture/ui-system.md` §"Dashboard page — Straye parity & backend design" dan §"Logs page — Straye parity & backend design".
+
+Aturan urutan: satu unit maju hanya bila check-nya hijau; check merah menghentikan urutan. Satu unit = satu commit.
+
+### DA1: Schema v7 + migrasi v6→v7 (request_log.client_ip, request_log.ttft_ms)
+
+- Does: `internal/platform/platform.go`: `schemaVersion = 7`, `migrateV6toV7()` (idempoten: cek `pragma_table_info('request_log')` untuk `client_ip` dan `ttft_ms`, `ALTER TABLE request_log ADD COLUMN client_ip TEXT`, `ALTER TABLE request_log ADD COLUMN ttft_ms INTEGER CHECK (ttft_ms IS NULL OR ttft_ms >= 0)`); `docs/architecture/schema.sql` = `internal/platform/schema.sql` byte-identik v7; backup `goga.db.bak-7`.
+- Done when: `go test ./internal/platform/` hijau: `TestOpenAppliesSchemaV3` punya kolom baru nullable, `TestMigrateV6toV7` (baris lama NULL, `ttft_ms = -1` ditolak CHECK, `.bak-7`), `TestSchemaMatchesDesign`; `./scripts/data-check.sh` exit 0 dengan rehearsal v6→v7.
+- Proof: `go test ./internal/platform/ && cmp -s docs/architecture/schema.sql internal/platform/schema.sql && ./scripts/data-check.sh`
+- Touches: `internal/platform/platform.go`, `internal/platform/platform_test.go`, `internal/platform/schema.sql`, `docs/architecture/schema.sql`, `scripts/data-check.sh`
+- Depends on: none. Size: M.
+
+### DA2: Usage Log — LogEvent/LogRow enrichment columns, SummaryWindow (p95, split), Count (O32 data source)
+
+- Does: `internal/usagelog/usagelog.go`: `LogEvent` + `ClientIP string`, `TTFTMS int`; `LogRow` + `ClientIP *string`, `TTFTMS *int`, `ProviderName string`, `VirtualKeyName string`, `RuleIdentifier string`; `insertBatch`/`Query` include `client_ip`, `ttft_ms`; `Summary` delegates to `SummaryWindow(ctx, from, to)` which returns `P95LatencyMS` (nearest-rank), `PromptTokens`, `CompletionTokens`; `Count(ctx, from, to) (int64, error)`; invalid window → `ErrValidation`.
+- Done when: `go test ./internal/usagelog/` hijau: `TestQueryEnrichmentColumns` (client IP/TTFT/UA tersimpan dan NULL saat kosong), `TestSummaryWindowP95SplitAndCount` (p95 10 nilai = 1000, split 55/20, count 10, from > to → ErrValidation), test lama tetap hijau.
+- Proof: `go test ./internal/usagelog/`
+- Touches: `internal/usagelog/usagelog.go`, `internal/usagelog/usagelog_test.go`
+- Depends on: DA1. Size: M.
+
+### DA3: Proxy — client IP, TTFT, user agent di LogEvent
+
+- Does: `internal/proxy/handler.go`: `requestState` + `clientIP`, `ttftMS` (default -1), `userAgent`; `st.clientIP = c.IP()` dan `st.userAgent = c.Get("User-Agent")` setelah auth; `attempt` mengukur byte pertama body upstream (first byte timestamp, dikembalikan lewat `upstreamResult.ttftMS`) dan `forwardNonStream` menyalin `last.ttftMS`; `internal/proxy/stream.go` `forwardStream` mencatat TTFT saat chunk SSE pertama di-flush; `submitLog` mengisi `ClientIP`, `TTFTMS`, `UserAgent`.
+- Done when: `go test ./internal/proxy/` hijau termasuk `TestLogRecordsClientIPTTFTUserAgent`: `client_ip = 203.0.113.24` (socket peer) dengan `X-Forwarded-For: 198.51.100.7` palsu diabaikan, `user_agent = opencode/1.0`, `ttft_ms >= 0` dan `<= latency_ms`; test lama tetap hijau.
+- Proof: `go test ./internal/proxy/`
+- Touches: `internal/proxy/handler.go`, `internal/proxy/stream.go`, `internal/proxy/enrichment_test.go` (baru)
+- Depends on: DA2. Size: M.
+
+### DA4: Console — enrichment nama saat baca (O8/O12) + O32 log summary
+
+- Does: `internal/console/logs.go` (baru): `logNameResolver` (providers via `Registry.ListProviders`, rules via `RoutingSnapshot`, virtual key names via `Access.GetVirtualKey`), `enrichLogRows(ctx, rows)`; route `GET /admin/api/logs/summary` → `handleLogsSummary` (O32, `from`/`to` opsional RFC3339, default 24 jam, 422 untuk format salah / from > to); `handleLogs` memanggil `enrichLogRows`; `handleDashboard` (O12) memakai `SummaryWindow` untuk jendela sekarang dan sebelumnya dan mengembalikan `errors`, `p95_latency_ms`, `prompt_tokens`, `completion_tokens`, `previous_total_requests`, `previous_success_requests`, `previous_avg_latency_ms`, `previous_total_tokens` + `recent` ter-enrich.
+- Done when: `go test ./internal/console/ -run 'LogEnrichment'` hijau: O8 rows memuat `provider_name`, `virtual_key_name`, `rule_identifier`, `client_ip`, `ttft_ms`; O12 memuat field baru; O32 menghitung 2 baris default, 1 baris jendela sempit, 422 untuk format salah / from > to, 401 tanpa sesi; `go test ./internal/console/` tetap hijau.
+- Proof: `go test ./internal/console/`
+- Touches: `internal/console/handlers.go`, `internal/console/console.go`, `internal/console/logs.go` (baru), `internal/console/logs_test.go` (baru)
+- Depends on: DA2. Size: M.
+
+### DA5: UI — shared components (StatCard, StatusBadge, EmptyState), format helpers, types
+
+- Does: `internal/console/ui/src/lib/types.ts` (LogRow + `client_ip`, `ttft_ms`, `provider_name`, `virtual_key_name`, `rule_identifier`; `DashboardMetrics` + field baru; `LogsSummary`); `lib/format.ts` (`formatPctDelta`, `formatClock`, `rangeLabel`, `formatTtft`); `components/ui/stat-card.tsx`, `components/ui/status-badge.tsx`, `components/ui/empty-state.tsx` (baru).
+- Done when: `cd internal/console/ui && bun run build` sukses (tsc + vite).
+- Proof: `cd internal/console/ui && bun run build`
+- Touches: `internal/console/ui/src/lib/types.ts`, `internal/console/ui/src/lib/format.ts`, `internal/console/ui/src/components/ui/stat-card.tsx` (baru), `internal/console/ui/src/components/ui/status-badge.tsx` (baru), `internal/console/ui/src/components/ui/empty-state.tsx` (baru)
+- Depends on: DA4. Size: M.
+
+### DA6: UI — Dashboard rebuild sesuai Straye
+
+- Does: `Dashboard.tsx`: header `Dashboard` + caption `Last 24 hours · updated HH.MM.SS` + Refresh (desktop text button, phone 40×40 icon); 4 `StatCard` ber-icon dengan konteks nyata (`+N% vs yesterday`/`−N% vs yesterday`/`No data for yesterday`, `N errors`, `p95 <latency>`, `input X · output Y`); card Recent requests: header `Recent requests` + `Newest first · 10 per page` + `View all logs` link ke `/logs`; tabel grid 8 kolom (`Time`, `Type`, `Model`+provider name, `Latency`, `Tokens`, `IP`, `Virtual key`, `Rule`) 44px rows; stacked cards phone; O32 total untuk `Page X of Y`; empty `No requests yet` / `Send a request with a virtual key and it will appear here.`; error `Could not load recent requests.` + Retry; skeleton 104px cards + 5 rows; pagination footer 52px.
+- Done when: `bun run build` sukses; `go test ./internal/console/ -run UI` hijau (label `Last 24 hours · updated`, `View all logs`, `Newest first · 10 per page`, `No data for yesterday` ada di bundle); `./scripts/ui-parity-check.sh` exit 0.
+- Proof: `cd internal/console/ui && bun run build && cd - && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/pages/Dashboard.tsx`, `internal/console/ui_test.go`, `scripts/ui-parity-check.sh`
+- Depends on: DA5. Size: L.
+
+### DA7: UI — Logs rebuild sesuai Straye
+
+- Does: `Logs.tsx`: header `Logs` + caption `N requests · <range>` (O32) + phone top bar 56px + Refresh; filter bar Straye (`All statuses`, Time range dengan Calendar icon, custom range `From`/`To` + Apply + validasi, `Reset` ghost dengan X); tabel grid 7 kolom (`Time`, `Type`, `Model`+provider name, `Latency`, `Tokens`, `IP`, `Status`) 44px rows; stacked cards phone; detail sheet 420px kanan (bottom sheet phone) dengan `Request at <time>`, Status, Type, Model, Provider (nama), Routing rule, Latency (`1.2 s (TTFT N ms)`), Tokens + `(input · output)`, IP, Virtual key (nama), Error code, Attempts, User agent, Started at, Request id + Copy; empty states (`No requests in this time range.` / `No requests yet.`), error `Could not load logs.` + Retry; pagination 52px dengan O32 total.
+- Done when: `bun run build` sukses; `go test ./internal/console/ -run UI` hijau (label `All statuses`, `Choose a start date on or before the end date.`, `Copied`, `TTFT` ada di bundle); `./scripts/ui-parity-check.sh` exit 0.
+- Proof: `cd internal/console/ui && bun run build && cd - && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/pages/Logs.tsx`, `internal/console/ui_test.go`, `scripts/ui-parity-check.sh`
+- Depends on: DA5. Size: L.
+
+### DA8: e2e + harness + docs final
+
+- Does: `test/e2e/e2e_test.go` (assert log row memuat `client_ip`, `ttft_ms`, `provider_name`; O12 field baru; O32); `.verify/drives/f5-logs.sh` (assert `client_ip`/`ttft_ms`/`provider_name`/`virtual_key_name`/`rule_identifier` ada pada row F3, O32 default/window/422); `.verify/drives/f6-dashboard.sh` (assert O12 field baru + label bundle baru); `.verify/features/f5-logs.md` dan `f6-dashboard.md` diperbarui (hapus gotcha `user_agent`, catat stream flag gap); `.verify/drives/f0-page.sh` label Dashboard/Logs baru.
+- Done when: semua command proof exit 0 dan output tercatat di commit message.
+- Proof: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh`
+- Touches: `test/e2e/e2e_test.go`, `.verify/drives/f5-logs.sh`, `.verify/drives/f6-dashboard.sh`, `.verify/drives/f0-page.sh`, `.verify/features/f5-logs.md`, `.verify/features/f6-dashboard.md`, `docs/architecture/ui-system.md`, `tasks/todo.md`
+- Depends on: DA4, DA6, DA7. Size: M.
+
+**Checkpoint CP-DA (final)** — setelah DA8: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`; update `tasks/todo.md`.
+
+| Unit | Size | Depends on | Proof |
+|---|---|---|---|
+| DA1 schema v7 + migrasi v6→v7 | M | none | `go test ./internal/platform/ && ./scripts/data-check.sh` |
+| DA2 Usage Log enrichment + SummaryWindow + Count | M | DA1 | `go test ./internal/usagelog/` |
+| DA3 Proxy client IP + TTFT + user agent | M | DA2 | `go test ./internal/proxy/` |
+| DA4 Console enrichment + O12 + O32 | M | DA2 | `go test ./internal/console/` |
+| DA5 UI shared components + format + types | M | DA4 | `cd internal/console/ui && bun run build` |
+| DA6 Dashboard rebuild | L | DA5 | `go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
+| DA7 Logs rebuild | L | DA5 | `go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
+| DA8 e2e + harness + docs final | M | DA4, DA6, DA7 | `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` |
+
+## Routing v8 (2026-12-27) — Remediasi seluruh temuan audit codebase
+
+Restated request: seluruh temuan audit (kritis, tinggi, sedang, ringan) ditutup dengan perubahan yang dibuktikan check otomatis, dan repo tetap hijau di setiap unit. Nomor temuan merujuk laporan audit sesi (bagian 1.1–6).
+
+Primary skill: `se-test-first` (setiap unit dimulai dari check yang merah tanpa perubahan), lalu `se-implement-in-slices`. Tidak ada perubahan kontrak publik `/v1` atau skema DB, sehingga `se-write-spec`/`se-deprecate-and-migrate` tidak terpicu. Perubahan pesan error console tidak mengubah bentuk amplop (`code`, `type`, `status` tetap), hanya isi `message`.
+
+Pendekatan: urutkan risiko lebih dulu — database/keamanan data → kebenaran proxy → kebocoran memori → N+1 → dead code → DRY/refactor UI → docs/gate final. Setiap unit = satu commit; check merah menghentikan urutan (tidak dicatat lalu dilewati). Checkpoint menjalankan `scripts/verify.sh` penuh termasuk smoke.
+
+### Asumsi dan pertanyaan terbuka (minta persetujuan sebelum A5/A16)
+
+| # | Asumsi / pertanyaan | Dampak bila salah |
+|---|---|---|
+| P1 | A5 memilih opsi (a): tambah `GET /admin/api/me` untuk mengisi email di menu akun (sesuai `docs/design/ia.md`: account menu menampilkan email). Perlu persetujuan karena menambah satu operasi admin. | Bila owner menolak operasi baru: hapus `rememberAdminEmail`/`SESSION_KEY` dan tampilkan "Admin" secara eksplisit; update `ui-system.md`. |
+| P2 | A16 mempertahankan tipe Published Language di `pkg/openaiapi/types.go` (`Completion`, `Chunk`, `Choice`, `Message`) karena `pkg/openaiapi` adalah kontrak publik yang didokumentasikan di contracts.md (dipakai test round-trip). Hanya `ErrQueueFull`, `FormatID`, `Dropped`, `Summary`, `LastReloadError`, `WithCooldown`, `var _ = http.MethodGet` yang dihapus. | Bila owner ingin `pkg/openaiapi` dipangkas, hapus juga tipe tersebut dan test-nya. |
+| P3 | A16 mempertahankan `registryError.Unwrap` dan `CostUSD.UnmarshalJSON`? Tidak: keduanya dihapus bila tidak ada pemanggil (controller mengubah test yang relevan). | Bila ada kebutuhan JSON round-trip `ModelView` di masa depan, kembalikan `UnmarshalJSON`. |
+| P4 | A8 menambah eviction cache `access.Store.policies` bila >1024 entri (LRU sederhana) — bukan TTL berbasis waktu agar tidak mengubah semantik invalidation yang sudah diuji. | Bila tidak diinginkan, cukup dokumentasikan batasnya di `docs/architecture/data.md`. |
+
+### Dependency graph
+
+```mermaid
+flowchart TD
+  A1[A1 pragma per koneksi] --> CP1[CP-A1]
+  A2[A2 stream non-200 relay] --> CP1
+  A3[A3 hapus ModelPairs mati] --> CP1
+  A4[A4 pesan error console] --> CP1
+  A5[A5 email admin menu akun]
+  A6[A6 rate limiter eviction]
+  A7[A7 failover/probe weights prune]
+  A8[A8 idle timer + UI cursors]
+  A9[A9 ListProviders 1 query] --> A10[A10 listVirtualKeys lookup 1x]
+  A10 --> A11[A11 ListUsers/ListRules 1 query]
+  A11 --> A12[A12 lookup model + batch nama key]
+  A12 --> A13[A13 ProviderModelRefs sekali/cache]
+  A13 --> A14[A14 RoutingSnapshot sekali]
+  A14 --> CP2[CP-A2]
+  A6 --> A15[A15 proxy request helper]
+  A7 --> A15
+  A15 --> A16[A16 dead code + simplify backend]
+  A8 --> A17[A17 dead code frontend]
+  A16 --> A18[A18 console handler helpers]
+  A18 --> A19[A19 platform/registry helpers]
+  A17 --> A20[A20 UI shared helpers + DRY]
+  A20 --> A21[A21 pecah halaman besar]
+  A19 --> CP3[CP-A3]
+  A21 --> CP3
+  CP3 --> A22[A22 docs + bundle + gate final]
+  A22 --> CP4[CP-A4 final]
+```
+
+Paralel aman: A5, A6, A7, A8 (state proxy/UI), A17 (dead code UI). Harus berurutan: A1 → semua yang menyentuh `platform.DB`; A9 → A10 → A12 → A13 → A14 (jalur baca registry/console/proxy); A16 → A18 → A19 (refactor backend).
+
+### Checkpoints
+
+| CP | Setelah | Isi |
+|---|---|---|
+| CP-A1 | A4 | `make verify` + `go test -race ./...` |
+| CP-A2 | A14 | `make verify && ./scripts/verify.sh` |
+| CP-A3 | A21 | `(cd internal/console/ui && bun run build) && make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` |
+| CP-A4 | A22 | `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...` |
+
+### Units
+
+### A1: Platform — pragma SQLite berlaku di setiap koneksi pool (temuan 1.1, KRITIS)
+
+- Does: `internal/platform/platform.go` `Open` membuka SQLite lewat DSN modernc.org/sqlite ber-`_pragma` (`busy_timeout(5000)`, `foreign_keys(1)`, `journal_mode(WAL)`, `synchronous(NORMAL)`) sehingga setiap koneksi baru pool menerapkannya; path di-encode sebagai URI `file:` (`url.URL{Scheme:"file", Path:...}`) agar path relatif/berspasi tetap benar. `prepare()` dipertahankan hanya untuk hal yang memang database-wide atau digantikan DSN.
+- Done when: test baru `TestPragmasApplyToEveryPoolConnection` membuka 4 `db.Conn` paralel (memaksa 4 koneksi), keempatnya melaporkan `PRAGMA foreign_keys = 1` dan `PRAGMA busy_timeout = 5000`; test lama (`TestPragmasV2`, `TestOpenAppliesSchemaV3`, `TestOpenIdempotent`, semua `TestMigrate*`, `TestSchemaMatchesDesign`) hijau; `./scripts/data-check.sh` hijau.
+- Proof: `go test ./internal/platform/ && go test -race ./internal/platform/ && ./scripts/data-check.sh`
+- Touches: `internal/platform/platform.go`, `internal/platform/platform_test.go`
+- Depends on: none. Size: S.
+
+### A2: Proxy — stream non-retryable non-200 di-relay apa adanya (temuan 1.2, TINGGI)
+
+- Does: `internal/proxy/stream.go` `forwardStream`/`openStream` tidak membuka `SendStreamWriter` untuk upstream non-200; body upstream dibaca (dibatasi `maxBodyBytes`), status, `Content-Type` dan body diteruskan seperti jalur non-stream, `st.status`/`st.errCode` diisi dari status (`codeForStatus`), `submitLog` dipanggil sekali. Failover pre-first-byte untuk 401/429/5xx/transport error tidak berubah.
+- Done when: test baru `TestSSENonRetryable400Relayed` (upstream stream menjawab 400 + body JSON error) melihat client menerima status 400 dan body upstream, serta log row `status=400`, `error_code=invalid_request`; test baru `TestSSETarget400RelayedWithoutFallback` melihat fallback tidak dipanggil; semua test `internal/proxy/` hijau.
+- Proof: `go test ./internal/proxy/ -run 'SSE|Routing' && go test ./internal/proxy/`
+- Touches: `internal/proxy/stream.go`, `internal/proxy/stream_test.go`, `internal/proxy/routing_test.go`
+- Depends on: none. Size: S.
+
+### A3: Proxy/Access — hapus jalur scope `ModelPairs` yang tidak pernah diisi (temuan 1.3)
+
+- Does: `internal/access/virtual_keys.go` menghapus `ModelPairs` dari `VirtualKeyScope`, `loadVirtualKeyPolicy`, `clonePolicy`; `internal/proxy/virtual_keys.go` `scopeDecision` hanya menilai grant lewat `grantedProviderModels`; pindahkan/pertahankan `ModelPair` hanya di paket yang benar-benar memakainya. Perilaku scope tidak berubah.
+- Done when: `go test ./internal/access/ ./internal/proxy/` hijau; `grep -rn "ModelPairs" internal` = 0 hasil; `TestVirtualKeyScopeChat`, `TestVirtualKeyScopeRestrictsProviders`, `TestVirtualKeyScopedModelsEndpoint` tetap lulus.
+- Proof: `go test ./internal/access/ ./internal/proxy/ && ! grep -rn "ModelPairs" internal --include='*.go'`
+- Touches: `internal/access/virtual_keys.go`, `internal/proxy/virtual_keys.go`
+- Depends on: none. Size: S.
+
+### A4: Console — pesan error validasi tanpa prefix sentinel internal (temuan 1.4)
+
+- Does: `internal/console/handlers.go` `failAccess`/`failRegistry`/`failUsage` membuang prefix sentinel (`access: validation failed: `, `registry: validation failed: `, `usagelog: validation failed: `) lewat helper `cleanErrMessage(err)` sehingga `error.message` hanya berisi pesan pengguna; `ErrConflict` Registry tidak lagi memberi pesan "nama provider atau connection secret sudah ada" untuk konflik routing rule/model (pesan per resource atau pesan umum). Kode dan status HTTP tidak berubah.
+- Done when: test baru `TestConsoleErrorMessagesClean`: `POST /admin/api/virtual-keys` body invalid → 422 `validation_failed`, `message` tidak mengandung `"validation failed:"`; `POST /admin/api/routing-rules` identifier duplikat → 409 `conflict`, `message` tidak mengandung `"provider"`/`"connection secret"`; semua test `internal/console/` dan `test/e2e/` hijau.
+- Proof: `go test ./internal/console/ ./test/e2e/`
+- Touches: `internal/console/handlers.go`, `internal/console/console_test.go`
+- Depends on: none. Size: S.
+
+### A5: UI/Console — email admin tampil di menu akun (temuan 1.5)
+
+- Does (default P1-a): tambah `GET /admin/api/me` di `internal/console` yang mengembalikan `{"id": int64, "email": string}` untuk sesi admin valid (401 `unauthorized_admin` tanpa sesi); `internal/console/ui/src/lib/auth.tsx` memanggil `/me` di `refresh()` dan menghapus `SESSION_KEY`/`rememberAdminEmail`/`clearAdminEmail`; `AppShell.AccountMenu` menampilkan email dari response. Bila opsi (b) dipilih: hapus jalur `sessionStorage` dan tampilkan "Admin" secara eksplisit, update `docs/architecture/ui-system.md`.
+- Done when: `go test ./internal/console/ -run 'TestMeEndpoint'` hijau (200 + email dengan sesi, 401 tanpa sesi); `cd internal/console/ui && bun run build` sukses; `go test ./internal/console/ -run UI` hijau.
+- Proof: `go test ./internal/console/ && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI`
+- Touches: `internal/console/console.go`, `internal/console/handlers.go`, `internal/console/console_test.go`, `internal/console/ui/src/lib/auth.tsx`, `internal/console/static/` (build)
+- Depends on: none. Size: S.
+
+### A6: Proxy — rate limiter tidak menahan state per key selamanya (temuan 2.1)
+
+- Does: `internal/proxy/virtual_keys.go` `rateLimiter` menyimpan `lastUsed time.Time` per key; `take`/`addTokens` memperbaruinya; entri yang tidak aktif lebih dari jendela terpanjang (`30d`) dihapus. Tidak mengubah semantik fixed window yang sudah diuji.
+- Done when: test baru `TestRateLimiterEvictsIdleKeys` (dengan `rl.now` palsu: pakai key 1..3, majukan 31 hari, panggil `take` untuk key 4, `len(rl.windows)` tidak memuat key 1..3); `TestVirtualKeyRateLimitRequests`, `TestVirtualKeyRateLimitIPs`, `TestVirtualKeyRateLimitTokens`, `TestVirtualKeyRateLimitWindowReset` hijau.
+- Proof: `go test ./internal/proxy/ -run 'RateLimit'`
+- Touches: `internal/proxy/virtual_keys.go`, `internal/proxy/virtual_keys_test.go`
+- Depends on: none. Size: S.
+
+### A7: Proxy/Registry — `failover.weights` dan `probeWeights` tidak tumbuh permanen (temuan 2.2)
+
+- Does: `internal/proxy/failover.go` `order` memangkas `f.weights` untuk id yang tidak ada di `conns` saat `len(f.weights) > len(conns)`; `internal/registry/probe.go` `pickWeighted` memangkas `s.probeWeights` id yang tidak ada di `conns` (dan `Invalidate` tidak perlu menyentuh state proxy). Distribusi weighted round-robin tidak berubah.
+- Done when: test baru `TestFailoverPrunesWeightsForRemovedConnections` (order dengan connection 1,2 lalu 1,3 → id 2 tidak ada di `f.weights`, distribusi weight tetap benar) dan `TestProbeWeightsPruned`; `TestWeightedSelection`, `TestRoundRobin`, `TestCooldownSkipsFailedConnection`, `TestProbeModelWeightedPick` hijau.
+- Proof: `go test ./internal/proxy/ ./internal/registry/`
+- Touches: `internal/proxy/failover.go`, `internal/proxy/proxy_test.go`, `internal/registry/probe.go`, `internal/registry/registry_test.go`
+- Depends on: none. Size: S.
+
+### A8: Proxy/UI — timer idle stream hanya untuk stream aktif; cursor UI dibatasi; cache policy dibatasi (temuan 2.3, 2.4, 2.5)
+
+- Does: `internal/proxy/stream.go`: `time.AfterFunc` idle dibuat di dalam `SendStreamWriter` setelah `resp` didapat dengan `defer timer.Stop()` (bukan sebelum `openStream`). `internal/console/ui/src/pages/Dashboard.tsx` dan `Logs.tsx`: `cursors.current.length = next + 1` saat navigasi mundur, reset saat filter/pageSize/refresh berubah. `internal/access/virtual_keys.go`: cache `policies` dibatasi 1024 entri dengan eviction entri tertua (aturan P4).
+- Done when: `go test ./internal/proxy/ -run SSE` hijau; test baru `TestVirtualKeyPolicyCacheBounded` (1025 key → `len(policies) <= 1024`); `(cd internal/console/ui && bun run build)` sukses; `go test ./internal/console/ -run UI` hijau.
+- Proof: `go test ./internal/proxy/ -run SSE && go test ./internal/access/ && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI`
+- Touches: `internal/proxy/stream.go`, `internal/proxy/stream_test.go`, `internal/access/virtual_keys.go`, `internal/access/access_test.go`, `internal/console/ui/src/pages/Dashboard.tsx`, `internal/console/ui/src/pages/Logs.tsx`, `internal/console/static/` (build)
+- Depends on: none. Size: M.
+
+### A9: Registry — `ListProviders` satu query JOIN (temuan 3.1 bagian registry)
+
+- Does: `internal/registry/registry.go` `ListProviders` mengganti `SELECT id` + N×`GetProvider` (1+2N query) dengan 2 query: `SELECT id, name, base_url, enabled FROM providers ORDER BY id` dan `SELECT id, provider_id, api_key_prefix, enabled, weight FROM connections ORDER BY provider_id, id`, lalu group per provider.
+- Done when: test baru `TestListProvidersMatchesGetProvider` (≥2 provider, masing-masing beberapa connection, urutan stabil, `Connections` tidak nil) hijau; test lama `internal/registry/` hijau; `s.GetProvider(ctx, id)` tidak lagi muncul di dalam body `ListProviders`.
+- Proof: `go test ./internal/registry/`
+- Touches: `internal/registry/registry.go`, `internal/registry/registry_test.go`
+- Depends on: none. Size: S.
+
+### A10: Console — `listVirtualKeys` memuat data referensi sekali per request (temuan 3.1 bagian console)
+
+- Does: `internal/console/virtual_keys.go` mengekstrak `newVirtualKeyLookup(ctx)` yang memuat `providerNames`, `refByID`, `ruleNames` sekali; `buildVirtualKeyView` menerima lookup tersebut (bukan memanggil `Registry.ListProviders`/`ProviderModelRefs`/`RoutingSnapshot` per baris); `listVirtualKeys` dan `getVirtualKey` membuat lookup sekali per request.
+- Done when: test baru `TestListVirtualKeysResolvesNames` (≥2 key dengan provider/model/rule berbeda) melihat semua nama ter-resolve; `go test ./internal/console/ -run VirtualKey` hijau; grep di `buildVirtualKeyView` menemukan 0 pemanggilan `ListProviders`/`ProviderModelRefs`/`RoutingSnapshot`.
+- Proof: `go test ./internal/console/ -run 'VirtualKey' && ! grep -nE 'Registry\.(ListProviders|ProviderModelRefs|RoutingSnapshot)' internal/console/virtual_keys.go`
+- Touches: `internal/console/virtual_keys.go`, `internal/console/virtual_keys_test.go`
+- Depends on: A9. Size: S.
+
+### A11: Access/Registry — `ListUsers` dan `ListRules` satu query (temuan 3.2, 3.3)
+
+- Does: `internal/access/access.go` `ListUsers` → satu `SELECT ... FROM users ORDER BY id`; `internal/registry/routing.go` `ListRules` → satu query halaman `routing_rules` + satu query `routing_rule_hops` untuk id halaman, dikelompokkan di Go dengan helper yang sama dengan `GetRule`.
+- Done when: test baru `TestListUsersMatchesGetUser` dan `TestListRulesMatchesGetRule` hijau; semua test `internal/access/` dan `internal/registry/` hijau; tidak ada `GetUser` di dalam loop `ListUsers` dan tidak ada `GetRule` di dalam loop `ListRules`.
+- Proof: `go test ./internal/access/ ./internal/registry/`
+- Touches: `internal/access/access.go`, `internal/access/access_test.go`, `internal/registry/routing.go`, `internal/registry/routing_test.go`
+- Depends on: A9. Size: S.
+
+### A12: Console/Access/Registry — lookup model langsung dan batch nama virtual key (temuan 3.4, 3.7)
+
+- Does: `internal/registry/models.go` menambah `FindModelID(ctx, providerID, model) (int64, error)` (`SELECT id FROM provider_models WHERE provider_id = ? AND model = ? COLLATE NOCASE`, `ErrModelNotFound` bila tidak ada); `internal/console/virtual_keys.go` `findProviderModelID` memakainya (bukan loop `ListModels` per halaman 100); `internal/access/virtual_keys.go` menambah `VirtualKeyNames(ctx, ids []int64) (map[int64]string, error)` (satu query `WHERE id IN (...)`); `internal/console/logs.go` `newLogNameResolver` memakainya (bukan `GetVirtualKey` per key).
+- Done when: test baru `TestVirtualKeyCreateModelBeyondFirst100` (provider dengan 105 model, grant model ke-105 → 201) dan `TestVirtualKeyNamesBatch` (id valid atau missing → map benar, id hilang diabaikan); `TestLogEnrichmentAndDashboardMetrics` dan semua test `internal/console/` hijau; `go test ./internal/access/ ./internal/registry/` hijau.
+- Proof: `go test ./internal/access/ ./internal/registry/ ./internal/console/`
+- Touches: `internal/registry/models.go`, `internal/access/virtual_keys.go`, `internal/console/virtual_keys.go`, `internal/console/logs.go`, test terkait
+- Depends on: A11. Size: M.
+
+### A13: Proxy/Registry — `ProviderModelRefs` sekali per request dan/atau cache generation (temuan 3.5)
+
+- Does: `internal/proxy/virtual_keys.go`: `grantedProviderModels` menerima `refs []registry.ModelRef` yang diambil sekali per request di `Handler`/`ModelsHandler` (diteruskan ke `scopeDecision` dan `scopedModelIDs`), sehingga satu request chat tidak memicu query `provider_models` penuh berulang. Opsional: cache `ModelRefsSnapshot` di registry dengan invalidasi di `Invalidate()` (generation yang sama).
+- Done when: `go test ./internal/proxy/ ./internal/registry/` hijau; grep menunjukkan `ProviderModelRefs()` dipanggil di handler maksimal 1× per request; test `TestModelsEndpoint*` dan semua `TestVirtualKeyScope*` hijau.
+- Proof: `go test ./internal/proxy/ ./internal/registry/`
+- Touches: `internal/proxy/handler.go`, `internal/proxy/virtual_keys.go`, `internal/proxy/models_test.go`, `internal/proxy/virtual_keys_test.go`, `internal/registry/models.go` (bila cache)
+- Depends on: A12. Size: M.
+
+### A14: Proxy/Registry — `RoutingSnapshot` dibaca sekali per request (temuan 3.6)
+
+- Does: `internal/proxy/handler.go` `Handler` mengambil `rules, _ := p.registry.RoutingSnapshot()` sekali dan meneruskannya ke `candidates` dan `scopeDecision`; `internal/proxy/virtual_keys.go` `scopeDecision`/`scopedModelIDs` tidak memanggil `RoutingSnapshot()` lagi. Signature internal berubah, publik tidak.
+- Done when: `go test ./internal/proxy/` hijau (termasuk semua `TestRouting*`); `grep -n "RoutingSnapshot()" internal/proxy/virtual_keys.go` = 0 hasil.
+- Proof: `go test ./internal/proxy/ ./internal/registry/ && ! grep -n "RoutingSnapshot()" internal/proxy/virtual_keys.go`
+- Touches: `internal/proxy/handler.go`, `internal/proxy/virtual_keys.go`
+- Depends on: A13. Size: S.
+
+### A15: Proxy — helper request upstream bersama dan simplifikasi auth (temuan 4.5, 5.5)
+
+- Does: ekstrak `buildUpstreamRequest(ctx, st, body, cand, stream bool)` di `internal/proxy` yang dipakai `attempt` (`handler.go:386`) dan `streamAttempt` (`stream.go:158`) untuk URL `/chat/completions`, `rewriteModel`, header `Authorization`/`Content-Type`/`User-Agent`/`X-Request-Id` dan `Accept` khusus stream; hapus wrapper `Proxy.authenticate` (`handler.go:331-334`) dan kembalikan `authenticateFor` menjadi `(access.Principal, bool)` karena status tidak pernah dipakai pemanggil.
+- Done when: `go vet ./...` hijau; `go test ./internal/proxy/` hijau; blok set header upstream hanya ada di satu fungsi (grep `Authorization", "Bearer "` satu lokasi di paket proxy non-test).
+- Proof: `go vet ./... && go test ./internal/proxy/`
+- Touches: `internal/proxy/handler.go`, `internal/proxy/stream.go`
+- Depends on: A7. Size: S.
+
+### A16: Backend — hapus dead code dan simplify (temuan 5.4, 5.5, 5.6, 5.7, 6)
+
+- Does: hapus `usagelog.ErrQueueFull`, `usagelog.FormatID`, `usagelog.Store.Dropped`, `usagelog.Store.Summary` (ubah test `internal/usagelog/usagelog_test.go` ke `SummaryWindow`), `registry.Store.LastReloadError` (ubah test `internal/registry/registry_test.go` untuk assert error reload lewat `lastErr`? atau pertahankan dengan alasan; keputusan: hapus dan test memverifikasi snapshot tetap memakai data lama tanpa helper), `CostUSD.UnmarshalJSON`, `registryError.Unwrap`, `var _ = http.MethodGet` + import `net/http` di `internal/console/virtual_keys.go`, `WithCooldown` (`internal/proxy/handler.go:54-60`), `type UI struct{}`/`ui()` di `internal/console/pages.go` → fungsi langsung; hapus `onClick` mati pada tombol `Refresh models` yang `disabled` di `Providers.tsx:838-846` (atau buat tombol aktif dengan toast info — pilih: hapus `onClick` agar tidak ada cabang mati). Tipe `pkg/openaiapi` dipertahankan sesuai P2.
+- Done when: `go vet ./...` hijau; `go test ./...` hijau; grep simbol terhapus = 0 hasil; `(cd internal/console/ui && bun run build)` sukses; `go test ./internal/console/ -run UI` hijau.
+- Proof: `go vet ./... && go test ./... && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI`
+- Touches: `internal/usagelog/usagelog.go`, `internal/usagelog/usagelog_test.go`, `internal/registry/registry.go`, `internal/registry/registry_test.go`, `internal/registry/models.go`, `internal/console/virtual_keys.go`, `internal/proxy/handler.go`, `internal/console/pages.go`, `internal/console/ui/src/pages/Providers.tsx`, `internal/console/static/` (build)
+- Depends on: A15. Size: M.
+
+### A17: Frontend — hapus dead code (temuan 6)
+
+- Does: hapus `MoreIcon` (`AppShell.tsx:273`), `formatResetPeriod` (`format.ts:147`), tipe `UserRow`, `APIKeyView`, `IssuedAPIKey`, `VirtualKeyScopeInput`, `VirtualKeyLimitsInput` (`types.ts`), komponen `card.tsx`, `table.tsx`, `separator.tsx` (0 import), `Tooltip`/`TooltipTrigger`/`TooltipContent` dan `TooltipProvider` di `App.tsx` bila tidak dipakai, `AlertDialogTrigger`/`DialogTrigger` export bila tidak dipakai, varian `Badge` `warning`/`outline` dan `Button` size `lg` yang 0 pemakaian. Perbarui `docs/architecture/ui-system.md` tabel komponen shadcn agar sesuai kenyataan. `rememberAdminEmail` ditangani A5.
+- Done when: `(cd internal/console/ui && bun run build)` sukses (tsconfig `noUnusedLocals`); grep simbol terhapus = 0; `go test ./internal/console/ -run UI` hijau; `./scripts/ui-parity-check.sh` hijau.
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/layouts/AppShell.tsx`, `internal/console/ui/src/lib/format.ts`, `internal/console/ui/src/lib/types.ts`, `internal/console/ui/src/App.tsx`, `internal/console/ui/src/components/ui/{card,table,separator,tooltip,alert-dialog,dialog,badge,button}.tsx`, `internal/console/static/` (build)
+- Depends on: A8. Size: M.
+
+### A18: Console backend — helper routing bersama (temuan 4.1, 5.2)
+
+- Does: tambah helper di `internal/console` (mis. `helpers.go`): `parsePageQuery(c)` (default `page=1`, `page_size=10`, validasi 1..100 dengan pesan sama), `parseIDParam(raw, label)` (`sum` 422 `"id ... tidak valid"`), `decodeBodyOrFail`, `notFound(c)`; refactor `handleRoutingRules` (`handlers.go:247-345`), `handleProviderModels` (`handlers.go:471-546`) dan `listVirtualKeys` (`virtual_keys.go:129-159`) memakainya. Perilaku dan kode error tidak berubah.
+- Done when: test baru `TestParsePageQuery` (tabel valid/invalid: `page=0`, `page_size=0`, `page_size=101`, `page=abc`) hijau; semua test `internal/console/` hijau; tiga handler tidak lagi mendefinisikan parsing page/page_size sendiri (grep `c.Query("page_size")` = 1 lokasi di produksi).
+- Proof: `go test ./internal/console/`
+- Touches: `internal/console/helpers.go` (baru), `internal/console/handlers.go`, `internal/console/virtual_keys.go`, `internal/console/console_test.go`
+- Depends on: A16. Size: M.
+
+### A19: Platform/Access/Registry — helper bersama `IsUniqueViolation`, `TSLayout`, `SaveProvider` terpecah (temuan 4.6, 4.7, 5.1)
+
+- Does: pindahkan deteksi unique ke `internal/platform` `IsUniqueViolation(err)` (dipakai `internal/access` dan `internal/registry`, hapus `isUnique`/`isUniqueViolation` lokal); ekspor `platform.TSLayout`, `platform.FormatTS(t)`, `platform.ParseTS(s)` dan pakai di `access`, `registry`, `usagelog` (hapus `tsLayout`/`nowTS`/`formatTS` duplikat); pecah `registry.SaveProvider` (`internal/registry/registry.go:212-390`) dengan helper `applyConnections(tx, providerID, conns, ts)` dan persatukan cabang update connection (tanpa mengubah perilaku, `secret_enc` tetap di-set setelah id didapat).
+- Done when: test baru `TestIsUniqueViolation` dan `TestFormatParseTSRoundTrip` hijau; test lama `internal/access/`, `internal/registry/`, `internal/usagelog/`, `internal/platform/` hijau; `SaveProvider` memakai helper dan jumlah baris fungsi turun (catat angka di commit).
+- Proof: `go test ./internal/platform/ ./internal/access/ ./internal/registry/ ./internal/usagelog/`
+- Touches: `internal/platform/platform.go`, `internal/platform/platform_test.go`, `internal/access/access.go`, `internal/registry/registry.go`, `internal/usagelog/usagelog.go`
+- Depends on: A18. Size: M.
+
+### A20: UI — shared helpers dan DRY (temuan 4.2, 4.3, 4.4, 4.5, 4.8, 4.9, 4.10, 4.12)
+
+- Does: (a) `components/ui/inline-error.tsx` menggantikan `InlineError` di `Providers.tsx:74` dan `VirtualKeys.tsx:68` serta blok error inline serupa di `RoutingRules.tsx`; (b) `lib/logs.ts` berisi `rowTokens` dan `interface LogsPage` (dipakai `Dashboard.tsx` dan `Logs.tsx`); (c) hook `useProbe` di `lib/probe.ts` untuk `Providers.runProbe`, `RoutingRules.runProbe`, `RoutingRules.probeHop`; (d) gabungkan `probeReason`/`hopProbeReason` menjadi satu fungsi (input `{http_status,error_code,message}`); (e) `hostOf`/`providerHint` → satu helper di `lib/format.ts`; (f) `PAGE_SIZE = 10` di `lib/constants.ts` (dipakai 3 halaman); (g) `queryWindow` di `Logs.tsx` dihitung sekali per render (`useMemo`); (h) hapus import unused / `eslint-disable` dari `ScopeSelection` bila ada.
+- Done when: `(cd internal/console/ui && bun run build)` sukses; `go test ./internal/console/ -run UI` hijau; `./scripts/ui-parity-check.sh` hijau; `grep -c "function InlineError" internal/console/ui/src` = 1 (hanya di komponen baru), `grep -c "function rowTokens" ...` = 1, `grep -c "function hostOf\|function providerHint" ...` = 1.
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/components/ui/inline-error.tsx` (baru), `internal/console/ui/src/lib/logs.ts` (baru), `internal/console/ui/src/lib/probe.ts`, `internal/console/ui/src/lib/format.ts`, `internal/console/ui/src/lib/constants.ts` (baru), `internal/console/ui/src/pages/{Providers,RoutingRules,VirtualKeys,Dashboard,Logs}.tsx`, `internal/console/static/` (build)
+- Depends on: A17. Size: M.
+
+### A21: UI — pecah halaman besar menjadi komponen (temuan 5.3)
+
+- Does: pecah `internal/console/ui/src/pages/Providers.tsx` (1718 baris) menjadi `ProviderDialog.tsx`, `KeyDialog.tsx`, `ModelDialog.tsx` dan section bila perlu; `RoutingRules.tsx` (1228 baris) → `RuleDialog.tsx`; `VirtualKeys.tsx` (1063 baris) → `VirtualKeyDialog.tsx` + `SecretBlock.tsx`. Tidak mengubah copy, label, `aria-label`, struktur visual, atau perilaku (semua string yang dicek `ui_test.go` dan `ui-parity-check.sh` tetap ada di file yang dicari script atau script diperbarui).
+- Done when: `(cd internal/console/ui && bun run build)` sukses; `go test ./internal/console/ -run UI` hijau; `./scripts/ui-parity-check.sh` hijau; `wc -l` tiap file baru ≤ 700 baris (catat angka di commit).
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/pages/Providers.tsx`, `RoutingRules.tsx`, `VirtualKeys.tsx`, `internal/console/ui/src/pages/dialogs/*` (baru), `internal/console/static/` (build)
+- Depends on: A20. Size: M.
+
+### A22: Docs, bundle sinkron, dan gate final (temuan 1.5, 2.5, 4.12, 6)
+
+- Does: perbarui `docs/architecture/ui-system.md` (daftar komponen shadcn sesuai pemakaian, halaman hasil pecahan), `docs/architecture/data.md`/`architecture.md` bila ada perubahan perilaku (batas cache policy), `tasks/todo.md`; jalankan `bun run build` terakhir agar `internal/console/static/` sinkron dengan `src`; jalankan semua gate.
+- Done when: `make verify` exit 0, `./scripts/verify.sh` exit 0 (termasuk smoke F0–F8), `./scripts/ui-parity-check.sh` exit 0, `go test -race ./...` exit 0; tidak ada file terubah di luar daftar sentuh (`git status --short`).
+- Proof: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...`
+- Touches: `docs/architecture/ui-system.md`, `docs/architecture/architecture.md`, `docs/architecture/data.md`, `tasks/plan.md`, `tasks/todo.md`, `internal/console/static/` (build)
+- Depends on: A19, A21. Size: M.
+
+**Checkpoint CP-A4 (final)** — setelah A22: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh` + `go test -race ./...`; update `tasks/todo.md`.
+
+| Unit | Size | Depends on | Proof |
+|---|---|---|---|
+| A1 pragma per koneksi | S | none | `go test ./internal/platform/ && go test -race ./internal/platform/ && ./scripts/data-check.sh` |
+| A2 stream non-200 relay | S | none | `go test ./internal/proxy/ -run 'SSE|Routing' && go test ./internal/proxy/` |
+| A3 hapus ModelPairs mati | S | none | `go test ./internal/access/ ./internal/proxy/ && ! grep -rn "ModelPairs" internal --include='*.go'` |
+| A4 pesan error console bersih | S | none | `go test ./internal/console/ ./test/e2e/` |
+| A5 email admin di menu akun | S | none | `go test ./internal/console/ && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI` |
+| A6 rate limiter eviction | S | none | `go test ./internal/proxy/ -run 'RateLimit'` |
+| A7 failover/probe weights prune | S | none | `go test ./internal/proxy/ ./internal/registry/` |
+| A8 idle timer + cursors + policy cache | M | none | `go test ./internal/proxy/ -run SSE && go test ./internal/access/ && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI` |
+| A9 ListProviders 1 query | S | none | `go test ./internal/registry/` |
+| A10 listVirtualKeys lookup sekali | S | A9 | `go test ./internal/console/ -run 'VirtualKey'` |
+| A11 ListUsers/ListRules 1 query | S | A9 | `go test ./internal/access/ ./internal/registry/` |
+| A12 lookup model langsung + batch nama key | M | A11 | `go test ./internal/access/ ./internal/registry/ ./internal/console/` |
+| A13 ProviderModelRefs sekali/cache | M | A12 | `go test ./internal/proxy/ ./internal/registry/` |
+| A14 RoutingSnapshot sekali | S | A13 | `go test ./internal/proxy/ ./internal/registry/` |
+| A15 proxy request helper + auth | S | A7 | `go vet ./... && go test ./internal/proxy/` |
+| A16 dead code + simplify backend | M | A15 | `go vet ./... && go test ./... && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI` |
+| A17 dead code frontend | M | A8 | `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
+| A18 console handler helpers | M | A16 | `go test ./internal/console/` |
+| A19 platform/registry helpers + SaveProvider | M | A18 | `go test ./internal/platform/ ./internal/access/ ./internal/registry/ ./internal/usagelog/` |
+| A20 shared helpers + DRY UI | M | A17 | `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
+| A21 pecah halaman besar | M | A20 | `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh` |
+| A22 docs + bundle + gate final | M | A19, A21 | `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...` |
+
+## Routing v9 (2026-12-28) — Penutupan sisa temuan audit v8 (audit-verify 2026-12-27)
+
+Restated request: seluruh temuan laporan audit codebase yang masih tersisa setelah v8 (temuan 4.11, paruh copy-on-write 3.6, sisa literal 4.7, helper 5.2 yang belum dibuat, sisa cabang 5.1, sisa komponen besar 5.3, sisa dead code A16 dan docs drift) ditutup dengan perubahan yang dibuktikan check otomatis, dan repo tetap hijau di setiap unit.
+
+Bukti sisa (diverifikasi 2026-12-28 di HEAD 44d686c): 4.11 tidak disebut di `tasks/plan.md`/`tasks/todo.md` (0 hasil) sementara 3 `<table>` + 3 `role="table"` + 6 wrapper card identik masih ada; `Snapshot`/`RoutingSnapshot` masih `make`+`copy` per panggilan; literal `"2006-01-02T15:04:05.000Z"` masih 2× di luar const `TSLayout`; `helpers.go` hanya berisi `parsePageQuery`+`parseIDParam` dengan 16 string 404 dan 10 string body-JSON identik; `updateConnection` masih 4 `UPDATE connections`; `Providers.tsx` 1166 baris (>700); field `dropped`+`mu` di `usagelog.go` dan 2 dependency npm tak terpakai masih ada; `ProviderView` TS punya `created_at`/`updated_at` yang tidak dikirim backend; docs masih menyebut `ErrQueueFull`, `usagelog.Summary`, gap token yang sudah ada, dan "Models table ... no backend implementation yet".
+
+Primary skill: `se-test-first` (tiap unit mulai dari check merah), lalu `se-implement-in-slices`. Tidak ada perubahan kontrak `/v1` atau skema DB; O7/O3 hanya penegasan teks read-only.
+
+### Asumsi dan pertanyaan terbuka (minta persetujuan sebelum mulai A23)
+
+| # | Asumsi / pertanyaan | Dampak bila salah |
+|---|---|---|
+| P1 | A26 (3.6 COW): `Snapshot()`/`RoutingSnapshot()` mengembalikan slice snapshot internal (tanpa salin per panggilan); pemanggil wajib menganggapnya read-only, reload mengganti slice (copy-on-write). `ProviderModelRefs()` tetap menyalin karena test `TestProviderModelRefsCacheInvalidated` mengunci kontrak mutation-safe. | Bila owner ingin semua pemanggil tetap dapat memutasi hasil, batalkan A26 dan dokumentasikan biaya salin per request di O3. |
+| P2 | A33: `ProviderView.created_at`/`updated_at` di `types.ts` dihapus (backend O7 tidak pernah mengirimnya; UI tidak membacanya). Alternatif: tambahkan field ke backend + kontrak O7 (menambah operasi/field publik). | Bila owner ingin field itu ada, A33 jadi perubahan kontrak O7 (tambah field + docs + test). |
+| P3 | A32: nama file baru `internal/console/ui/src/pages/sections/ProviderKeysSection.tsx` dan `ProviderModelsSection.tsx`; `scripts/ui-parity-check.sh` diubah agar ikut grep file section (pola sama seperti dialog). | Bila owner ingin nama lain/lokasi lain, ganti nama sebelum A32. |
+| P4 | A34: ADR-5/ADR-11 hanya diberi anotasi koreksi (bukan menulis ulang keputusan); keputusan aslinya tetap. | Bila owner ingin ADR lama tidak disentuh sama sekali, A34 hanya memperbaiki ui-system.md, contracts.md, dan .verify/features. |
+| P5 | Di luar cakupan (tidak ditandai laporan): `Logs.tsx` 728 baris (>700) tidak dipecah; `TooltipProvider` tetap dipertahankan (dipakai `App.tsx`). | Bila owner ingin Logs ikut dipecah, tambahkan unit setelah A32. |
+
+### Dependency graph
+
+```mermaid
+flowchart TD
+  A23[A23 shared native table markup] --> A24[A24 shared grid header + TableCard]
+  A24 --> A25[A25 RuleDialog banner pakai InlineError]
+  A25 --> CP1[CP-V9-1]
+  A26[A26 snapshot COW tanpa copy] --> CP2[CP-V9-2]
+  A27[A27 literal timestamp → FormatTS] --> CP2
+  CP2 --> A28[A28 notFound helper 404]
+  A28 --> A29[A29 decode body helper 400]
+  A29 --> A30[A30 parseID helper + pesan model_id]
+  A30 --> CP3[CP-V9-3]
+  CP3 --> A31[A31 updateConnection satu jalur]
+  A31 --> A32[A32 pecah Providers jadi section]
+  A32 --> A33[A33 sisa dead code + deps + tipe]
+  A33 --> A34[A34 docs sync + tick todo]
+  A34 --> CP4[CP-V9-4 final]
+```
+
+Paralel aman: A26, A27, A31 (file berbeda). Harus berurutan: A23 → A24 (komponen bersama di `table.tsx`); A28 → A29 → A30 (semua menyentuh `helpers.go`/`handlers.go`); A32 setelah A24 (Providers.tsx sama); A34 terakhir.
+
+### Checkpoints
+
+| CP | Setelah | Isi |
+|---|---|---|
+| CP-V9-1 | A25 | `make verify && go test -race ./...` |
+| CP-V9-2 | A27 | `make verify && ./scripts/verify.sh` |
+| CP-V9-3 | A30 | `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` |
+| CP-V9-4 | A34 | `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...` |
+
+### Units
+
+### A23: UI — markup `<table>` native memakai komponen bersama (temuan 4.11 bagian 1)
+
+- Does: tambah `internal/console/ui/src/components/ui/table.tsx` berisi `TableCard` (wrapper `overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-card)]`), `Table`, `TableHead` (`<thead className="bg-[var(--color-muted)]">`) dan `TH` (kelas standar `text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]` + prop align/width/children); pakai di 2 tabel `Providers.tsx` (Configuration keys ~596, Models ~824) dan 1 tabel `RoutingRules.tsx` (~222) beserta wrapper card-nya. Tidak mengubah copy, label, `scope="col"`, `aria-label`, ukuran baris, atau urutan kolom.
+- Done when: `grep -rn '<table' internal/console/ui/src/pages/*.tsx` = 0; `grep -rn '<thead className="bg-\[var(--color-muted)\]"' internal/console/ui/src/pages/*.tsx` = 0; `grep -rn 'overflow-hidden rounded-\[var(--radius-lg)\]' internal/console/ui/src/pages/Providers.tsx internal/console/ui/src/pages/RoutingRules.tsx` = 0; bundle build sukses; `go test ./internal/console/ -run UI` hijau; `./scripts/ui-parity-check.sh` hijau (string Providers tetap ada di file yang dicari script).
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(grep -rn '<table' internal/console/ui/src/pages/*.tsx | wc -l)" -eq 0`
+- Touches: `internal/console/ui/src/components/ui/table.tsx` (baru), `internal/console/ui/src/pages/Providers.tsx`, `internal/console/ui/src/pages/RoutingRules.tsx`, `internal/console/static/` (build)
+- Depends on: none. Size: M.
+
+### A24: UI — header grid `role="table"` dan wrapper card memakai komponen bersama (temuan 4.11 bagian 2)
+
+- Does: tambah `GridTableHeader` (baris header `role="row"` berkelas `grid ... bg-[var(--color-muted)] px-4` dengan array kolom + align kanan untuk kolom numerik) di `table.tsx`; ganti baris header `role="table"` di `Dashboard.tsx` (~34), `Logs.tsx` (~572), `VirtualKeys.tsx` (~181) dan ganti 3 wrapper `overflow-hidden rounded-[var(--radius-lg)] ...` (Dashboard ~407, Logs ~565, VirtualKeys ~171) dengan `TableCard`. Markup sel/baris lain tidak berubah.
+- Done when: `grep -rn 'bg-\[var(--color-muted)\] px-4' internal/console/ui/src/pages/*.tsx` = 0; `grep -rn 'overflow-hidden rounded-\[var(--radius-lg)\]' internal/console/ui/src/pages/*.tsx` = 0; build + UI tests + parity hijau.
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(grep -rn 'bg-\[var(--color-muted)\] px-4' internal/console/ui/src/pages/*.tsx | wc -l)" -eq 0 && test "$(grep -rn 'overflow-hidden rounded-\[var(--radius-lg)\]' internal/console/ui/src/pages/*.tsx | wc -l)" -eq 0`
+- Touches: `internal/console/ui/src/components/ui/table.tsx`, `internal/console/ui/src/pages/Dashboard.tsx`, `internal/console/ui/src/pages/Logs.tsx`, `internal/console/ui/src/pages/VirtualKeys.tsx`, `internal/console/static/` (build)
+- Depends on: A23. Size: M.
+
+### A25: UI — banner error RuleDialog memakai `InlineError` (sisa temuan 4.2)
+
+- Does: ganti blok `<div role="alert" className="rounded-[var(--radius-md)] bg-[var(--color-destructive-muted)] ...">{bannerError}</div>` di `internal/console/ui/src/pages/dialogs/RuleDialog.tsx` (~373-380) dengan `<InlineError message={bannerError} />` (komponen yang sama, kelas identik).
+- Done when: `grep -c 'bg-\[var(--color-destructive-muted)\]' internal/console/ui/src/pages/dialogs/RuleDialog.tsx` = 0 dan `grep -c '<InlineError'` ≥ 1; build + UI tests + parity hijau.
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(grep -c 'bg-\[var(--color-destructive-muted)\]' internal/console/ui/src/pages/dialogs/RuleDialog.tsx)" -eq 0`
+- Touches: `internal/console/ui/src/pages/dialogs/RuleDialog.tsx`, `internal/console/static/` (build)
+- Depends on: A24. Size: XS.
+
+### A26: Registry — snapshot immutable, tanpa salin per panggilan (sisa temuan 3.6)
+
+- Does: `internal/registry/registry.go` `Snapshot()` dan `internal/registry/routing.go` `RoutingSnapshot()` mengembalikan slice `s.snapshot`/`s.routingSnapshot` langsung (tanpa `make`+`copy` per panggilan); reload tetap membangun slice baru lalu menukar pointer di bawah lock (copy-on-write). Perbarui teks `docs/architecture/contracts.md` O3: slice yang dikembalikan read-only dan dipakai bersama, pemanggil tidak boleh memutasi; reload mengganti slice. `ProviderModelRefs()` tidak diubah (tetap menyalin; test mutation-safety dipertahankan).
+- Done when: test baru `TestSnapshotNoCopyPerCall` dan `TestRoutingSnapshotNoCopyPerCall`: dua panggilan dalam generasi sama berbagi backing array (`&snap1[0] == &snap2[0]`; untuk rule juga `&rules1[0].Hops[0] == &rules2[0].Hops[0]`), setelah `Invalidate()` backing array baru dan slice lama tetap berisi nilai lama; tidak ada `out := make([]Connection` / `out := make([]RoutingRule` di kedua fungsi; semua test registry/proxy/console hijau dan `go test -race ./internal/registry/` hijau.
+- Proof: `go test ./internal/registry/ ./internal/proxy/ ./internal/console/ && go test -race ./internal/registry/ && ! grep -n 'out := make(\[\]Connection\|out := make(\[\]RoutingRule' internal/registry/registry.go internal/registry/routing.go`
+- Touches: `internal/registry/registry.go`, `internal/registry/routing.go`, `internal/registry/registry_test.go`, `internal/registry/routing_test.go`, `docs/architecture/contracts.md`
+- Depends on: none. Size: M.
+
+### A27: Platform/UsageLog — literal layout timestamp tersisa pakai `platform.FormatTS` (sisa temuan 4.7)
+
+- Does: ganti `time.Now().UTC().Format("2006-01-02T15:04:05.000Z")` di `internal/platform/platform.go:224` (`recordVersion`, pakai `FormatTS(...)`) dan di `internal/usagelog/usagelog.go:333` (`PurgeOnce` cutoff, pakai `platform.FormatTS(...)`) sehingga literal hanya ada di definisi `TSLayout`.
+- Done when: literal `"2006-01-02T15:04:05.000Z"` muncul tepat 1× di Go non-test (const `TSLayout`); `go test ./internal/platform/ ./internal/usagelog/` hijau.
+- Proof: `go test ./internal/platform/ ./internal/usagelog/ && test "$(grep -rn '"2006-01-02T15:04:05.000Z"' internal pkg cmd --include='*.go' | grep -v _test | wc -l)" -eq 1`
+- Touches: `internal/platform/platform.go`, `internal/usagelog/usagelog.go`
+- Depends on: none. Size: XS.
+
+### A28: Console — helper `notFound(c)` menggantikan 16 respons 404 berulang (temuan 5.2 bagian 1)
+
+- Does: tambah `func (k *Console) notFound(c fiber.Ctx) error` di `internal/console/helpers.go` yang mengembalikan `404 not_found "resource admin tidak dikenal"`; ganti 16 pemanggilan identik di `console.go` (1), `handlers.go` (12), `virtual_keys.go` (3).
+- Done when: string `"resource admin tidak dikenal"` muncul 1× di Go non-test (hanya `helpers.go`); test baru `TestNotFoundHelper` (rute admin tak dikenal → 404 `not_found` dengan pesan sama) hijau; semua test console/e2e hijau.
+- Proof: `go test ./internal/console/ ./test/e2e/ && test "$(grep -rn 'resource admin tidak dikenal' internal/console/*.go | grep -v _test | wc -l)" -eq 1`
+- Touches: `internal/console/helpers.go`, `internal/console/console.go`, `internal/console/handlers.go`, `internal/console/virtual_keys.go`, `internal/console/console_test.go`
+- Depends on: none (setelah CP-V9-2). Size: S.
+
+### A29: Console — helper decode body menggantikan 10 penanganan body invalid (temuan 5.2 bagian 2)
+
+- Does: tambah helper di `helpers.go` (mis. `decodeBodyOrFail(c, label, decode func([]byte) error)` untuk decoder registry/virtual key dan `bindBodyOrFail(c, dst, label)` untuk `c.Bind().Body`) yang memetakan body invalid ke `400 invalid_request` dengan teks pesan yang ada (`"body bukan JSON <label> yang valid"`, tanpa label bila kosong); ganti 10 blok di `handlers.go` (user, apikey, probe, routing rule ×2, provider, model ×2) dan `virtual_keys.go` (×2). Semua teks pesan per resource identik dengan sebelumnya.
+- Done when: string `body bukan JSON` hanya ada di `helpers.go`; test baru `TestInvalidBodyMessages` memeriksa tiap resource (user, apikey generik, probe, routing rule, provider, model, virtual key) → 400 `invalid_request` dengan pesan persis lama; `c.Bind().Body` hanya dipanggil di `helpers.go`; semua test console/e2e hijau.
+- Proof: `go test ./internal/console/ ./test/e2e/ && test "$(grep -rn 'body bukan JSON' internal/console/*.go | grep -v _test | wc -l)" -eq 1 && test "$(grep -rn 'c.Bind().Body' internal/console/*.go | grep -v _test | wc -l)" -eq 1`
+- Touches: `internal/console/helpers.go`, `internal/console/handlers.go`, `internal/console/virtual_keys.go`, `internal/console/console_test.go`
+- Depends on: A28. Size: S.
+
+### A30: Console — helper parse ID untuk sisa 9 `strconv.ParseInt` + pesan `model_id` (temuan 5.2 bagian 3)
+
+- Does: perluas `helpers.go` (mis. `parseIDMsg(raw, msg string)` atau `parseIDParam` dengan pesan eksplisit) agar 9 pemanggilan `strconv.ParseInt` di `handlers.go` (user_id ×2, id apikey, id provider ×4 — `PUT /providers/{id}` harus tetap menerima id 0 untuk create, id query user_id di logs) memakai helper dengan pesan persis seperti sekarang; pulihkan pesan `model_id tidak valid` (kini berubah jadi `id model tidak valid` sejak A18) lewat helper tersebut. `auth.go` (parse klaim token) tidak disentuh.
+- Done when: `grep -c 'strconv.ParseInt'` di `handlers.go` dan `virtual_keys.go` = 0; test baru `TestParseIDHelpers` (non-angka/0/negatif untuk tiap pesan) hijau; test lama `PUT /admin/api/providers/0` (create), `/providers/abc/models`, `/routing-rules/abc`, `/virtual-keys/abc` tetap hijau; `go test ./internal/console/ ./test/e2e/` hijau.
+- Proof: `go test ./internal/console/ ./test/e2e/ && test "$(grep -rn 'strconv.ParseInt' internal/console/handlers.go internal/console/virtual_keys.go | wc -l)" -eq 0`
+- Touches: `internal/console/helpers.go`, `internal/console/handlers.go`, `internal/console/virtual_keys.go`, `internal/console/console_test.go`
+- Depends on: A29. Size: S.
+
+### A31: Registry — `updateConnection` satu jalur UPDATE dinamis (sisa temuan 5.1)
+
+- Does: tulis ulang `updateConnection` (`internal/registry/registry.go:330-367`) agar membangun daftar `SET` dinamis (atau satu UPDATE metadata enabled/weight/updated_at + satu UPDATE secret hanya bila `APIKey != ""`), menghapus 4 cabang SQL yang nyaris identik; perilaku tersimpan (secret, fingerprint, prefix, enabled, weight, updated_at) tidak berubah.
+- Done when: `updateConnection` memuat ≤2 `UPDATE connections`; test baru `TestUpdateConnectionCombinations` (tabel: APIKey kosong/isi × Weight nil/isi) memverifikasi weight dipertahankan/diubah, fingerprint secret dipertahankan/diubah, enabled berubah; semua test registry hijau dan `go tool cover` untuk `updateConnection` 100%.
+- Proof: `go test ./internal/registry/ && test "$(sed -n '/^func (s \*Store) updateConnection/,/^}/p' internal/registry/registry.go | grep -c 'UPDATE connections')" -le 2`
+- Touches: `internal/registry/registry.go`, `internal/registry/registry_test.go`
+- Depends on: none (setelah CP-V9-3). Size: S.
+
+### A32: UI — pecah `Providers.tsx` menjadi section ≤700 baris (sisa temuan 5.3)
+
+- Does: pindahkan `<section aria-label="Configuration keys">` (~551-760) ke `internal/console/ui/src/pages/sections/ProviderKeysSection.tsx` dan `<section aria-label="Models">` (~761-1069) ke `ProviderModelsSection.tsx` dengan props/callback yang sama (selected, models*, probing, runProbe, dialog openers, delete targets) sehingga `Providers.tsx` ≤700 baris; perbarui `scripts/ui-parity-check.sh` agar ikut grep file section untuk string Providers (pola sama dengan dialog). Tidak mengubah copy, label, `aria-label`, struktur visual, atau perilaku.
+- Done when: `wc -l internal/console/ui/src/pages/Providers.tsx` ≤ 700 dan tiap file baru ≤ 700 (catat angka di commit); build + UI tests + parity hijau; `./scripts/verify.sh` (smoke f0–f8) hijau.
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(wc -l < internal/console/ui/src/pages/Providers.tsx)" -le 700`
+- Touches: `internal/console/ui/src/pages/Providers.tsx`, `internal/console/ui/src/pages/sections/ProviderKeysSection.tsx` (baru), `internal/console/ui/src/pages/sections/ProviderModelsSection.tsx` (baru), `scripts/ui-parity-check.sh`, `internal/console/static/` (build)
+- Depends on: A24 (dan A25). Size: M.
+
+### A33: Sisa dead code — field `dropped`/`mu`, dependency npm tak terpakai, drift tipe `ProviderView` (sisa temuan 6/A16/A17)
+
+- Does: hapus field `dropped` + `mu sync.Mutex` dan lock di `Submit` pada `internal/usagelog/usagelog.go` (yatim setelah `Store.Dropped()` dihapus di A16); hapus dependency `@radix-ui/react-separator` dan `@radix-ui/react-tabs` dari `internal/console/ui/package.json` + `bun.lock`; hapus `created_at`/`updated_at` dari `ProviderView` di `internal/console/ui/src/lib/types.ts` agar sama dengan `registry.ProviderView` (O7).
+- Done when: tidak ada `dropped`/`s.mu` di `usagelog.go`; tidak ada `react-separator`/`react-tabs` di package.json/bun.lock; `ProviderView` TS punya 5 field (`id,name,base_url,enabled,connections`); `go test ./internal/usagelog/ ./internal/console/`, `go test -race ./internal/usagelog/`, `bun install --frozen-lockfile && bun run build`, `ui-parity-check.sh` hijau.
+- Proof: `go test ./internal/usagelog/ ./internal/console/ && go test -race ./internal/usagelog/ && (cd internal/console/ui && bun install --frozen-lockfile && bun run build) && ! grep -q 'react-separator\|react-tabs' internal/console/ui/package.json internal/console/ui/bun.lock && ! grep -n 'dropped\|s\.mu' internal/usagelog/usagelog.go`
+- Touches: `internal/usagelog/usagelog.go`, `internal/console/ui/package.json`, `internal/console/ui/bun.lock`, `internal/console/ui/src/lib/types.ts`, `internal/console/static/` (build)
+- Depends on: A32 (hindari konflik build static). Size: S.
+
+### A34: Docs sinkron dengan kode + tick todo v9 (docs drift v8/v9)
+
+- Does: perbarui `docs/architecture/ui-system.md` (hapus klaim gap token `--opacity-muted/--opacity-disabled/--font-weight-*/fontFeature-numeric/--ease-linear/--text-body--letter-spacing` yang sudah ada di `globals.css`; perbaiki jumlah var `@theme` ke angka nyata; ganti `usagelog.Summary(ctx, from)` → `usagelog.SummaryWindow(ctx, from, to)`; ganti baris "Models table ... no backend implementation yet" menjadi implemented X1–X8), `docs/architecture/contracts.md` (O4 Failures: buang simbol `ErrQueueFull` yang sudah dihapus A16, jelaskan fallback sinkron saat antrean penuh), `docs/architecture/decisions/ADR-5-...md` (hapus `ErrQueueFull` dari checklist), `ADR-11-...md` (anotasi `Summary(ctx, from)` dihapus A16; hanya `SummaryWindow`), `.verify/features/f6-dashboard.md` (rujuk `SummaryWindow`); tick `tasks/todo.md` v9.
+- Done when: `grep -rn 'ErrQueueFull\|usagelog\.Summary\b\|98 vars\|no backend implementation yet\|belum didefinisikan\|belum ada di'` di `docs/` dan `.verify/features/` = 0; `./scripts/contract-check.sh`, `./scripts/arch-check.sh`, `./scripts/data-check.sh`, `./scripts/ui-parity-check.sh` exit 0; semua kotak v9 di `tasks/todo.md` `[x]`.
+- Proof: `! grep -rn 'ErrQueueFull\|usagelog\.Summary\b\|98 vars\|no backend implementation yet\|belum didefinisikan\|belum ada di' docs/ .verify/features/ && ./scripts/contract-check.sh && ./scripts/arch-check.sh && ./scripts/data-check.sh && ./scripts/ui-parity-check.sh`
+- Touches: `docs/architecture/ui-system.md`, `docs/architecture/contracts.md`, `docs/architecture/decisions/ADR-5-async-request-log-1-day-retention.md`, `docs/architecture/decisions/ADR-11-log-enrichment-dashboard-logs.md`, `.verify/features/f6-dashboard.md`, `tasks/todo.md`
+- Depends on: A33 (dan semua unit sebelumnya). Size: M.
+
+**Checkpoint CP-V9-4 (final)** — setelah A34: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh` + `go test -race ./...`; update `tasks/todo.md`.
+
+| Unit | Size | Depends on | Proof |
+|---|---|---|---|
+| A23 shared native table markup | M | none | `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(grep -rn '<table' internal/console/ui/src/pages/*.tsx | wc -l)" -eq 0` |
+| A24 shared grid header + TableCard | M | A23 | `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(grep -rn 'bg-\[var(--color-muted)\] px-4' internal/console/ui/src/pages/*.tsx | wc -l)" -eq 0` |
+| A25 RuleDialog banner InlineError | XS | A24 | `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(grep -c 'bg-\[var(--color-destructive-muted)\]' internal/console/ui/src/pages/dialogs/RuleDialog.tsx)" -eq 0` |
+| A26 snapshot COW tanpa salin | M | none | `go test ./internal/registry/ ./internal/proxy/ ./internal/console/ && go test -race ./internal/registry/ && ! grep -n 'out := make(\[\]Connection\|out := make(\[\]RoutingRule' internal/registry/registry.go internal/registry/routing.go` |
+| A27 literal timestamp → FormatTS | XS | none | `go test ./internal/platform/ ./internal/usagelog/ && test "$(grep -rn '"2006-01-02T15:04:05.000Z"' internal pkg cmd --include='*.go' | grep -v _test | wc -l)" -eq 1` |
+| A28 notFound helper 404 | S | none | `go test ./internal/console/ ./test/e2e/ && test "$(grep -rn 'resource admin tidak dikenal' internal/console/*.go | grep -v _test | wc -l)" -eq 1` |
+| A29 decode body helper 400 | S | A28 | `go test ./internal/console/ ./test/e2e/ && test "$(grep -rn 'body bukan JSON' internal/console/*.go | grep -v _test | wc -l)" -eq 1` |
+| A30 parseID helper + pesan model_id | S | A29 | `go test ./internal/console/ ./test/e2e/ && test "$(grep -rn 'strconv.ParseInt' internal/console/handlers.go internal/console/virtual_keys.go | wc -l)" -eq 0` |
+| A31 updateConnection satu jalur | S | none | `go test ./internal/registry/ && test "$(sed -n '/^func (s \*Store) updateConnection/,/^}/p' internal/registry/registry.go | grep -c 'UPDATE connections')" -le 2` |
+| A32 pecah Providers jadi section | M | A24 | `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(wc -l < internal/console/ui/src/pages/Providers.tsx)" -le 700` |
+| A33 sisa dead code + deps + tipe | S | A32 | `go test ./internal/usagelog/ ./internal/console/ && go test -race ./internal/usagelog/ && (cd internal/console/ui && bun install --frozen-lockfile && bun run build)` |
+| A34 docs sync + tick todo | M | A33 | `! grep -rn 'ErrQueueFull\|usagelog\.Summary\b\|98 vars\|no backend implementation yet\|belum didefinisikan\|belum ada di' docs/ .verify/features/ && ./scripts/contract-check.sh && ./scripts/arch-check.sh && ./scripts/data-check.sh && ./scripts/ui-parity-check.sh` |
+
+## Routing v10 (2026-12-28) — Penutupan regresi dan sisa audit v8/v9 secara nyata
+
+Restated request: semua temuan yang masih tersisa/regresi setelah remediasi v8/v9 (R1 path DB relatif, R2 bobot failover multi-hop, R3 sisa InlineError, R4 sisa wrapper empty-state/card, R5 docs drift ui-system, R6 sisa blok parseID 422, R7 tipe openaiapi dead di produksi, R8 TooltipProvider tanpa konsumen, R9 ketidaksesuaian plan/di luar cakupan) ditutup dengan perubahan yang dibuktikan check otomatis, dan repo tetap hijau di setiap unit.
+
+Bukti sisa (diverifikasi 2026-12-28 di HEAD `f9b0959`, branch `dev`, working tree bersih):
+1. **R1 (KRITIS, regresi A1):** `internal/platform/platform.go:138-140` `sqliteDSN` memakai `url.URL{Scheme:"file", Path:path}` tanpa `OmitHost`, sehingga path relatif menghasilkan `file://goga.db?...`. `modernc.org/sqlite` menolak: `SQL logic error: invalid uri authority`. Binary build dengan `GOGA_DB` default `goga.db` (`cmd/goga/main.go:54`, `README.md:24`) exit 1: `platform: inspect schema_migrations: SQL logic error: invalid uri authority: goga.db?...`. `TestPragmasApplyToEveryPoolConnection` memakai `t.TempDir()` (absolut), jadi lolos.
+2. **R2 (TINGGI, regresi A7):** `internal/proxy/failover.go:49-59` `order` memangkas `f.weights` terhadap `conns` (subset per hop). `internal/proxy/handler.go:229-240` memanggil `order(subset)` per hop pada routing rule, sehingga panggilan hop fallback memangkas bobot connection hop target setiap request. Uji sementara: weight 10:20 satu hop tanpa fallback → `[2 1 2 2 1 2]`; dengan fallback → `[2 2 2 2 2 2]`. `internal/registry/probe.go:128-137` `pickWeighted` punya pola sama (pemangkasan terhadap `conns` provider yang di-probe).
+3. **R3 (RENDAH, sisa 4.2):** `internal/console/ui/src/pages/dialogs/VirtualKeyDialog.tsx:359-365` menyalin kelas `InlineError` (`rounded-[var(--radius-md)] bg-[var(--color-destructive-muted)] px-3 py-2 ...`) alih-alih memakai `<InlineError>`.
+4. **R4 (RENDAH, sisa 4.11):** 5 blok empty-state `flex flex-col items-center gap-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-card)] ... text-center` masih inline di `Providers.tsx:447`, `sections/ProviderKeysSection.tsx:63`, `Logs.tsx:536`, `RoutingRules.tsx:209`, `VirtualKeys.tsx:161`, padahal `components/ui/empty-state.tsx` ada (dipakai Dashboard/Logs); 2 blok error card `items-start ... p-6` juga inline di `RoutingRules.tsx:202`, `VirtualKeys.tsx:154`.
+5. **R5 (RENDAH, docs drift):** `docs/architecture/ui-system.md:18` masih menyebut "rows marked **gap**" padahal grep `\*\*gap\*\*` = 0; tabel shadcn (`ui-system.md:36-62`) belum mencantumkan `components/ui/table.tsx` (`Table/TableHead/TH/TableCard/GridTableHeader`, dipakai 6 file).
+6. **R6 (RENDAH, sisa 5.2):** 12 blok identik `if err != nil { return k.fail(c, 422, openaiapi.CodeValidationFailed, err.Error()) }` di `internal/console/handlers.go:122,154,171,188,209,232,239,250,302,429,504` dan `internal/console/virtual_keys.go:106`.
+7. **R7 (RENDAH, assumption P2):** `pkg/openaiapi/types.go:22,30,40` (`Choice`, `Completion`, `Chunk`) hanya dipakai `pkg/openaiapi/errors_test.go:100-148`; tidak ada kode produksi. (`Message` TETAP dipakai `ChatRequest.Messages []Message` di `pkg/openaiapi/types.go:52` — bukan dead code.)
+8. **R8 (RENDAH, assumption P5):** `internal/console/ui/src/App.tsx:3,38,61` membungkus app dengan `TooltipProvider`; `components/ui/tooltip.tsx` hanya mengekspor `TooltipProvider`; `@radix-ui/react-tooltip` di `internal/console/ui/package.json:23` dan `bun.lock:19,115`; 0 konsumen Tooltip.
+9. **R9 (INFO):** `tasks/plan.md:1120` menulis `ProviderView` TS "6 field" (padahal 5: `internal/console/ui/src/lib/types.ts:64-70`); `internal/console/ui/src/pages/Logs.tsx` 721 baris (>700, P5).
+
+Primary skill: `se-test-first` (setiap unit mulai dari check yang merah tanpa perubahan), lalu `se-implement-in-slices`. Tidak ada perubahan kontrak publik `/v1` atau skema DB.
+
+### Asumsi dan keputusan (perlu persetujuan owner sebelum mulai)
+
+| # | Asumsi / keputusan | Dampak bila owner menolak |
+|---|---|---|
+| P1 | R7: hapus `openaiapi.Choice`, `Completion`, `Chunk` + `TestCompletionAndChunkRoundTrip` dan helper `ptr` di `pkg/openaiapi/errors_test.go`; `Message` dipertahankan karena dipakai `ChatRequest`. Kontrak wire O1 tetap didokumentasikan di `contracts.md` dan divalidasi `contract-check.sh`; `ChatRequest`, `Usage`, `Message`, `Model`, `ModelList`, error envelope tetap ada. | Bila owner ingin tipe itu tetap ada: batalkan A40 dan catat sebagai keputusan permanen di docs (temuan 6 bagian itu tetap "retained by decision"). |
+| P2 | R8: hapus `TooltipProvider` dari `App.tsx`, hapus `components/ui/tooltip.tsx`, hapus `@radix-ui/react-tooltip` dari `package.json` + `bun.lock` (`bun install` lalu `bun run build`), perbarui `docs/architecture/ui-system.md:51`. | Bila owner ingin TooltipProvider tetap ada: batalkan A41 dan biarkan sebagai keputusan P5 permanen. |
+| P3 | R9: `Logs.tsx` 721 baris: pecah `DetailSheet` (baris 89-186) ke `internal/console/ui/src/pages/dialogs/DetailSheet.tsx` agar `Logs.tsx` ≤ 700 baris dan konsisten dengan konvensi `pages/dialogs/`. | Bila owner menerima Logs.tsx >700: batalkan A39 dan koreksi P5 di plan agar mencatat angka 721 yang diterima. |
+| P4 | R2: pruning bobot `failover.weights`/`probeWeights` memakai daftar seluruh connection aktif (bukan subset hop). `failover.order(conns, live)` menerima `live` = seluruh connection snapshot; `pickWeighted(conns, live)` menerima `live` = seluruh id connection aktif. Perilaku cooldown dan maxAttempts tidak berubah. | Bila owner ingin pruning hanya saat `Invalidate()`: ganti desain A36 agar proxy/registry memanggil `Prune(live)` di jalur invalidasi; tetap harus membersihkan terhadap seluruh connection aktif. |
+| P5 | R1: `sqliteDSN` memakai `url.URL{Scheme:"file", Path:path, OmitHost:true}` (relatif → `file:goga.db`, absolut → `file:/tmp/a%20b/goga.db`). Test regresi wajib memakai `t.Chdir(t.TempDir())` agar path relatif benar-benar diuji, termasuk lewat binary e2e. | Tidak ada alasan menolak; tanpa perbaikan ini binary tidak bisa start dengan default README. |
+
+### Dependency graph
+
+```mermaid
+flowchart TD
+  A35[A35 fix sqliteDSN relatif + tests] --> CP1[CP-V10-1]
+  A36[A36 fix prune bobot failover/probe] --> CP1
+  A37[A37 sisa InlineError + EmptyState/ErrorState]
+  A38[A38 buang blocks parseID 422]
+  A39[A39 pecah DetailSheet Logs <=700]
+  A40[A40 hapus tipe openaiapi dead]
+  A41[A41 hapus TooltipProvider + dep]
+  A42[A42 docs drift + koreksi plan]
+  CP1 --> CP2[CP-V10-2]
+  A37 --> A39
+  A37 --> A41
+  A37 --> A42
+  A38 --> A42
+  A39 --> A42
+  A40 --> A42
+  A41 --> A42
+  A39 --> CP3[CP-V10-3]
+  A40 --> CP3
+  A41 --> CP4[CP-V10-4 final]
+  A42 --> CP4
+```
+
+Paralel aman: A35, A36 (file berbeda: platform vs proxy/registry), A37 (UI), A38 (console), A40 (pkg/openaiapi). Harus berurutan: A37 → A39 (keduanya `Logs.tsx`/bundle), A37 → A41 (bundle), A42 terakhir (docs setelah semua perilaku final).
+
+### Checkpoints
+
+| CP | Setelah | Isi |
+|---|---|---|
+| CP-V10-1 | A36 | `make verify && go test -race ./...` (memastikan R1/R2 tertutup dan tidak ada regresi data/proxy) |
+| CP-V10-2 | A38 | `make verify && ./scripts/verify.sh && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI` |
+| CP-V10-3 | A40 | `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` |
+| CP-V10-4 | A42 | final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...` |
+
+### Units
+
+### A35: Platform — perbaiki DSN SQLite untuk path relatif (regresi A1 / temuan 1.1)
+
+- Does: ubah `sqliteDSN` di `internal/platform/platform.go:138-151` agar `url.URL` menyertakan `OmitHost: true` (relatif `"goga.db"` → `"file:goga.db?_pragma=..."`, absolut `"/tmp/a b/goga.db"` → `"file:/tmp/a%20b/goga.db?_pragma=..."`, berspasi tetap ter-encode). Tambahkan test regresi `TestOpenRelativePath` di `internal/platform/platform_test.go` yang `t.Chdir(t.TempDir())`, memanggil `Open(Config{Path: "goga.db"})`, `Open(Config{Path: "./sub/x.db"})`, dan `Open(Config{Path: "dir with space/y.db"})`, memastikan ketiganya berhasil, pragma terpasang, dan file dibuat di direktori yang benar. Tambahkan e2e test `TestRelativeDBPathStartup` di `test/e2e/e2e_test.go` yang `t.Chdir(t.TempDir())` lalu menjalankan binary dengan `GOGA_DB=goga.db` (path relatif) dan memastikan `/healthz` 200 (gagal sebelum perbaikan dengan `invalid uri authority`).
+- Done when: `TestOpenRelativePath` dan `TestRelativeDBPathStartup` baru gagal pada kode lama (`invalid uri authority`) dan hijau setelah perubahan; `TestPragmasApplyToEveryPoolConnection` tetap hijau; binary hasil build start normal dengan `GOGA_DB` default relatif.
+- Proof: `go test ./internal/platform/ -run 'TestOpenRelativePath|TestPragmasApplyToEveryPoolConnection' -count=1 && go test ./test/e2e/ -run TestRelativeDBPathStartup -count=1`
+- Touches: `internal/platform/platform.go`, `internal/platform/platform_test.go`, `test/e2e/e2e_test.go`
+- Depends on: none. Size: S.
+
+### A36: Proxy/Registry — pruning bobot berbasis seluruh connection aktif, bukan subset hop (regresi A7 / temuan 2.2)
+
+- Does: `internal/proxy/failover.go` `order(conns []registry.Connection, live []registry.Connection)` memangkas `f.weights` terhadap `live` (bukan `conns` subset hop); `internal/proxy/handler.go` `candidates` meneruskan snapshot penuh `conns` sebagai `live` ke setiap `p.fo.order(subset, conns)` dan `p.fo.order(filtered, conns)`. `internal/registry/probe.go` `pickWeighted(conns []Connection, live []Connection)` memangkas `s.probeWeights` terhadap `live`; `ProbeModel` dan `probeHop` memuat `live` dari seluruh connection aktif (query `SELECT c.id, c.provider_id, c.weight FROM connections c JOIN providers p ON p.id = c.provider_id WHERE p.enabled = 1 AND c.enabled = 1` atau helper `probeLiveConnections`). Tambahkan test regresi:
+  - `TestFailoverWeightsKeptAcrossHopSubsets` di `internal/proxy/proxy_test.go`: `f.order([]Connection{c1,c2}, live)` lalu `f.order([]Connection{c3}, live)` (live = c1,c2,c3) → `f.weights` tetap berisi id 1 dan 2; distribusi 10:20 atas `c1,c2` selama 300 permintaan = 100/200.
+  - `TestRoutingRuleWeightedSplitWithFallback` di `internal/proxy/routing_test.go`: rule dengan target provider 2 connection weight 10:20 + fallback provider; 6 request → connection target dipilih 2× connection 1 dan 4× connection 2, fallback tidak dipanggil (sebelum perbaikan: 6× connection 1).
+  - `TestProbeWeightsKeptAcrossProviders` di `internal/registry/registry_test.go`: `pickWeighted(connsA, live)` lalu `pickWeighted(connsB, live)` dengan `live` = gabungan A+B mempertahankan entri `connsA`.
+- Done when: ketiga test baru gagal pada kode saat ini dan hijau setelah perubahan; semua test `internal/proxy/` dan `internal/registry/` hijau; `TestWeightedSelection` (10:20 = 100/200) tetap hijau.
+- Proof: `go test ./internal/proxy/ ./internal/registry/ -count=1 && go test -race ./internal/proxy/ ./internal/registry/ -count=1`
+- Touches: `internal/proxy/failover.go`, `internal/proxy/handler.go`, `internal/proxy/proxy_test.go`, `internal/proxy/routing_test.go`, `internal/registry/probe.go`, `internal/registry/routing_probe.go`, `internal/registry/registry_test.go`
+- Depends on: none. Size: M.
+
+### A37: UI — ganti sisa banner InlineError dan wrapper empty-state/error card dengan komponen bersama (sisa temuan 4.2 dan 4.11)
+
+- Does: (a) di `internal/console/ui/src/pages/dialogs/VirtualKeyDialog.tsx:359-365` ganti `<div role="alert" className="rounded-[var(--radius-md)] bg-[var(--color-destructive-muted)] px-3 py-2 text-sm text-[var(--color-destructive-muted-foreground)]">Revoked keys cannot be changed.</div>` dengan `<InlineError message="Revoked keys cannot be changed." />`; (b) pakai `EmptyState` (`internal/console/ui/src/components/ui/empty-state.tsx`, boleh ditambah prop `titleClassName`/`className`) untuk 5 empty-state berulang di `Providers.tsx:447`, `sections/ProviderKeysSection.tsx:63`, `Logs.tsx:536`, `RoutingRules.tsx:209`, `VirtualKeys.tsx:161`, dan komponen baru `internal/console/ui/src/components/ui/error-state.tsx` (judul + tombol Retry) untuk 2 error card identik di `RoutingRules.tsx:202` dan `VirtualKeys.tsx:154`; (c) tidak mengubah string, heading, ukuran, atau perilaku.
+- Done when: `grep -rn 'bg-\[var(--color-destructive-muted)\] px-3 py-2' internal/console/ui/src` hanya 1 hasil (komponen `inline-error.tsx`); `grep -rn 'flex flex-col items-center gap-2 rounded-\[var(--radius-lg)\]' internal/console/ui/src/pages` = 0 hasil; `grep -rn 'flex flex-col items-start gap-3 rounded-\[var(--radius-lg)\]' internal/console/ui/src/pages` = 0 hasil; `bun run build` sukses; `go test ./internal/console/ -run UI` hijau; `./scripts/ui-parity-check.sh` hijau.
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(grep -rn 'bg-\[var(--color-destructive-muted)\] px-3 py-2' internal/console/ui/src | wc -l)" -eq 1 && test "$(grep -rn 'flex flex-col items-center gap-2 rounded-\[var(--radius-lg)\]' internal/console/ui/src/pages | wc -l)" -eq 0`
+- Touches: `internal/console/ui/src/pages/dialogs/VirtualKeyDialog.tsx`, `internal/console/ui/src/components/ui/empty-state.tsx`, `internal/console/ui/src/components/ui/error-state.tsx` (baru), `internal/console/ui/src/pages/{Providers,RoutingRules,VirtualKeys,Logs}.tsx`, `internal/console/ui/src/pages/sections/ProviderKeysSection.tsx`, `internal/console/static/` (build)
+- Depends on: none. Size: M.
+
+### A38: Console — helper `parseIDOrFail` menggantikan 12 blok parseID + 422 berulang (sisa temuan 5.2)
+
+- Does: tambahkan helper di `internal/console/helpers.go` (mis. `func (k *Console) parseIDOrFail(c fiber.Ctx, raw, msg string, allowZero bool) (int64, bool, error)`) yang menjalankan `parseID` dan bila error menulis `422 validation_failed` dengan `err.Error()`; ganti 12 blok identik di `internal/console/handlers.go:122,154,171,188,209,232,239,250,302,429,504` dan `internal/console/virtual_keys.go:106`. Tambahkan unit test `TestParseIDOrFail` (non-angka/0/negatif → 422 dengan pesan persis; nilai valid → id benar); pesan error dan kode tetap persis sama.
+- Done when: `grep -rn 'CodeValidationFailed, err.Error()' internal/console/*.go | grep -v _test` = 0 hasil; semua test `internal/console/` dan `test/e2e/` hijau; `TestParseIDHelpers` dan semua test pesan id (`id ... tidak valid`, `user_id tidak valid`, `model_id tidak valid`) tetap hijau.
+- Proof: `go test ./internal/console/ ./test/e2e/ -count=1 && test "$(grep -rn 'CodeValidationFailed, err\.Error()' internal/console/*.go | grep -v _test | wc -l)" -eq 0`
+- Touches: `internal/console/helpers.go`, `internal/console/handlers.go`, `internal/console/virtual_keys.go`, `internal/console/console_test.go`
+- Depends on: none (urut setelah A37 untuk konflik checkpoint). Size: S.
+
+### A39: UI — pecah `DetailSheet` dari `Logs.tsx` agar ≤700 baris (sisa P5 / R9)
+
+- Does: pindahkan `function DetailSheet` (`internal/console/ui/src/pages/Logs.tsx:89-186`) ke `internal/console/ui/src/pages/dialogs/DetailSheet.tsx` (export `DetailSheet`), impor di `Logs.tsx`; tidak mengubah markup, string, atau perilaku. Perbarui `scripts/ui-parity-check.sh` agar grep string Logs (`Request details`, `Close request detail`, `TTFT`, `Copy request id`, `Copied`) mencakup `Logs.tsx` dan `DetailSheet.tsx` bila string pindah file (script saat ini grep hanya `LOGS_JSX` di baris 136-142). Tambahkan file `DetailSheet.tsx` ke `docs/architecture/ui-system.md:66` daftar dialog.
+- Done when: `wc -l internal/console/ui/src/pages/Logs.tsx` ≤ 700; `grep -n '^function DetailSheet' internal/console/ui/src/pages/Logs.tsx` = 0; `bun run build` sukses; `go test ./internal/console/ -run UI` hijau; `./scripts/ui-parity-check.sh` hijau.
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(wc -l < internal/console/ui/src/pages/Logs.tsx)" -le 700`
+- Touches: `internal/console/ui/src/pages/Logs.tsx`, `internal/console/ui/src/pages/dialogs/DetailSheet.tsx` (baru), `scripts/ui-parity-check.sh`, `docs/architecture/ui-system.md`, `internal/console/static/` (build)
+- Depends on: A37. Size: S.
+
+### A40: Published language — hapus tipe `openaiapi` yang tidak dipakai produksi (temuan 6 / P1)
+
+- Does: hapus `Choice`, `Completion`, `Chunk` dari `pkg/openaiapi/types.go` dan test `TestCompletionAndChunkRoundTrip` + helper `ptr` di `pkg/openaiapi/errors_test.go`; pertahankan `Message` (dipakai `ChatRequest.Messages []Message` di `types.go:52`), `Usage`, `ChatRequest`, `Model`, `ModelList`, dan seluruh error envelope. Perbarui komentar paket bila perlu.
+- Done when: `grep -rn 'type \(Choice\|Completion\|Chunk\) struct' pkg/openaiapi --include='*.go'` = 0 hasil; `grep -rn 'openaiapi\.\(Choice\|Completion\|Chunk\)' internal pkg cmd test --include='*.go'` = 0 hasil; `go test ./pkg/openaiapi/ ./internal/proxy/ ./test/e2e/ -count=1` hijau; `./scripts/arch-check.sh` dan `./scripts/contract-check.sh` hijau.
+- Proof: `go test ./pkg/openaiapi/ ./internal/proxy/ ./test/e2e/ -count=1 && ./scripts/arch-check.sh && ./scripts/contract-check.sh && test "$(grep -rn 'type \(Choice\|Completion\|Chunk\) struct' pkg/openaiapi --include='*.go' | wc -l)" -eq 0`
+- Touches: `pkg/openaiapi/types.go`, `pkg/openaiapi/errors_test.go`
+- Depends on: none. Size: XS.
+
+### A41: UI — hapus `TooltipProvider` dan dependency `@radix-ui/react-tooltip` yang tanpa konsumen (temuan 6 / P2)
+
+- Does: hapus import/wrapper `<TooltipProvider>` di `internal/console/ui/src/App.tsx:3,38,61`, hapus `internal/console/ui/src/components/ui/tooltip.tsx`, hapus `"@radix-ui/react-tooltip"` dari `internal/console/ui/package.json:23`, jalankan `bun install` agar `bun.lock` sinkron lalu `bun run build`; perbarui `docs/architecture/ui-system.md:51` (hapus baris TooltipProvider).
+- Done when: `grep -rn "TooltipProvider\|react-tooltip" internal/console/ui/src internal/console/ui/package.json internal/console/ui/bun.lock docs/architecture/ui-system.md` = 0 hasil; `bun install --frozen-lockfile && bun run build` sukses; `go test ./internal/console/ -run UI` hijau; `./scripts/ui-parity-check.sh` hijau.
+- Proof: `(cd internal/console/ui && bun install --frozen-lockfile && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(grep -rn 'TooltipProvider\|react-tooltip' internal/console/ui/src internal/console/ui/package.json internal/console/ui/bun.lock docs/architecture/ui-system.md | wc -l)" -eq 0`
+- Touches: `internal/console/ui/src/App.tsx`, `internal/console/ui/src/components/ui/tooltip.tsx` (hapus), `internal/console/ui/package.json`, `internal/console/ui/bun.lock`, `docs/architecture/ui-system.md`, `internal/console/static/` (build)
+- Depends on: A37. Size: S.
+
+### A42: Docs — perbaiki drift `ui-system.md` dan koreksi plan A33 (R5, R9)
+
+- Does: perbarui `docs/architecture/ui-system.md:18` (hapus klaim "rows marked **gap**" yang sudah tidak ada); tambahkan `Table`/`TableHead`/`TH`/`TableCard`/`GridTableHeader` (`src/components/ui/table.tsx`), `EmptyState`/`ErrorState` ke tabel komponen; perbarui `tasks/plan.md:1120` dari "6 field" → "5 field"; perbarui daftar `ui-system.md:66` bila A37/A39 menambah file; catat keputusan owner tentang konflik penomoran 4.12 (lihat catatan).
+- Done when: `grep -n '\*\*gap\*\*' docs/architecture/ui-system.md` = 0; baris A33 di `tasks/plan.md` (baris 1120) berbunyi "5 field" dan tidak lagi "6 field"; `./scripts/contract-check.sh && ./scripts/arch-check.sh && ./scripts/data-check.sh && ./scripts/ui-parity-check.sh` exit 0.
+- Proof: `! grep -n '\*\*gap\*\*' docs/architecture/ui-system.md && sed -n '1120p' tasks/plan.md | grep -q "5 field" && ! sed -n '1120p' tasks/plan.md | grep -q "6 field" && ./scripts/contract-check.sh && ./scripts/arch-check.sh && ./scripts/data-check.sh && ./scripts/ui-parity-check.sh`
+- Touches: `docs/architecture/ui-system.md`, `tasks/plan.md`, `tasks/todo.md`
+- Depends on: A37, A39, A40, A41. Size: S.
+
+### Catatan tambahan yang harus dikonfirmasi owner:
+
+- **4.12 laporan audit versi awal vs laporan final:** laporan audit versi awal (sebelum revisi) punya butir berbeda per nomor (mis. 4.12 = pesan error ID/EN campur, 4.5 = `isUnique`, 4.6 = timestamp, 4.10 = card/table/separator, 4.11 = queryWindow). Laporan final yang dirujuk `tasks/plan.md` v8 menomori 4.12 = `queryWindow` dan sudah ditutup A20. Bila owner ingin butir "pesan error Bahasa Indonesia vs Inggris tidak konsisten" juga ditutup, tambahkan unit terpisah (bukan bagian v10 ini) karena menyentuh pesan kontrak & test UI. Catat keputusan owner sebelum A42.
+- **`TooltipProvider`** (P2) dan **tipe `openaiapi` Choice/Completion/Chunk** (P1) sebelumnya diputuskan dipertahankan di v9; v10 memilih menghapusnya agar temuan 6 ditutup nyata. Unit A40/A41 bisa dibatalkan tanpa memengaruhi A35–A39 bila owner memilih mempertahankan.

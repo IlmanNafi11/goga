@@ -38,7 +38,7 @@ stage test "go test ./..."
 go test ./... || failed test
 
 # 5. Harness smoke: launch the real binary, doctor it, drive mapped features,
-#    capture evidence, tear down. Evidence stays in .verify/evidence/smoke/.
+#    capture evidence, tear down. Evidence stays in .verify/evidence/smoke/ (untracked).
 stage smoke ".verify/smoke.sh"
 bash .verify/smoke.sh || failed smoke
 

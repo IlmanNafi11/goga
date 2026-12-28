@@ -1,0 +1,171 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="1000" viewBox="0 0 1080 1000" font-family="Helvetica, Arial, sans-serif">
+  <title>Flow for probing a provider model</title>
+  <desc>Twelve steps. An operator clicks Probe on a model row; the console checks the admin session, checks the model exists in provider_models, picks an enabled connection by weight, sends one minimal non-stream chat completion with a 30 s timeout, maps the upstream result to an ok true response or an ok false body, and the UI shows a Sonner toast. Failure branches end the flow: invalid request (401/403/404), no enabled connection, timeout, upstream error.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#334155"/>
+    </marker>
+  </defs>
+
+  <g class="step" data-step="1" id="s1">
+    <rect x="380" y="20" width="300" height="64" rx="6" fill="#dbeafe" stroke="#334155" stroke-width="2"/>
+    <text x="530" y="46" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">1. Operator clicks Probe</text>
+    <text x="530" y="64" font-size="11" text-anchor="middle" fill="#475569">Providers → Models row → Probe button</text>
+  </g>
+
+  <g class="step decision" data-step="2" id="s2">
+    <rect x="380" y="120" width="300" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="530" y="146" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">2. Admin session valid?</text>
+    <text x="530" y="164" font-size="11" text-anchor="middle" fill="#475569">POST /admin/api/providers/{id}/probe</text>
+  </g>
+
+  <g class="step decision" data-step="3" id="s3">
+    <rect x="380" y="220" width="300" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="530" y="246" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">3. Model in provider_models?</text>
+    <text x="530" y="264" font-size="11" text-anchor="middle" fill="#475569">body model matches a row of this provider</text>
+  </g>
+
+  <g class="step decision" data-step="4" id="s4">
+    <rect x="380" y="320" width="300" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="530" y="346" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">4. Enabled connection available?</text>
+    <text x="530" y="364" font-size="11" text-anchor="middle" fill="#475569">provider enabled + enabled key, weighted pick</text>
+  </g>
+
+  <g class="step" data-step="5" id="s5">
+    <rect x="380" y="420" width="300" height="64" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="530" y="446" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">5. Send minimal chat completion</text>
+    <text x="530" y="464" font-size="11" text-anchor="middle" fill="#475569">POST &lt;base_url&gt;/chat/completions, Bearer secret</text>
+  </g>
+
+  <g class="step decision" data-step="6" id="s6">
+    <rect x="380" y="520" width="300" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="530" y="546" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">6. Response within 30 s?</text>
+    <text x="530" y="564" font-size="11" text-anchor="middle" fill="#475569">operator-triggered, no background probe</text>
+  </g>
+
+  <g class="step decision" data-step="7" id="s7">
+    <rect x="380" y="620" width="300" height="64" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="530" y="646" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">7. Upstream status 200?</text>
+    <text x="530" y="664" font-size="11" text-anchor="middle" fill="#475569">first byte + full response measured</text>
+  </g>
+
+  <g class="step" data-step="8" id="s8">
+    <rect x="760" y="490" width="300" height="64" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="910" y="516" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">8. Return 200 ok:false</text>
+    <text x="910" y="534" font-size="11" text-anchor="middle" fill="#475569">error_code: no_provider_configured / provider_unavailable / mapped</text>
+  </g>
+
+  <g class="step" data-step="9" id="s9">
+    <rect x="20" y="240" width="300" height="64" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="170" y="266" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">9. Return error envelope</text>
+    <text x="170" y="284" font-size="11" text-anchor="middle" fill="#475569">401 / 403 / 404 / 422 (no probe sent)</text>
+  </g>
+
+  <g class="step" data-step="10" id="s10">
+    <rect x="380" y="720" width="300" height="64" rx="6" fill="#dcfce7" stroke="#334155" stroke-width="2"/>
+    <text x="530" y="746" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">10. Return 200 ok:true</text>
+    <text x="530" y="764" font-size="11" text-anchor="middle" fill="#475569">ttft_ms + latency_ms + http_status 200</text>
+  </g>
+
+  <g class="step" data-step="11" data-terminal="true" id="s11">
+    <rect x="20" y="720" width="300" height="64" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="170" y="746" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">11. Error Sonner toast</text>
+    <text x="170" y="764" font-size="11" text-anchor="middle" fill="#475569">Probe failed — &lt;model&gt; · 8 s, aria-live</text>
+  </g>
+
+  <g class="step" data-step="12" data-terminal="true" id="s12">
+    <rect x="380" y="880" width="300" height="64" rx="6" fill="#dcfce7" stroke="#334155" stroke-width="2"/>
+    <text x="530" y="906" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">12. Success Sonner toast</text>
+    <text x="530" y="924" font-size="11" text-anchor="middle" fill="#475569">Probe passed — &lt;model&gt; · TTFT · Latency · OK · 4 s</text>
+  </g>
+
+  <g class="edge" id="f1-2" data-from="1" data-to="2">
+    <title>submit probe</title>
+    <line x1="530" y1="84" x2="530" y2="112" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+
+  <g class="edge" id="f2-3" data-from="2" data-to="3">
+    <title>valid session</title>
+    <line x1="530" y1="184" x2="530" y2="212" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="540" y="203" font-size="12" fill="#334155">yes</text>
+  </g>
+
+  <g class="edge" id="f2-9" data-from="2" data-to="9">
+    <title>no session (401/403)</title>
+    <line x1="380" y1="152" x2="328" y2="272" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="300" y="150" font-size="12" fill="#334155">no</text>
+  </g>
+
+  <g class="edge" id="f3-4" data-from="3" data-to="4">
+    <title>model exists</title>
+    <line x1="530" y1="284" x2="530" y2="312" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="540" y="303" font-size="12" fill="#334155">yes</text>
+  </g>
+
+  <g class="edge" id="f3-9" data-from="3" data-to="9">
+    <title>model not found (404)</title>
+    <line x1="380" y1="240" x2="328" y2="240" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="340" y="232" font-size="12" fill="#334155">no</text>
+  </g>
+
+  <g class="edge" id="f4-5" data-from="4" data-to="5">
+    <title>key picked</title>
+    <line x1="530" y1="384" x2="530" y2="412" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="540" y="403" font-size="12" fill="#334155">yes</text>
+  </g>
+
+  <g class="edge" id="f4-8" data-from="4" data-to="8">
+    <title>no enabled connection</title>
+    <line x1="680" y1="352" x2="752" y2="510" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="700" y="340" font-size="12" fill="#334155">no</text>
+  </g>
+
+  <g class="edge" id="f5-6" data-from="5" data-to="6">
+    <title>await response</title>
+    <line x1="530" y1="484" x2="530" y2="512" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+
+  <g class="edge" id="f6-7" data-from="6" data-to="7">
+    <title>answered in time</title>
+    <line x1="530" y1="584" x2="530" y2="612" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="540" y="603" font-size="12" fill="#334155">yes</text>
+  </g>
+
+  <g class="edge" id="f6-8" data-from="6" data-to="8">
+    <title>timeout 30 s</title>
+    <line x1="680" y1="552" x2="752" y2="552" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="690" y="544" font-size="12" fill="#334155">no</text>
+  </g>
+
+  <g class="edge" id="f7-10" data-from="7" data-to="10">
+    <title>status 200</title>
+    <line x1="530" y1="684" x2="530" y2="712" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="540" y="703" font-size="12" fill="#334155">yes</text>
+  </g>
+
+  <g class="edge" id="f7-8" data-from="7" data-to="8">
+    <title>upstream error</title>
+    <line x1="680" y1="652" x2="752" y2="578" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="700" y="640" font-size="12" fill="#334155">no</text>
+  </g>
+
+  <g class="edge" id="f8-11" data-from="8" data-to="11">
+    <title>toast error</title>
+    <line x1="910" y1="554" x2="910" y2="820" stroke="#334155" stroke-width="2"/>
+    <line x1="910" y1="820" x2="178" y2="820" stroke="#334155" stroke-width="2"/>
+    <line x1="170" y1="820" x2="170" y2="792" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="660" y="812" font-size="12" fill="#334155">show error toast</text>
+  </g>
+
+  <g class="edge" id="f9-11" data-from="9" data-to="11">
+    <title>toast error</title>
+    <line x1="170" y1="304" x2="170" y2="712" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="180" y="420" font-size="12" fill="#334155">show error toast</text>
+  </g>
+
+  <g class="edge" id="f10-12" data-from="10" data-to="12">
+    <title>toast success</title>
+    <line x1="530" y1="784" x2="530" y2="872" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="540" y="834" font-size="12" fill="#334155">show success toast</text>
+  </g>
+</svg>

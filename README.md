@@ -11,35 +11,41 @@ implementation units in [`tasks/plan.md`](tasks/plan.md).
 
 ```sh
 # required
-export GOGA_SECRET_KEY=$(openssl rand -hex 32)   # 32 bytes, hex or raw; encrypts provider secrets
+export GOGA_SECRET_KEY=$(openssl rand -hex 32)   # 32 bytes, hex or raw; encrypts provider secrets and signs sessions
 # Keep it stable: changing or losing it leaves existing connection secrets
 # undecryptable (they must be re-entered in the console after a change).
+# Google sign-in (required to log in to the console; ADR-7)
+export GOOGLE_CLIENT_ID=...          # OAuth client id from Google Cloud Console
+export GOOGLE_CLIENT_SECRET=...      # OAuth client secret
+export GOOGLE_REDIRECT_URI=http://127.0.0.1:8080/admin/api/auth/callback
+# (or set GOGA_PUBLIC_URL=http://127.0.0.1:8080 and leave GOOGLE_REDIRECT_URI unset)
 # optional
 export GOGA_ADDR=127.0.0.1:8080 # listen address (default)
 export GOGA_DB=goga.db        # SQLite file (default)
-export GOGA_BOOTSTRAP_ADMIN=you@example.com  # seeds the first admin (email only, once; skip if present)
-export AUTH0_DOMAIN=tenant.eu.auth0.com      # optional secondary admin login via Auth0
-export AUTH0_AUDIENCE=goga-api
+export GOGA_BOOTSTRAP_ADMIN=you@example.com  # seeds the admin allowlist (email only, once; skip if present)
 
 go run ./cmd/goga
 ```
 
-First admin login (once per deployment; the console shows this flow itself):
+Admin sign-in (direct Google OAuth, ADR-7):
 
-1. Open <http://127.0.0.1:8080/admin/>.
-2. Log in with the seeded admin's email — no password yet, so the console
-   asks for the first password (minimum 12 characters).
-3. The password is stored hashed (bcrypt); it never leaves your browser
-   except over HTTPS.
+1. Register an OAuth client in Google Cloud Console with the authorized
+   redirect URI `GOOGLE_REDIRECT_URI` (default
+   `<GOGA_PUBLIC_URL>/admin/api/auth/callback`).
+2. Set `GOGA_BOOTSTRAP_ADMIN` to the Google email that may use the console
+   (the allowlist lives in the `admins` table; the seed only adds that row).
+3. Open <http://127.0.0.1:8080/admin/> and click **Continue with Google**.
+   A Google account whose verified email is in the allowlist is accepted; its
+   `google_sub` is bound on first login, and anything else gets 403.
 
-If the seeded admin's password is lost, delete the row directly in SQLite
-(`DELETE FROM admins WHERE email = '…'`) and restart — the seed runs again.
-`GOGA_BOOTSTRAP_ADMIN` seeds an admin row only; it never issues an API key
-and there is no bootstrap route (ADR-6).
+There is no password to set or reset. To allow another admin, insert their
+lowercase Google email into `admins` (`INSERT INTO admins(email, created_at,
+updated_at) VALUES ('other@example.com', '<RFC3339>', '<RFC3339>')`).
+`GOGA_BOOTSTRAP_ADMIN` seeds an admin allowlist row only; it never issues an
+API key and there is no bootstrap route.
 
-Configure a provider in the console (Provider → Tambah Provider), then issue
-a client key from a user's detail page (Management User → Detail → Terbitkan
-apikey). The plaintext key is shown once.
+Configure a provider in the console, then issue a client key from a user's
+detail page. The plaintext key is shown once.
 
 Client request:
 
@@ -55,6 +61,8 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 docker build -t goga .
 docker run --rm -d -p 8080:8080 \
   -e GOGA_SECRET_KEY=$(openssl rand -hex 32) \
+  -e GOOGLE_CLIENT_ID=... -e GOOGLE_CLIENT_SECRET=... \
+  -e GOOGLE_REDIRECT_URI=http://localhost:8080/admin/api/auth/callback \
   -v goga-data:/data goga
 ```
 

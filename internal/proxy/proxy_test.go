@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -67,6 +69,13 @@ type testEnv struct {
 
 func newEnv(t *testing.T, opts ...Option) *testEnv {
 	t.Helper()
+	return newEnvWithLogConfig(t, usagelog.Config{FlushInterval: 20 * time.Millisecond}, opts...)
+}
+
+// newEnvWithLogConfig is newEnv with an explicit Usage Log config, for tests
+// that need the async writer to hold a batch longer than the default.
+func newEnvWithLogConfig(t *testing.T, logCfg usagelog.Config, opts ...Option) *testEnv {
+	t.Helper()
 	db, err := platform.Open(platform.Config{Path: filepath.Join(t.TempDir(), "goga.db")})
 	if err != nil {
 		t.Fatal(err)
@@ -87,13 +96,23 @@ func newEnv(t *testing.T, opts ...Option) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ul := usagelog.New(db, usagelog.Config{FlushInterval: 20 * time.Millisecond})
+	ul := usagelog.New(db, logCfg)
 	t.Cleanup(ul.Close)
 
 	env := &testEnv{t: t, db: db, access: acc, registry: reg, usagelog: ul, userID: u.ID, rawKey: issued.APIKey}
 	env.proxy = New(acc, reg, ul, opts...)
 	env.app = fiber.New()
+	// The in-memory test connection always reports peer 0.0.0.0; tests that
+	// exercise the allowed-IPs policy pass the intended socket peer via this
+	// header, mirroring a real TCP connection from that address.
+	env.app.Use(func(c fiber.Ctx) error {
+		if ip := c.Get("X-Test-Remote-IP"); ip != "" {
+			c.RequestCtx().SetRemoteAddr(&net.TCPAddr{IP: net.ParseIP(ip), Port: 12345})
+		}
+		return c.Next()
+	})
 	env.app.All("/v1/chat/completions", env.proxy.Handler())
+	env.app.All("/v1/models", env.proxy.ModelsHandler())
 	env.app.All("/*", env.proxy.Handler())
 	return env
 }
@@ -314,7 +333,7 @@ func TestInvalidRequest(t *testing.T) {
 
 func TestUnsupportedEndpoint(t *testing.T) {
 	e := newEnv(t)
-	resp := e.do(http.MethodGet, "/v1/models", "", e.bearer())
+	resp := e.do(http.MethodGet, "/v1/embeddings", "", e.bearer())
 	if resp.StatusCode != 404 || decodeError(t, resp)["code"] != "unsupported_endpoint" {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
@@ -527,4 +546,154 @@ func TestMethodNotAllowed(t *testing.T) {
 	}
 }
 
+func intPtr(v int) *int { return &v }
+
 var _ = errors.Is
+
+// Weighted selection: connections with weight 10 and 20 split traffic ≈ 1:2.
+func TestWeightedSelection(t *testing.T) {
+	var hits [2]atomic.Int64
+	var servers [2]*httptest.Server
+	for i := range 2 {
+		idx := i
+		up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+			hits[idx].Add(1)
+			completionJSON(w, "m")
+		}}
+		servers[i] = httptest.NewServer(up)
+		defer servers[i].Close()
+	}
+	e := newEnv(t)
+	// Two connections on the same provider, weight 10 vs 20.
+	_, err := e.registry.SaveProvider(context.Background(), 0, "weighted", localURL(servers[0].URL)+"/v1",
+		[]registry.ConnectionInput{
+			{APIKey: "sk-light-123456789", Enabled: true, Weight: intPtr(10)},
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Add the second server as a separate provider with weight 20: weighted
+	// selection is across the candidate set, and providers share the weights.
+	p, err := e.registry.SaveProvider(context.Background(), 0, "weighted-2", localURL(servers[1].URL)+"/v1",
+		[]registry.ConnectionInput{
+			{APIKey: "sk-heavy-123456789", Enabled: true, Weight: intPtr(20)},
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = p
+	for range 300 {
+		e.chat(goodBody, e.bearer()).Body.Close()
+	}
+	// Deterministic smooth weighted round-robin over 300 requests: exactly 100
+	// and 200 for weights 10:20.
+	if hits[0].Load() != 100 || hits[1].Load() != 200 {
+		t.Fatalf("hits = %d/%d, want 100/200 (weight 10:20)", hits[0].Load(), hits[1].Load())
+	}
+}
+
+// Caller-supplied X-Request-Id values are logged exactly once each: the id
+// must not alias fasthttp's recycled request buffer while the async log waits
+// for its flush (it would otherwise be overwritten by the next request).
+func TestRequestIDNotCorruptedByReuse(t *testing.T) {
+	up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) { completionJSON(w, "m") }}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	e := newEnv(t)
+	e.addProvider(localURL(srv.URL)+"/v1", "sk-a-123456789")
+
+	const n = 20
+	for i := range n {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(goodBody))
+		req.Header.Set("Authorization", e.bearer())
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Request-Id", fmt.Sprintf("reuse-id-%02d", i))
+		resp, err := e.app.Test(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	rows := e.waitLog(n)
+	got := map[string]int{}
+	for _, r := range rows {
+		id, _ := r["request_id"].(string)
+		got[id]++
+	}
+	for i := range n {
+		id := fmt.Sprintf("reuse-id-%02d", i)
+		if got[id] != 1 {
+			t.Fatalf("row %s logged %d times; got ids %v", id, got[id], got)
+		}
+	}
+	if len(rows) != n {
+		t.Fatalf("rows = %d, want %d", len(rows), n)
+	}
+}
+
+// Selection state for connections that no longer exist must not be retained
+// forever: after ordering with connections 1,2 then 1,3, id 2 is pruned from
+// f.weights and the weighted distribution over 1,3 stays correct.
+func TestFailoverPrunesWeightsForRemovedConnections(t *testing.T) {
+	f := newFailover(time.Minute)
+	c1 := registry.Connection{ID: 1, Weight: 10}
+	c2 := registry.Connection{ID: 2, Weight: 20}
+	c3 := registry.Connection{ID: 3, Weight: 30}
+
+	f.order([]registry.Connection{c1, c2}, []registry.Connection{c1, c2})
+	if _, ok := f.weights[2]; !ok {
+		t.Fatal("connection 2 missing from weights before removal")
+	}
+	// Connection 2 is removed; ordering the new set must prune it.
+	f.order([]registry.Connection{c1, c3}, []registry.Connection{c1, c3})
+	if _, ok := f.weights[2]; ok {
+		t.Fatalf("weights still retain removed connection 2: %v", f.weights)
+	}
+
+	// Distribution over 1 (10) and 3 (30) is 1:3 (reset state first so earlier
+	// calls do not skew the count).
+	f = newFailover(time.Minute)
+	counts := map[int64]int{}
+	for range 400 {
+		got := f.order([]registry.Connection{c1, c3}, []registry.Connection{c1, c3})
+		counts[got[0].ID]++
+	}
+	if counts[1] != 100 || counts[3] != 300 {
+		t.Fatalf("weighted distribution = %v, want 100/300 (10:30)", counts)
+	}
+}
+
+// Regression A7/R2: failover weight pruning is against all live connections,
+// not just the current hop subset; ordering a fallback hop must not reset the
+// target hop's rotation state (A36).
+func TestFailoverWeightsKeptAcrossHopSubsets(t *testing.T) {
+	f := newFailover(time.Minute)
+	live := []registry.Connection{
+		{ID: 1, Weight: 10},
+		{ID: 2, Weight: 20},
+		{ID: 3, Weight: 10},
+	}
+	// A hop subset of provider A, then a hop subset of provider B.
+	f.order([]registry.Connection{live[0], live[1]}, live)
+	f.order([]registry.Connection{live[2]}, live)
+	for _, id := range []int64{1, 2} {
+		if _, ok := f.weights[id]; !ok {
+			t.Fatalf("hop-subset pruning dropped weight state for connection %d: %v", id, f.weights)
+		}
+	}
+
+	// Distribution over 300 calls on the first hop stays 100/200.
+	var hits [2]int
+	for range 300 {
+		ordered := f.order([]registry.Connection{live[0], live[1]}, live)
+		if ordered[0].ID == 1 {
+			hits[0]++
+		} else {
+			hits[1]++
+		}
+		f.order([]registry.Connection{live[2]}, live)
+	}
+	if hits[0] != 100 || hits[1] != 200 {
+		t.Fatalf("hits = %d/%d, want 100/200 (weight 10:20)", hits[0], hits[1])
+	}
+}

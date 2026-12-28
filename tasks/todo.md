@@ -29,3 +29,153 @@ Checklist dari [plan.md](plan.md). Satu unit = satu commit. Unit maju hanya bila
 ^- [x] V4 — console UI multi-page + sidebar + dialog + detail user (L, V3)
 ^- [x] V5 — e2e alur admin baru + runbook README (M, V4)
 ^- [x] **CP-V** — `make verify` + 3 arch scripts + smoke docker
+
+## v3 — Direct Google sign-in + UI System dari Straye ([plan.md §Routing v3](plan.md))
+
+Checklist dari [plan.md §Routing v3](plan.md). Unit maju hanya bila proof command exit 0; satu unit = satu commit.
+
+^- [x] W1 — ADR-7: direct Google OAuth/OIDC only, allowlist admins, cookie sesi Goga (S, none)
+^- [x] W2 — technology.md: direct Google OIDC vs Auth0 broker vs Firebase (S, W1)
+^- [x] W3 — schema v3: `admins` tanpa password, `google_sub`; data.md + data-check (M, W1)
+^- [x] W4 — access: allowlist Google (`BindGoogleSub`), hapus password/bcrypt (M, W3)
+^- [x] W5 — direct Google OAuth PKCE: `/admin/api/auth/google` + `/admin/api/auth/callback` (L, W4)
+^- [x] W6 — console API + env dipangkas ke Google-only; hapus login/password routes (L, W5)
+^- [x] **CP-W1** — `make verify` + 3 arch scripts
+^- [x] W7 — UI build pipeline (React/Vite/Tailwind/shadcn) + tokens + shell 5 destinasi (L, W6)
+^- [x] W8 — halaman Sign in (Google) + Dashboard (L, W7)
+^- [x] W9 — halaman Providers + Logs (L, W8)
+^- [x] W10 — halaman Routing rules + Virtual keys + gap kontrak di ui-system.md (L, W9)
+^- [x] **CP-W2** — `make verify` + smoke UI 320/390px
+^- [x] W11 — propagasi contracts/domain/building-blocks/fitness + diagram SVG (L, W2, W6)
+^- [x] W12 — e2e stub Google + harness + runbook + gate final (M, W11)
+^- [x] **CP-W3** — final gate: `make verify` + ketiga arch script + smoke
+
+## v4 — Providers page lengkap + UI System parity dengan Straye ([plan.md §Routing v4](plan.md))
+
+Checklist dari [plan.md §Routing v4](plan.md) dan ADR-8. Unit maju hanya bila proof command exit 0; satu unit = satu commit.
+
+^- [x] D-X ADR-8 + schema v4 + contracts O14–O18 + data-check + diagram flow-probe (design)
+^- [x] X1 — tokens parity (`--opacity-muted/disabled`, `--font-weight-*`, `--ease-linear`) + komponen shell (S, none)
+^- [x] X2 — registry `connections.weight` + weighted proxy selection (M, none)
+^- [x] X3 — registry + console `provider_models` CRUD O14–O17 (M, none)
+^- [x] X4 — registry + console Probe O18 (M, X2 X3)
+^- [x] X5 — UI Providers sub-nav/header/provider+key dialogs (L, X2 X3)
+^- [x] X6 — UI Providers models table + Probe toast + phone layout (L, X4 X5)
+^- [x] X7 — UI System parity sisanya (sidebar, bottom nav labels, dll) (M, X1)
+^- [x] X8 — e2e + harness + docs final (M, X4 X6 X7)
+^- [x] **CP-X** — final gate: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`
+
+## v5 — Routing rules: halaman lengkap + domain backend ([plan.md §Routing v5](plan.md))
+
+Checklist dari [plan.md §Routing v5](plan.md) dan ADR-9. Unit maju hanya bila proof command exit 0; satu unit = satu commit.
+
+^- [x] D-R ADR-9 + schema v5 + contracts O19–O25 + data-check + domain/building-blocks/fitness + flow-routing-rule.svg + ui-system Routing rules (design)
+^- [x] Y1 — schema v5 + registry routing rules CRUD/snapshot (L, none)
+^- [x] Y2 — proxy resolusi rule identifier + hop failover (L, Y1)
+^- [x] Y3 — usage log kolom routing_rule_id/resolved_model + `GET /v1/models` O25 (M, Y1)
+^- [x] Y4 — rule probe O24 registry + console (M, Y1, Y2)
+^- [x] Y5 — console CRUD routing rules O19–O23 (M, Y1, Y4)
+^- [x] Y6 — UI list/table/cards/pagination/delete/probe (L, Y5)
+^- [x] Y7 — UI create/edit dialog + combobox + drag reorder + validation (L, Y6)
+^- [x] Y8 — e2e + harness + docs final (M, Y5, Y7)
+^- [x] **CP-Y** — final gate: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`
+
+## v6 — Virtual keys: halaman lengkap + domain backend + UI System parity ([plan.md §Routing v6](plan.md))
+
+Checklist dari [plan.md §Routing v6](plan.md) dan ADR-10. Unit maju hanya bila proof command exit 0; satu unit = satu commit.
+
+- [x] D-V6-0 ADR-10 + schema v6 + contracts O26–O31 + data-check + domain/building-blocks/fitness + flow-virtual-key-request.svg + ui-system Virtual keys (design)
+- [x] Z1 — schema v6 + migrasi v5→v6 + Access virtual key entity (L, none)
+- [x] Z2 — proxy policy enforcement (allowed IP, rate limit, scope) + `/v1/models` ter-scope (L, Z1)
+- [x] Z3 — console CRUD O26–O30 virtual keys (L, Z1, Z2)
+- [x] Z4 — e2e + harness wiring (M, Z2, Z3)
+- [x] Z5 — UI reusable ScopeChecklist + RateLimitRow + types/format (M, none)
+- [x] Z6 — UI list/table/cards/pagination/delete (L, Z3, Z5)
+- [x] Z7 — UI create/edit dialog + scope + rate limits + secret block (L, Z6)
+- [x] Z8 — docs + harness + todos final (M, Z4, Z7)
+- [x] **CP-Z** — final gate: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`
+
+## v7 — Dashboard & Logs: halaman lengkap + enrichment log + UI System parity ([plan.md §Routing v7](plan.md))
+
+Checklist dari [plan.md §Routing v7](plan.md) dan ADR-11. Unit maju hanya bila proof command exit 0; satu unit = satu commit.
+
+- [x] D-V7-0 ADR-11 + schema v7 + contracts O4/O8/O12/O32 + data-check + domain/building-blocks/fitness + flow-log-read-path.svg + ui-system Dashboard & Logs (design)
+- [x] DA1 — schema v7 + migrasi v6→v7 (`request_log.client_ip`, `request_log.ttft_ms`) (M, none)
+- [x] DA2 — Usage Log enrichment columns + SummaryWindow (p95, split) + Count (M, DA1)
+- [x] DA3 — Proxy client IP + TTFT + user agent di LogEvent (M, DA2)
+- [x] DA4 — Console enrichment nama saat baca + O12 field baru + O32 `/admin/api/logs/summary` (M, DA2)
+- [x] DA5 — UI shared components (StatCard, StatusBadge, EmptyState) + format helpers + types (M, DA4)
+- [x] DA6 — UI Dashboard rebuild sesuai Straye (L, DA5)
+- [x] DA7 — UI Logs rebuild sesuai Straye (L, DA5)
+- [x] DA8 — e2e + harness + docs final (M, DA4, DA6, DA7)
+- [x] **CP-DA** — final gate: `make verify` + `./scripts/verify.sh` + `./scripts/ui-parity-check.sh`
+
+## v8 — Remediasi seluruh temuan audit codebase (2026-12-27) ([plan.md §Routing v8](plan.md))
+
+Checklist dari `plan.md §Routing v8`. Unit maju hanya bila proof command exit 0; satu unit = satu commit. Nomor temuan merujuk laporan audit sesi.
+
+- [x] A1 — Platform: pragma SQLite per koneksi pool (temuan 1.1, kritis) (S, none)
+- [x] A2 — Proxy: relay status/body upstream non-retryable non-200 pada stream (temuan 1.2) (S, none)
+- [x] A3 — Proxy/Access: hapus jalur scope `ModelPairs` mati (temuan 1.3) (S, none)
+- [x] A4 — Console: pesan error validasi tanpa prefix sentinel internal (temuan 1.4) (S, none)
+- [x] A5 — UI/Console: email admin di menu akun via `/admin/api/me` (temuan 1.5) (S, none)
+- [x] A6 — Proxy: eviction state rate limiter per key (temuan 2.1) (S, none)
+- [x] A7 — Proxy/Registry: prune `failover.weights` dan `probeWeights` (temuan 2.2) (S, none)
+- [x] A8 — Proxy/UI/Access: idle timer stream, trim cursors, batas cache policy (temuan 2.3, 2.4, 2.5) (M, none)
+- [x] A9 — Registry: `ListProviders` dua query JOIN (temuan 3.1) (S, none)
+- [x] A10 — Console: lookup referensi `listVirtualKeys` sekali per request (temuan 3.1) (S, A9)
+- [x] A11 — Access/Registry: `ListUsers` dan `ListRules` satu query (temuan 3.2, 3.3) (S, A9)
+- [x] A12 — Console/Access/Registry: lookup model langsung + batch nama virtual key (temuan 3.4, 3.7) (M, A11)
+- [x] A13 — Proxy/Registry: `ProviderModelRefs` sekali per request atau cache generation (temuan 3.5) (M, A12)
+- [x] A14 — Proxy: `RoutingSnapshot` sekali per request (temuan 3.6) (S, A13)
+- [x] A15 — Proxy: helper request upstream bersama + simplifikasi auth (temuan 4.5, 5.5) (S, A7)
+- [x] A16 — Backend: hapus dead code dan simplify (temuan 5.4–5.7, 6) (M, A15)
+- [x] A17 — Frontend: hapus dead code (temuan 6) (M, A8)
+- [x] A18 — Console: helper routing bersama (temuan 4.1, 5.2) (M, A16)
+- [x] A19 — Platform/Access/Registry: `IsUniqueViolation`, `TSLayout`, `SaveProvider` terpecah (temuan 4.6, 4.7, 5.1) (M, A18)
+- [x] A20 — UI: shared helpers dan DRY (temuan 4.2–4.5, 4.8–4.10, 4.12) (M, A17)
+- [x] A21 — UI: pecah halaman besar (temuan 5.3) (M, A20)
+- [x] A22 — Docs, bundle sinkron, dan gate final (M, A19, A21)
+- [x] **CP-A1** — `make verify` + `go test -race ./...` (setelah A4)
+- [x] **CP-A2** — `make verify && ./scripts/verify.sh` (setelah A14)
+- [x] **CP-A3** — `(cd internal/console/ui && bun run build) && make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` (setelah A21)
+- [x] **CP-A4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...`
+
+## v9 — Penutupan sisa temuan audit v8 (2026-12-28) ([plan.md §Routing v9](plan.md))
+
+Checklist dari `plan.md §Routing v9` (audit-verify atas laporan audit codebase 2026-12-27). Unit maju hanya bila proof command exit 0; satu unit = satu commit.
+
+- [x] A23 — UI: markup `<table>` native memakai komponen bersama `table.tsx` (temuan 4.11 bagian 1) (M, none)
+- [x] A24 — UI: header grid `role="table"` + wrapper `TableCard` bersama (temuan 4.11 bagian 2) (M, A23)
+- [x] A25 — UI: banner error RuleDialog memakai `InlineError` (sisa temuan 4.2) (XS, A24)
+- [x] A26 — Registry: snapshot immutable tanpa salin per panggilan (sisa temuan 3.6) (M, none)
+- [x] A27 — Platform/UsageLog: literal layout timestamp tersisa pakai `platform.FormatTS` (sisa temuan 4.7) (XS, none)
+- [x] A28 — Console: helper `notFound` menggantikan 16 respons 404 berulang (temuan 5.2 bagian 1) (S, none)
+- [x] A29 — Console: helper decode body menggantikan 10 penanganan body invalid (temuan 5.2 bagian 2) (S, A28)
+- [x] A30 — Console: helper parse ID untuk sisa 9 `strconv.ParseInt` + pesan `model_id` (temuan 5.2 bagian 3) (S, A29)
+- [x] A31 — Registry: `updateConnection` satu jalur UPDATE dinamis (sisa temuan 5.1) (S, none)
+- [x] A32 — UI: pecah `Providers.tsx` jadi section ≤700 baris (sisa temuan 5.3) (M, A24)
+- [x] A33 — Sisa dead code: field `dropped`/`mu`, dependency npm tak terpakai, drift tipe `ProviderView` (sisa temuan 6/A16/A17) (S, A32)
+- [x] A34 — Docs sinkron dengan kode + tick todo v9 (M, A33)
+- [x] **CP-V9-1** — `make verify` + `go test -race ./...` (setelah A25)
+- [x] **CP-V9-2** — `make verify && ./scripts/verify.sh` (setelah A27)
+- [x] **CP-V9-3** — `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` (setelah A30)
+- [x] **CP-V9-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...` (setelah A34)
+
+## v10 — Penutupan regresi dan sisa audit v8/v9 secara nyata (2026-12-28) ([plan.md §Routing v10](plan.md))
+
+Checklist dari `plan.md §Routing v10`. Unit maju hanya bila proof command exit 0; satu unit = satu commit. Semua kotak di bawah belum dikerjakan dan menunggu persetujuan owner atas asumsi P1–P5 di plan.
+
+- [x] A35 — Platform: perbaiki `sqliteDSN` untuk path relatif + test regresi (regresi A1 / temuan 1.1) (S, none)
+- [x] A36 — Proxy/Registry: pruning bobot berdasarkan seluruh connection aktif, bukan subset hop (regresi A7 / temuan 2.2) (M, none)
+- [x] A37 — UI: sisa banner `InlineError` + wrapper empty-state/error card memakai komponen bersama (sisa temuan 4.2, 4.11) (M, none)
+- [x] A38 — Console: helper `parseIDOrFail` menggantikan 12 blok parseID + 422 berulang (sisa temuan 5.2) (S, none)
+- [x] A39 — UI: pecah `DetailSheet` dari `Logs.tsx` agar ≤700 baris (sisa P5 / R9) (S, A37)
+- [x] A40 — Published language: hapus `openaiapi.Choice/Completion/Chunk` yang tidak dipakai produksi (temuan 6 / P1) (XS, none)
+- [x] A41 — UI: hapus `TooltipProvider` dan dependency `@radix-ui/react-tooltip` (temuan 6 / P2) (S, A37)
+- [x] A42 — Docs: perbaiki drift `ui-system.md` dan koreksi plan A33 (R5, R9) (S, A37, A39, A40, A41)
+- Keputusan owner (A42): penomoran 4.12 mengikuti laporan audit final (`queryWindow`, sudah ditutup A20); butir "pesan error ID/EN campur" dari versi awal laporan tidak dijadikan unit v10.
+- [x] **CP-V10-1** — `make verify && go test -race ./...` (setelah A36)
+- [x] **CP-V10-2** — `make verify && ./scripts/verify.sh && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI` (setelah A38)
+- [x] **CP-V10-3** — `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` (setelah A40)
+- [x] **CP-V10-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...` (setelah A42)

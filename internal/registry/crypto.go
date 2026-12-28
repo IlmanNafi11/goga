@@ -39,10 +39,13 @@ func newAEAD(key []byte) (*aead, error) {
 	return &aead{gcm: gcm}, nil
 }
 
+// randRead is a seam for tests: nonce generation failures must be handled.
+var randRead = rand.Read
+
 // seal returns nonce || ciphertext||tag. aad binds the ciphertext to its row.
 func (a *aead) seal(plaintext, aad []byte) ([]byte, error) {
 	nonce := make([]byte, a.gcm.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
+	if _, err := randRead(nonce); err != nil {
 		return nil, fmt.Errorf("registry: nonce: %w", err)
 	}
 	return a.gcm.Seal(nonce, nonce, plaintext, aad), nil

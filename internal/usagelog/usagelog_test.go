@@ -227,3 +227,256 @@ func TestQueryFiltersAndCursor(t *testing.T) {
 		t.Fatalf("bad cursor: %v, want ErrValidation", err)
 	}
 }
+
+// Summary aggregates the last 24 hours for the Dashboard stat cards:
+// Total requests, Success rate, Avg latency, Total tokens. A row counts as a
+// success when status = 200 and error_code is empty (a 200 mid-stream SSE
+// error is a failure). Only rows inside the window, starting at from, are counted.
+func TestSummaryLast24h(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	// Inside the window: 2 successes (one with tokens), 1 failure.
+	ok1 := s.event("req_S1", 200, "")
+	ok1.StartedAt = now.Add(-1 * time.Hour)
+	ok1.PromptTokens, ok1.CompletionTokens = 8, 2
+	ok1.LatencyMS = 400
+	ok2 := s.event("req_S2", 200, "")
+	ok2.StartedAt = now.Add(-2 * time.Hour)
+	ok2.LatencyMS = 600
+	bad := s.event("req_S3", 502, "provider_unavailable")
+	bad.StartedAt = now.Add(-3 * time.Hour)
+	bad.LatencyMS = 1000
+	sse := s.event("req_S4", 200, "provider_unavailable") // mid-stream error = failure
+	sse.StartedAt = now.Add(-4 * time.Hour)
+	sse.LatencyMS = 0
+	// Outside the window: must not count.
+	old := s.event("req_S5", 200, "")
+	old.StartedAt = now.Add(-25 * time.Hour)
+	old.PromptTokens, old.CompletionTokens = 100, 50
+	old.LatencyMS = 5000
+	for _, e := range []LogEvent{ok1, ok2, bad, sse, old} {
+		if err := s.Submit(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Flush()
+
+	sum, err := s.SummaryWindow(ctx, now.Add(-24*time.Hour), time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.TotalRequests != 4 {
+		t.Errorf("total = %d, want 4", sum.TotalRequests)
+	}
+	if sum.SuccessRequests != 2 {
+		t.Errorf("success = %d, want 2", sum.SuccessRequests)
+	}
+	if sum.TotalTokens != 10 {
+		t.Errorf("tokens = %d, want 10", sum.TotalTokens)
+	}
+	// avg latency over the 4 in-window rows: (400+600+1000+0)/4 = 500
+	if sum.AvgLatencyMS != 500 {
+		t.Errorf("avg latency = %d, want 500", sum.AvgLatencyMS)
+	}
+
+	empty, err := s.SummaryWindow(ctx, now.Add(time.Hour), time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty.TotalRequests != 0 || empty.AvgLatencyMS != 0 || empty.TotalTokens != 0 {
+		t.Errorf("empty summary = %+v, want zeros", empty)
+	}
+}
+
+// Routing columns (ADR-9): LogEvent.RoutingRuleID/ResolvedModel persist as
+// nullable columns and read back through Query; zero values are NULL.
+func TestQueryRoutingColumns(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	base := time.Now().Add(-time.Hour).UTC()
+
+	withRule := s.event("req_R1", 200, "")
+	withRule.RoutingRuleID = 3
+	withRule.ResolvedModel = "gpt-4o-mini"
+	withRule.StartedAt = base
+	withoutRule := s.event("req_R2", 200, "")
+	withoutRule.StartedAt = base.Add(time.Minute)
+
+	for _, e := range []LogEvent{withRule, withoutRule} {
+		if err := s.Submit(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Flush()
+	page, err := s.Query(context.Background(), QueryFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Rows) != 2 {
+		t.Fatalf("rows = %d, want 2", len(page.Rows))
+	}
+	var r1, r2 LogRow
+	for _, r := range page.Rows {
+		if r.RequestID == "req_R1" {
+			r1 = r
+		} else {
+			r2 = r
+		}
+	}
+	if r1.RoutingRuleID == nil || *r1.RoutingRuleID != 3 || r1.ResolvedModel == nil || *r1.ResolvedModel != "gpt-4o-mini" {
+		t.Fatalf("row with rule = %+v", r1)
+	}
+	if r2.RoutingRuleID != nil || r2.ResolvedModel != nil {
+		t.Fatalf("row without rule = %+v, want NULL routing columns", r2)
+	}
+}
+
+// StatusGroup filters a class: "success" = status 200 with empty error_code,
+// "error" = anything else (non-200 or a 200 mid-stream error). Exact Status
+// still wins when both are given.
+func TestQueryStatusGroup(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	base := time.Now().Add(-time.Hour).UTC()
+	rows := []struct {
+		id     string
+		status int
+		code   string
+	}{
+		{"req_G1", 200, ""},
+		{"req_G2", 502, "provider_unavailable"},
+		{"req_G3", 200, "provider_unavailable"}, // mid-stream error = error
+		{"req_G4", 401, "invalid_api_key"},
+	}
+	for i, r := range rows {
+		e := s.event(r.id, r.status, r.code)
+		e.StartedAt = base.Add(time.Duration(i) * time.Minute)
+		if err := s.Submit(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Flush()
+	ctx := context.Background()
+	success, err := s.Query(ctx, QueryFilter{StatusGroup: "success", Limit: 50})
+	if err != nil || len(success.Rows) != 1 || success.Rows[0].RequestID != "req_G1" {
+		t.Fatalf("success = %+v, %v; want only req_G1", success.Rows, err)
+	}
+	errs, err := s.Query(ctx, QueryFilter{StatusGroup: "error", Limit: 50})
+	if err != nil || len(errs.Rows) != 3 {
+		t.Fatalf("error = %+v, %v; want 3 rows", errs.Rows, err)
+	}
+	if _, err := s.Query(ctx, QueryFilter{StatusGroup: "bogus", Limit: 50}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("bogus group: %v, want ErrValidation", err)
+	}
+}
+
+// Enrichment columns (ADR-11): client IP, TTFT and user agent persist and read
+// back; zero/negative values are NULL.
+func TestQueryEnrichmentColumns(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	base := time.Now().Add(-time.Hour).UTC()
+
+	full := s.event("req_E1", 200, "")
+	full.ClientIP = "203.0.113.24"
+	full.TTFTMS = 420
+	full.UserAgent = "opencode/1.0"
+	full.StartedAt = base
+	empty := s.event("req_E2", 502, "provider_unavailable")
+	empty.TTFTMS = -1
+	empty.StartedAt = base.Add(time.Minute)
+
+	for _, e := range []LogEvent{full, empty} {
+		if err := s.Submit(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Flush()
+	page, err := s.Query(context.Background(), QueryFilter{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Rows) != 2 {
+		t.Fatalf("rows = %d, want 2", len(page.Rows))
+	}
+	var r1, r2 LogRow
+	for _, r := range page.Rows {
+		if r.RequestID == "req_E1" {
+			r1 = r
+		} else {
+			r2 = r
+		}
+	}
+	if r1.ClientIP == nil || *r1.ClientIP != "203.0.113.24" || r1.TTFTMS == nil || *r1.TTFTMS != 420 || r1.UserAgent == nil || *r1.UserAgent != "opencode/1.0" {
+		t.Fatalf("enriched row = %+v", r1)
+	}
+	if r2.ClientIP != nil || r2.TTFTMS != nil || r2.UserAgent != nil {
+		t.Fatalf("empty enrichment row = %+v, want NULL columns", r2)
+	}
+}
+
+// SummaryWindow bounds both ends, computes the nearest-rank p95 latency and
+// the prompt/completion split; Count counts rows in the same window.
+func TestSummaryWindowP95SplitAndCount(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	now := time.Now().UTC()
+	base := now.Add(-2 * time.Hour)
+	lat := []int{100, 200, 300, 400, 500, 600, 700, 800, 900, 1000}
+	for i, l := range lat {
+		e := s.event("req_P"+string(rune('0'+i)), 200, "")
+		e.StartedAt = base.Add(time.Duration(i) * time.Minute)
+		e.LatencyMS = l
+		e.PromptTokens, e.CompletionTokens = i+1, 2
+		if err := s.Submit(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := s.event("req_OLD", 200, "")
+	old.StartedAt = now.Add(-30 * time.Hour)
+	old.LatencyMS = 99999
+	old.PromptTokens, old.CompletionTokens = 100, 100
+	if err := s.Submit(old); err != nil {
+		t.Fatal(err)
+	}
+	s.Flush()
+
+	ctx := context.Background()
+	sum, err := s.SummaryWindow(ctx, now.Add(-24*time.Hour), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.TotalRequests != 10 || sum.SuccessRequests != 10 {
+		t.Fatalf("window summary = %+v, want 10/10", sum)
+	}
+	if sum.TotalTokens != 10*2+55 {
+		t.Fatalf("total tokens = %d, want %d", sum.TotalTokens, 10*2+55)
+	}
+	if sum.PromptTokens != 55 || sum.CompletionTokens != 20 {
+		t.Fatalf("split = %d/%d, want 55/20", sum.PromptTokens, sum.CompletionTokens)
+	}
+	// Nearest-rank p95 over 10 values = rank ceil(9.5) = 10 -> 1000.
+	if sum.P95LatencyMS != 1000 {
+		t.Fatalf("p95 = %d, want 1000", sum.P95LatencyMS)
+	}
+	// Summary (open-ended) includes the old row too: 11 values -> rank ceil(10.45) = 11 -> 99999.
+	all, err := s.SummaryWindow(ctx, now.Add(-48*time.Hour), time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all.TotalRequests != 11 || all.P95LatencyMS != 99999 {
+		t.Fatalf("summary all = %+v, want 11 rows p95 99999", all)
+	}
+	n, err := s.Count(ctx, now.Add(-24*time.Hour), now)
+	if err != nil || n != 10 {
+		t.Fatalf("count = %d, %v, want 10", n, err)
+	}
+	if _, err := s.SummaryWindow(ctx, now, now.Add(-time.Hour)); !errors.Is(err, ErrValidation) {
+		t.Fatalf("from after to: %v, want ErrValidation", err)
+	}
+	if _, err := s.Count(ctx, now, now.Add(-time.Hour)); !errors.Is(err, ErrValidation) {
+		t.Fatalf("count from after to: %v, want ErrValidation", err)
+	}
+}

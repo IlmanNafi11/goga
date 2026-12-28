@@ -1,0 +1,150 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="840" viewBox="0 0 980 840" font-family="Helvetica, Arial, sans-serif">
+  <title>Flow for admin Google sign-in</title>
+  <desc>Ten steps. The admin opens the console, Goga redirects to Google with PKCE state and nonce, Google returns to the callback, Goga exchanges the code, verifies the ID token against Google JWKS, checks the allowlist, binds google_sub and issues the session cookie. Error branches end the flow: denied by Google, bad state, bad token, email not allowlisted.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#334155"/>
+    </marker>
+  </defs>
+
+  <g class="step" data-step="1" id="s1">
+    <rect x="360" y="20" width="260" height="60" rx="6" fill="#dbeafe" stroke="#334155" stroke-width="2"/>
+    <text x="490" y="46" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">1. Admin opens /admin/</text>
+    <text x="490" y="64" font-size="11" text-anchor="middle" fill="#475569">no goga_session cookie</text>
+  </g>
+
+  <g class="step" data-step="2" id="s2">
+    <rect x="360" y="110" width="260" height="60" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="490" y="136" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">2. GET /admin/api/auth/google</text>
+    <text x="490" y="154" font-size="11" text-anchor="middle" fill="#475569">state + nonce + PKCE S256, signed cookie</text>
+  </g>
+
+  <g class="step" data-step="3" id="s3">
+    <rect x="360" y="200" width="260" height="60" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="490" y="226" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">3. 302 to accounts.google.com</text>
+    <text x="490" y="244" font-size="11" text-anchor="middle" fill="#475569">client_id, redirect_uri, state, nonce, challenge</text>
+  </g>
+
+  <g class="step decision" data-step="4" id="s4">
+    <rect x="360" y="290" width="260" height="60" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="490" y="316" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">4. Google returns to callback?</text>
+    <text x="490" y="334" font-size="11" text-anchor="middle" fill="#475569">GET /admin/api/auth/callback</text>
+  </g>
+
+  <g class="step" data-step="5" id="s5">
+    <rect x="360" y="380" width="260" height="60" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="490" y="406" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">5. Validate state cookie</text>
+    <text x="490" y="424" font-size="11" text-anchor="middle" fill="#475569">HMAC signature, expiry 10 min, state match</text>
+  </g>
+
+  <g class="step" data-step="6" id="s6">
+    <rect x="360" y="470" width="260" height="60" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="490" y="496" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">6. Exchange code for ID token</text>
+    <text x="490" y="514" font-size="11" text-anchor="middle" fill="#475569">oauth2.googleapis.com/token + code_verifier</text>
+  </g>
+
+  <g class="step" data-step="7" id="s7">
+    <rect x="360" y="560" width="260" height="60" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="490" y="586" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">7. Verify ID token</text>
+    <text x="490" y="604" font-size="11" text-anchor="middle" fill="#475569">RS256 via Google JWKS, iss, aud, exp, nonce</text>
+  </g>
+
+  <g class="step decision" data-step="8" id="s8">
+    <rect x="360" y="650" width="260" height="60" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="490" y="676" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">8. Email in admins allowlist?</text>
+    <text x="490" y="694" font-size="11" text-anchor="middle" fill="#475569">email_verified must be true</text>
+  </g>
+
+  <g class="step" data-step="9" id="s9">
+    <rect x="360" y="740" width="260" height="60" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="490" y="766" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">9. Bind google_sub + issue session</text>
+    <text x="490" y="784" font-size="11" text-anchor="middle" fill="#475569">goga_session HMAC cookie, TTL 12 h</text>
+  </g>
+
+  <g class="step" data-step="10" data-terminal="true" id="s10">
+    <rect x="690" y="740" width="260" height="60" rx="6" fill="#dcfce7" stroke="#334155" stroke-width="2"/>
+    <text x="820" y="766" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">10. 302 /admin/</text>
+    <text x="820" y="784" font-size="11" text-anchor="middle" fill="#475569">console API answers 200 with session</text>
+  </g>
+
+  <g class="step" data-step="11" data-terminal="true" id="s11">
+    <rect x="690" y="290" width="260" height="60" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="820" y="316" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">11. 401 oauth_denied</text>
+    <text x="820" y="334" font-size="11" text-anchor="middle" fill="#475569">Google error=access_denied</text>
+  </g>
+
+  <g class="step" data-step="12" data-terminal="true" id="s12">
+    <rect x="690" y="380" width="260" height="60" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="820" y="406" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">12. 401 oauth_state_invalid</text>
+    <text x="820" y="424" font-size="11" text-anchor="middle" fill="#475569">state cookie missing, tampered or expired</text>
+  </g>
+
+  <g class="step" data-step="13" data-terminal="true" id="s13">
+    <rect x="690" y="560" width="260" height="60" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="820" y="586" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">13. 401 unauthorized_admin</text>
+    <text x="820" y="604" font-size="11" text-anchor="middle" fill="#475569">token exchange or ID token verification failed</text>
+  </g>
+
+  <g class="step" data-step="14" data-terminal="true" id="s14">
+    <rect x="690" y="650" width="260" height="60" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="820" y="676" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">14. 403 forbidden_admin</text>
+    <text x="820" y="694" font-size="11" text-anchor="middle" fill="#475569">email not in allowlist or sub mismatch</text>
+  </g>
+
+  <g class="edge" id="f1-2" data-from="1" data-to="2">
+    <title>no session</title>
+    <line x1="490" y1="80" x2="490" y2="102" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f2-3" data-from="2" data-to="3">
+    <title>state cookie stored</title>
+    <line x1="490" y1="170" x2="490" y2="192" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f3-4" data-from="3" data-to="4">
+    <title>admin picks account</title>
+    <line x1="490" y1="260" x2="490" y2="282" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f4-5" data-from="4" data-to="5">
+    <title>code and state present</title>
+    <line x1="490" y1="350" x2="490" y2="372" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f4-11" data-from="4" data-to="11">
+    <title>Google error=access_denied</title>
+    <line x1="620" y1="320" x2="682" y2="320" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f5-6" data-from="5" data-to="6">
+    <title>state valid</title>
+    <line x1="490" y1="440" x2="490" y2="462" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f5-12" data-from="5" data-to="12">
+    <title>state invalid</title>
+    <line x1="620" y1="410" x2="682" y2="410" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f6-7" data-from="6" data-to="7">
+    <title>id_token returned</title>
+    <line x1="490" y1="530" x2="490" y2="552" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f6-13" data-from="6" data-to="13">
+    <title>token exchange failed</title>
+    <line x1="620" y1="500" x2="682" y2="580" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f7-8" data-from="7" data-to="8">
+    <title>token valid</title>
+    <line x1="490" y1="620" x2="490" y2="642" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f7-13" data-from="7" data-to="13">
+    <title>ID token invalid</title>
+    <line x1="620" y1="590" x2="682" y2="590" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f8-9" data-from="8" data-to="9">
+    <title>email allowlisted</title>
+    <line x1="490" y1="710" x2="490" y2="732" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f8-14" data-from="8" data-to="14">
+    <title>email not allowlisted</title>
+    <line x1="620" y1="680" x2="682" y2="680" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+  <g class="edge" id="f9-10" data-from="9" data-to="10">
+    <title>cookie set</title>
+    <line x1="620" y1="770" x2="682" y2="770" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+  </g>
+</svg>

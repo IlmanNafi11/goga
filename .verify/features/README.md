@@ -10,9 +10,13 @@ is the gate. A feature marked here as mapped must be driven by a file in
 
 ## Surfaces
 
-- Admin console API: `/admin/api` (cookie session `goga_session`).
-- Admin console page: `/admin/` + `/admin/static/*`.
-- OpenAI-compatible proxy: `/v1/chat/completions` (user API key).
+- Admin console API: `/admin/api` (cookie session `goga_session`), including
+  `GET /admin/api/dashboard` (O12).
+- Admin console page: `/admin/` + `/admin/static/*` — React/Vite/shadcn SPA
+  with five destinations: Dashboard, Providers, Routing rules, Virtual keys,
+  Logs (plus `/admin/login`).
+- OpenAI-compatible proxy: `/v1/chat/completions` and `/v1/models` (user API
+  key or scoped virtual key).
 
 ## Features
 
@@ -24,12 +28,18 @@ is the gate. A feature marked here as mapped must be driven by a file in
 | F3 Client chat completions | [f3-chat.md](f3-chat.md) | `.verify/drives/f3-chat.sh` |
 | F4 Users and API keys | [f4-keys.md](f4-keys.md) | `.verify/drives/f4-keys.sh` |
 | F5 Request log | [f5-logs.md](f5-logs.md) | `.verify/drives/f5-logs.sh` |
+| F6 Dashboard and 24-hour metrics | [f6-dashboard.md](f6-dashboard.md) | `.verify/drives/f6-dashboard.sh` |
+| F7 Routing rules | [f7-routing-rules.md](f7-routing-rules.md) | `.verify/drives/f7-routing-rules.sh` |
+| F8 Virtual keys | [f8-virtual-keys.md](f8-virtual-keys.md) | `.verify/drives/f8-virtual-keys.sh` |
 
 Adding a feature: copy the shape of an existing file, add a drive under
 `.verify/drives/`, call it from `.verify/smoke.sh` in dependency order, and add
 its row here. Removing a feature: delete both.
 
-The optional Auth0 bearer session (`AUTH0_DOMAIN` set) is not mapped: it needs
-an external tenant, so it is covered by unit tests
-(`internal/console/auth_test.go`) and reported as `verified-unreachable` from
-the live harness.
+The real Google OAuth consent screen is not mapped: it needs external Google
+credentials, so the harness drives the same Go code against
+`.verify/stub-google.py` and unit tests drive it against an `httptest` fake
+(`internal/console/auth_test.go`).
+
+Virtual keys are implemented end to end (ADR-10, F8); no console screen is
+left with a "coming from the backend" placeholder.

@@ -1,0 +1,209 @@
+@import "tailwindcss";
+
+/*
+  Goga console design tokens.
+  Source of truth: /data/home/projects/design/goga/docs/design/tokens.json
+  Values copied verbatim (light + dark). Names follow the design system scheme
+  `--color-<role>` (see docs/architecture/ui-system.md for the mapping).
+*/
+@custom-variant dark (&:is(.dark *));
+
+@theme {
+  /* space */
+  --spacing-1: 4px;
+  --spacing-2: 8px;
+  --spacing-3: 12px;
+  --spacing-4: 16px;
+  --spacing-5: 20px;
+  --spacing-6: 24px;
+  --spacing-8: 32px;
+  --spacing-10: 40px;
+  --spacing-12: 48px;
+  --spacing-16: 64px;
+
+  /* radius */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-full: 999px;
+
+  /* elevation */
+  --shadow-card: 0 1px 2px rgba(9, 9, 11, 0.06);
+  --shadow-header: 0 1px 0 rgba(9, 9, 11, 0.10);
+  --shadow-popover: 0 8px 24px rgba(9, 9, 11, 0.14);
+  --shadow-modal: 0 24px 48px rgba(9, 9, 11, 0.22);
+
+  /* density */
+  --row-compact: 36px;
+  --row-comfortable: 44px;
+  --row-touch: 56px;
+  --control-compact: 28px;
+  --control-comfortable: 36px;
+  --control-touch: 44px;
+
+  /* breakpoint */
+  --breakpoint-sm: 480px;
+  --breakpoint-md: 768px;
+  --breakpoint-lg: 1024px;
+  --breakpoint-xl: 1280px;
+
+  /* container */
+  --container-content: 1280px;
+  --container-prose: 660px;
+  --container-login: 400px;
+  --container-dialog: 560px;
+  --container-dialog-wide: 640px;
+
+  /* typography */
+  --font-sans: "Geist Variable", "Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-weight-regular: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+  --font-weight-bold: 700;
+  --font-feature-numeric: tabular-nums;
+
+  --text-display: 29px;
+  --text-display--line-height: 36px;
+  --text-display--font-weight: 700;
+  --text-display--letter-spacing: -0.02em;
+  --text-h1: 24px;
+  --text-h1--line-height: 32px;
+  --text-h1--font-weight: 600;
+  --text-h1--letter-spacing: -0.01em;
+  --text-h2: 20px;
+  --text-h2--line-height: 28px;
+  --text-h2--font-weight: 600;
+  --text-h2--letter-spacing: -0.01em;
+  --text-h3: 17px;
+  --text-h3--line-height: 24px;
+  --text-h3--font-weight: 600;
+  --text-h3--letter-spacing: -0.005em;
+  --text-body: 14px;
+  --text-body--line-height: 20px;
+  --text-body--font-weight: 400;
+  --text-body--letter-spacing: 0;
+  --text-caption: 12px;
+  --text-caption--line-height: 16px;
+  --text-caption--font-weight: 500;
+  --text-caption--letter-spacing: 0.01em;
+
+  /* motion */
+  --duration-instant: 0ms;
+  --duration-fast: 120ms;
+  --duration-base: 200ms;
+  --duration-slow: 320ms;
+  --duration-exit: 140ms;
+  --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --ease-move: cubic-bezier(0.4, 0, 0.2, 1);
+  --ease-linear: linear;
+  --opacity-muted: 70%;
+  --opacity-disabled: 55%;
+
+  /* colour: light palette (default) */
+  --color-background: #fafafa;
+  --color-foreground: #09090b;
+  --color-card: #ffffff;
+  --color-card-foreground: #09090b;
+  --color-popover: #ffffff;
+  --color-popover-foreground: #09090b;
+  --color-muted: #f4f4f5;
+  --color-muted-foreground: #52525b;
+  --color-border: #e4e4e7;
+  --color-input: #6b6b74;
+  --color-ring: #4f46e5;
+  --color-primary: #4f46e5;
+  --color-primary-foreground: #ffffff;
+  --color-primary-hover: #4338ca;
+  --color-secondary: #f4f4f5;
+  --color-secondary-foreground: #09090b;
+  --color-accent: #eef2ff;
+  --color-accent-foreground: #4f46e5;
+  --color-destructive: #dc2626;
+  --color-destructive-foreground: #ffffff;
+  --color-destructive-hover: #b91c1c;
+  --color-destructive-muted: #fee2e2;
+  --color-destructive-muted-foreground: #991b1b;
+  --color-success: #15803d;
+  --color-success-muted: #dcfce7;
+  --color-success-muted-foreground: #14532d;
+  --color-warning: #b45309;
+  --color-warning-muted: #fef3c7;
+  --color-warning-muted-foreground: #78350f;
+  --color-disabled-foreground: #6b6b74;
+  --color-sidebar: #f4f4f5;
+}
+
+.dark {
+  --color-background: #09090b;
+  --color-foreground: #fafafa;
+  --color-card: #111113;
+  --color-card-foreground: #fafafa;
+  --color-popover: #111113;
+  --color-popover-foreground: #fafafa;
+  --color-muted: #18181b;
+  --color-muted-foreground: #a1a1aa;
+  --color-border: #27272a;
+  --color-input: #71717a;
+  --color-ring: #818cf8;
+  --color-primary: #818cf8;
+  --color-primary-foreground: #09090b;
+  --color-primary-hover: #a5b4fc;
+  --color-secondary: #18181b;
+  --color-secondary-foreground: #fafafa;
+  --color-accent: #1e1b4b;
+  --color-accent-foreground: #818cf8;
+  --color-destructive: #f87171;
+  --color-destructive-foreground: #09090b;
+  --color-destructive-hover: #fca5a5;
+  --color-destructive-muted: #2c1517;
+  --color-destructive-muted-foreground: #fecaca;
+  --color-success: #4ade80;
+  --color-success-muted: #0f2b1c;
+  --color-success-muted-foreground: #bbf7d0;
+  --color-warning: #fbbf24;
+  --color-warning-muted: #2b2110;
+  --color-warning-muted-foreground: #fde68a;
+  --color-disabled-foreground: #8c8c96;
+  --color-sidebar: #0c0c0e;
+}
+
+@layer base {
+  * {
+    border-color: var(--color-border);
+    outline-color: color-mix(in srgb, var(--color-ring) 50%, transparent);
+  }
+  html, body, #root {
+    min-height: 100%;
+  }
+  body {
+    margin: 0;
+    background-color: var(--color-background);
+    color: var(--color-foreground);
+    font-family: var(--font-sans);
+    font-size: var(--text-body);
+    line-height: var(--text-body--line-height);
+    -webkit-font-smoothing: antialiased;
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-ring);
+    outline-offset: 2px;
+  }
+  .tabular {
+    font-variant-numeric: var(--font-feature-numeric);
+  }
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 100ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 100ms !important;
+    scroll-behavior: auto !important;
+  }
+}

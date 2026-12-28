@@ -36,6 +36,7 @@ type Connection struct {
 	BaseURL    string
 	Secret     string
 	Enabled    bool
+	Weight     int
 }
 
 // ConnectionView is the console-facing connection: prefix only.
@@ -43,6 +44,7 @@ type ConnectionView struct {
 	ID           int64  `json:"id"`
 	APIKeyPrefix string `json:"api_key_prefix"`
 	Enabled      bool   `json:"enabled"`
+	Weight       int    `json:"weight"`
 }
 
 // ProviderView is the console-facing provider (O7 output).
@@ -60,6 +62,7 @@ type ConnectionInput struct {
 	ID      int64
 	APIKey  string
 	Enabled bool
+	Weight  *int // nil = omitted: default 10 on create, unchanged on update
 }
 
 // Store is the Provider Registry service.
@@ -67,13 +70,21 @@ type Store struct {
 	db   *platform.DB
 	aead *aead
 
-	mu            sync.RWMutex
-	snapshot      []Connection
-	generation    uint64
-	dirty         bool
-	lastErr       error
-	reloadTimeout time.Duration
-	reload        sync.Mutex // single-flight: one reload at a time
+	mu              sync.RWMutex
+	snapshot        []Connection
+	routingSnapshot []RoutingRule
+	modelRefs       []ModelRef
+	generation      uint64
+	dirty           bool
+	routingDirty    bool
+	modelRefsDirty  bool
+	reloadTimeout   time.Duration
+	reload          sync.Mutex // single-flight: one reload at a time
+	routingReload   sync.Mutex // single-flight: one routing reload at a time
+
+	probeTimeout time.Duration
+	probeMu      sync.Mutex
+	probeWeights map[int64]int
 }
 
 // New builds the Registry. key is GOGA_SECRET_KEY (32 bytes).
@@ -82,7 +93,7 @@ func New(db *platform.DB, key []byte) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, aead: a, dirty: true, reloadTimeout: defaultReloadTimeout}, nil
+	return &Store{db: db, aead: a, dirty: true, routingDirty: true, modelRefsDirty: true, reloadTimeout: defaultReloadTimeout, probeTimeout: defaultProbeTimeout}, nil
 }
 
 // Invalidate marks the snapshot stale and bumps the generation. Called by the
@@ -91,6 +102,8 @@ func (s *Store) Invalidate() {
 	s.mu.Lock()
 	s.generation++
 	s.dirty = true
+	s.routingDirty = true
+	s.modelRefsDirty = true
 	s.mu.Unlock()
 }
 
@@ -107,16 +120,9 @@ func (s *Store) Snapshot() ([]Connection, uint64) {
 		gen, snap = s.generation, s.snapshot
 		s.mu.RUnlock()
 	}
-	out := make([]Connection, len(snap))
-	copy(out, snap)
-	return out, gen
-}
-
-// LastReloadError returns the most recent reload failure, if any.
-func (s *Store) LastReloadError() error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.lastErr
+	// Copy-on-write: the slice is shared and read-only; reload builds a new
+	// one and swaps it under the lock (O3).
+	return snap, gen
 }
 
 // reloadOnce is single-flight: concurrent callers that need a reload wait for
@@ -139,13 +145,11 @@ func (s *Store) reloadOnce() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
-		// Keep the last valid snapshot; report the error for the log.
-		s.lastErr = err
+		// Keep the last valid snapshot.
 		s.dirty = false // do not retry on every request; next Invalidate retries
 		return
 	}
 	s.snapshot = conns
-	s.lastErr = nil
 	s.dirty = false
 }
 
@@ -153,7 +157,7 @@ func (s *Store) reloadOnce() {
 // each secret. Runs outside the store lock (DB I/O).
 func (s *Store) load(ctx context.Context) ([]Connection, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT c.id, c.provider_id, p.base_url, c.secret_enc, c.enabled
+		SELECT c.id, c.provider_id, p.base_url, c.secret_enc, c.enabled, c.weight
 		FROM connections c JOIN providers p ON p.id = c.provider_id
 		WHERE p.enabled = 1 AND c.enabled = 1
 		ORDER BY c.id`)
@@ -166,7 +170,7 @@ func (s *Store) load(ctx context.Context) ([]Connection, error) {
 		var c Connection
 		var sealed []byte
 		var enabled int
-		if err := rows.Scan(&c.ID, &c.ProviderID, &c.BaseURL, &sealed, &enabled); err != nil {
+		if err := rows.Scan(&c.ID, &c.ProviderID, &c.BaseURL, &sealed, &enabled, &c.Weight); err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 		plain, err := s.aead.open(sealed, aad(c.ID, c.ProviderID))
@@ -189,13 +193,12 @@ func aad(connID, providerID int64) []byte {
 	return []byte("connections:" + strconv.FormatInt(connID, 10) + ":" + strconv.FormatInt(providerID, 10))
 }
 
-const tsLayout = "2006-01-02T15:04:05.000Z"
-
-func nowTS() string { return time.Now().UTC().Format(tsLayout) }
-
 // SaveProvider is O7: create (id=0) or fully update a provider and its
-// connections, then Invalidate. It never returns a secret.
-func (s *Store) SaveProvider(ctx context.Context, id int64, name, baseURL string, conns []ConnectionInput) (ProviderView, error) {
+// connections, then Invalidate. It never returns a secret. enabled is
+// optional (default true) and persisted on the provider row. conns may be
+// empty: the console creates a provider first and adds keys afterwards
+// (specs/providers.md); a provider without connections is skipped by routing.
+func (s *Store) SaveProvider(ctx context.Context, id int64, name, baseURL string, conns []ConnectionInput, enabledArg ...bool) (ProviderView, error) {
 	name = strings.TrimSpace(name)
 	baseURL = strings.TrimSpace(baseURL)
 	if name == "" {
@@ -204,8 +207,14 @@ func (s *Store) SaveProvider(ctx context.Context, id int64, name, baseURL string
 	if !(strings.HasPrefix(baseURL, "https://") || strings.HasPrefix(baseURL, "http://localhost:")) {
 		return ProviderView{}, fmt.Errorf("%w: base_url must be https:// or http://localhost", ErrValidation)
 	}
-	if len(conns) == 0 {
-		return ProviderView{}, fmt.Errorf("%w: connections must not be empty", ErrValidation)
+	enabled := 1
+	if len(enabledArg) > 0 && !enabledArg[0] {
+		enabled = 0
+	}
+	for _, in := range conns {
+		if in.Weight != nil && (*in.Weight < 1 || *in.Weight > 100) {
+			return ProviderView{}, fmt.Errorf("%w: weight must be an integer from 1 to 100", ErrValidation)
+		}
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -214,13 +223,13 @@ func (s *Store) SaveProvider(ctx context.Context, id int64, name, baseURL string
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op after Commit
 
-	ts := nowTS()
+	ts := platform.FormatTS(time.Now())
 	if id == 0 {
 		res, err := tx.ExecContext(ctx,
-			`INSERT INTO providers(name, base_url, created_at, updated_at) VALUES(?,?,?,?)`,
-			name, baseURL, ts, ts)
+			`INSERT INTO providers(name, base_url, enabled, created_at, updated_at) VALUES(?,?,?,?,?)`,
+			name, baseURL, enabled, ts, ts)
 		if err != nil {
-			if isUnique(err) {
+			if platform.IsUniqueViolation(err) {
 				return ProviderView{}, fmt.Errorf("%w: provider name already exists", ErrConflict)
 			}
 			return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
@@ -230,9 +239,9 @@ func (s *Store) SaveProvider(ctx context.Context, id int64, name, baseURL string
 		}
 	} else {
 		res, err := tx.ExecContext(ctx,
-			`UPDATE providers SET name = ?, base_url = ?, updated_at = ? WHERE id = ?`, name, baseURL, ts, id)
+			`UPDATE providers SET name = ?, base_url = ?, enabled = ?, updated_at = ? WHERE id = ?`, name, baseURL, enabled, ts, id)
 		if err != nil {
-			if isUnique(err) {
+			if platform.IsUniqueViolation(err) {
 				return ProviderView{}, fmt.Errorf("%w: provider name already exists", ErrConflict)
 			}
 			return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
@@ -242,31 +251,50 @@ func (s *Store) SaveProvider(ctx context.Context, id int64, name, baseURL string
 		}
 	}
 
-	// Full PUT: every existing connection of the provider not mentioned is removed.
+	if err := s.saveConnections(ctx, tx, id, conns, ts); err != nil {
+		return ProviderView{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		if platform.IsUniqueViolation(err) {
+			return ProviderView{}, fmt.Errorf("%w: unique constraint", ErrConflict)
+		}
+		return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	s.Invalidate()
+	return s.GetProvider(ctx, id)
+}
+
+// saveConnections applies a full-replace connection list inside the SaveProvider
+// transaction: existing connections not mentioned are deleted, updated
+// connections keep their id (and secret when APIKey is empty), and new
+// connections get an id first then their sealed secret.
+func (s *Store) saveConnections(ctx context.Context, tx *platform.Tx, providerID int64, conns []ConnectionInput, ts string) error {
 	keep := map[int64]bool{}
 	for _, in := range conns {
 		if in.ID == 0 {
 			continue
 		}
 		var exists int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM connections WHERE id = ? AND provider_id = ?`, in.ID, id).Scan(&exists); err != nil {
-			return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM connections WHERE id = ? AND provider_id = ?`, in.ID, providerID).Scan(&exists); err != nil {
+			return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 		if exists == 0 {
-			return ProviderView{}, fmt.Errorf("%w: connection %d not under provider %d", ErrValidation, in.ID, id)
+			return fmt.Errorf("%w: connection %d not under provider %d", ErrValidation, in.ID, providerID)
 		}
 		keep[in.ID] = true
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM connections WHERE provider_id = ?`, id)
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id FROM connections WHERE provider_id = ?`, providerID)
 	if err != nil {
-		return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	var drop []int64
 	for rows.Next() {
 		var cid int64
 		if err := rows.Scan(&cid); err != nil {
 			rows.Close()
-			return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+			return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 		if !keep[cid] {
 			drop = append(drop, cid)
@@ -274,8 +302,9 @@ func (s *Store) SaveProvider(ctx context.Context, id int64, name, baseURL string
 	}
 	rows.Close()
 	for _, cid := range drop {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM connections WHERE id = ?`, cid); err != nil {
-			return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM connections WHERE id = ?`, cid); err != nil {
+			return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 	}
 
@@ -285,61 +314,92 @@ func (s *Store) SaveProvider(ctx context.Context, id int64, name, baseURL string
 			enabled = 1
 		}
 		if in.ID != 0 {
-			if in.APIKey == "" {
-				if _, err := tx.ExecContext(ctx, `UPDATE connections SET enabled = ?, updated_at = ? WHERE id = ?`, enabled, ts, in.ID); err != nil {
-					return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-				}
-				continue
-			}
-			sealed, err := s.aead.seal([]byte(in.APIKey), aad(in.ID, id))
-			if err != nil {
-				return ProviderView{}, err
-			}
-			if _, err := tx.ExecContext(ctx,
-				`UPDATE connections SET secret_enc = ?, secret_fingerprint = ?, api_key_prefix = ?, enabled = ?, updated_at = ? WHERE id = ?`,
-				sealed, fingerprint(in.APIKey), prefixOf(in.APIKey), enabled, ts, in.ID); err != nil {
-				if isUnique(err) {
-					return ProviderView{}, fmt.Errorf("%w: connection secret already exists for this provider", ErrConflict)
-				}
-				return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+			if err := s.updateConnection(ctx, tx, providerID, in, enabled, ts); err != nil {
+				return err
 			}
 			continue
 		}
-		// New connection: id first (AAD binds to it), then encrypt and insert.
-		res, err := tx.ExecContext(ctx,
-			`INSERT INTO connections(provider_id, secret_enc, secret_fingerprint, api_key_prefix, enabled, created_at, updated_at)
-			 VALUES(?, X'', ?, ?, ?, ?, ?)`,
-			id, fingerprint(in.APIKey), prefixOf(in.APIKey), enabled, ts, ts)
-		if err != nil {
-			if isUnique(err) {
-				return ProviderView{}, fmt.Errorf("%w: connection secret already exists for this provider", ErrConflict)
-			}
-			return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-		}
-		cid, err := res.LastInsertId()
-		if err != nil {
-			return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-		}
-		if in.APIKey == "" {
-			return ProviderView{}, fmt.Errorf("%w: api_key required for new connection", ErrValidation)
-		}
-		sealed, err := s.aead.seal([]byte(in.APIKey), aad(cid, id))
-		if err != nil {
-			return ProviderView{}, err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE connections SET secret_enc = ? WHERE id = ?`, sealed, cid); err != nil {
-			return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		if err := s.insertConnection(ctx, tx, providerID, in, enabled, ts); err != nil {
+			return err
 		}
 	}
+	return nil
+}
 
-	if err := tx.Commit(); err != nil {
-		if isUnique(err) {
-			return ProviderView{}, fmt.Errorf("%w: unique constraint", ErrConflict)
+// updateConnection updates one existing connection in place.
+func (s *Store) updateConnection(ctx context.Context, tx *platform.Tx, providerID int64, in ConnectionInput, enabled int, ts string) error {
+	sets := []string{"enabled = ?", "updated_at = ?"}
+	args := []any{enabled, ts}
+	if in.Weight != nil {
+		sets = append(sets, "weight = ?")
+		args = append(args, *in.Weight)
+	}
+	if in.APIKey != "" {
+		sealed, err := s.aead.seal([]byte(in.APIKey), aad(in.ID, providerID))
+		if err != nil {
+			return err
 		}
-		return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		sets = append(sets, "secret_enc = ?", "secret_fingerprint = ?", "api_key_prefix = ?")
+		args = append(args, sealed, fingerprint(in.APIKey), prefixOf(in.APIKey))
+	}
+	args = append(args, in.ID)
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE connections SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...); err != nil {
+		if platform.IsUniqueViolation(err) {
+			return fmt.Errorf("%w: connection secret already exists for this provider", ErrConflict)
+		}
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return nil
+}
+
+// insertConnection creates a new connection: id first (AAD binds to it), then
+// encrypt and store the secret.
+func (s *Store) insertConnection(ctx context.Context, tx *platform.Tx, providerID int64, in ConnectionInput, enabled int, ts string) error {
+	weight := 10
+	if in.Weight != nil {
+		weight = *in.Weight
+	}
+	res, err := tx.ExecContext(ctx,
+		`INSERT INTO connections(provider_id, secret_enc, secret_fingerprint, api_key_prefix, enabled, weight, created_at, updated_at)
+		 VALUES(?, X'', ?, ?, ?, ?, ?, ?)`,
+		providerID, fingerprint(in.APIKey), prefixOf(in.APIKey), enabled, weight, ts, ts)
+	if err != nil {
+		if platform.IsUniqueViolation(err) {
+			return fmt.Errorf("%w: connection secret already exists for this provider", ErrConflict)
+		}
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	cid, err := res.LastInsertId()
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	if in.APIKey == "" {
+		return fmt.Errorf("%w: api_key required for new connection", ErrValidation)
+	}
+	sealed, err := s.aead.seal([]byte(in.APIKey), aad(cid, providerID))
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE connections SET secret_enc = ? WHERE id = ?`, sealed, cid); err != nil {
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return nil
+}
+
+// DeleteProvider removes a provider and its connections (ON DELETE CASCADE)
+// and invalidates the proxy snapshot. Unknown id is ErrNotFound.
+func (s *Store) DeleteProvider(ctx context.Context, id int64) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM providers WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
 	}
 	s.Invalidate()
-	return s.GetProvider(ctx, id)
+	return nil
 }
 
 // GetProvider reads one provider with prefix-only connections.
@@ -356,8 +416,9 @@ func (s *Store) GetProvider(ctx context.Context, id int64) (ProviderView, error)
 		return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	p.Enabled = enabled == 1
+	p.Connections = []ConnectionView{}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, api_key_prefix, enabled FROM connections WHERE provider_id = ? ORDER BY id`, id)
+		`SELECT id, api_key_prefix, enabled, weight FROM connections WHERE provider_id = ? ORDER BY id`, id)
 	if err != nil {
 		return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
@@ -365,7 +426,7 @@ func (s *Store) GetProvider(ctx context.Context, id int64) (ProviderView, error)
 	for rows.Next() {
 		var c ConnectionView
 		var ce int
-		if err := rows.Scan(&c.ID, &c.APIKeyPrefix, &ce); err != nil {
+		if err := rows.Scan(&c.ID, &c.APIKeyPrefix, &ce, &c.Weight); err != nil {
 			return ProviderView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 		c.Enabled = ce == 1
@@ -374,29 +435,54 @@ func (s *Store) GetProvider(ctx context.Context, id int64) (ProviderView, error)
 	return p, rows.Err()
 }
 
-// ListProviders returns all providers (console).
+// ListProviders returns all providers (console) in two queries: the providers
+// themselves, then every connection grouped by provider.
 func (s *Store) ListProviders(ctx context.Context) ([]ProviderView, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM providers ORDER BY id`)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, name, base_url, enabled FROM providers ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	var ids []int64
+	out := make([]ProviderView, 0)
+	index := make(map[int64]int)
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
+		var p ProviderView
+		var enabled int
+		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &enabled); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
-		ids = append(ids, id)
+		p.Enabled = enabled == 1
+		p.Connections = []ConnectionView{}
+		index[p.ID] = len(out)
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	rows.Close()
-	out := make([]ProviderView, 0, len(ids))
-	for _, id := range ids {
-		p, err := s.GetProvider(ctx, id)
-		if err != nil {
-			return nil, err
+
+	connRows, err := s.db.QueryContext(ctx,
+		`SELECT id, provider_id, api_key_prefix, enabled, weight FROM connections ORDER BY provider_id, id`)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer connRows.Close()
+	for connRows.Next() {
+		var cv ConnectionView
+		var providerID int64
+		var enabled int
+		if err := connRows.Scan(&cv.ID, &providerID, &cv.APIKeyPrefix, &enabled, &cv.Weight); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
-		out = append(out, p)
+		cv.Enabled = enabled == 1
+		if i, ok := index[providerID]; ok {
+			out[i].Connections = append(out[i].Connections, cv)
+		}
+	}
+	if err := connRows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	return out, nil
 }
@@ -408,9 +494,4 @@ func prefixOf(secret string) string {
 		return secret
 	}
 	return secret[:n]
-}
-
-func isUnique(err error) bool {
-	msg := err.Error()
-	return strings.Contains(msg, "UNIQUE constraint failed")
 }

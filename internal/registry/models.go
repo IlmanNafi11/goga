@@ -1,0 +1,481 @@
+package registry
+
+// Provider models (ADR-8): manual model list per provider with a context
+// window and four manual costs, stored as integer micro-USD per 1M tokens so
+// money never touches a float. Owned by Provider Registry (O14-O17).
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strconv"
+	"strings"
+
+	"time"
+
+	"goga/internal/platform"
+)
+
+// ErrModelNotFound is returned when a model id does not exist under the
+// provider named in the request (O16/O17 -> 404 not_found).
+var ErrModelNotFound = errors.New("registry: model not found")
+
+// CostUSD is a USD-per-1M-token price as an integer number of micro-USD.
+// It marshals as a JSON number with up to 6 decimal places (exact, no float).
+type CostUSD int64
+
+func (c CostUSD) MarshalJSON() ([]byte, error) {
+	if c < 0 {
+		return nil, fmt.Errorf("negative cost %d", int64(c))
+	}
+	whole, frac := int64(c)/1_000_000, int64(c)%1_000_000
+	out := strconv.FormatInt(whole, 10)
+	if frac != 0 {
+		f := strings.TrimRight(strconv.FormatInt(frac+1_000_000, 10), "0")
+		out += "." + f[1:]
+	}
+	return []byte(out), nil
+}
+
+// ModelView is the console-facing provider model (O14-O16 output).
+type ModelView struct {
+	ID             int64    `json:"id"`
+	ProviderID     int64    `json:"provider_id"`
+	Model          string   `json:"model"`
+	ContextTokens  *int64   `json:"context_tokens"`
+	InputCost      *CostUSD `json:"input_cost"`
+	OutputCost     *CostUSD `json:"output_cost"`
+	CacheReadCost  *CostUSD `json:"cache_read_cost"`
+	CacheWriteCost *CostUSD `json:"cache_write_cost"`
+	CreatedAt      string   `json:"created_at"`
+	UpdatedAt      string   `json:"updated_at"`
+}
+
+// ModelsPage is O14's output.
+type ModelsPage struct {
+	Models   []ModelView `json:"models"`
+	Total    int64       `json:"total"`
+	Page     int         `json:"page"`
+	PageSize int         `json:"page_size"`
+}
+
+// ModelInput is the write body of O15/O16. Costs are decimal USD strings
+// ("2.5", "0", "0.000001"); nil means NULL ("-"), "" is invalid when provided.
+type ModelInput struct {
+	Model          string
+	ContextTokens  *int64
+	InputCost      *string
+	OutputCost     *string
+	CacheReadCost  *string
+	CacheWriteCost *string
+}
+
+const (
+	modelNameMax = 200
+	// maxCostRawText bounds the decimal text accepted before scaling; it
+	// allows values up to ~9e10 USD per 1M tokens, far past any real price.
+	maxCostRawText = 16
+)
+
+// parseCost converts a decimal USD string (max 6 decimals) to micro-USD
+// without float arithmetic. Negative, malformed or too-precise values are
+// ErrValidation.
+func parseCost(raw string) (int64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, fmt.Errorf("%w: cost is empty", ErrValidation)
+	}
+	if len(raw) > maxCostRawText {
+		return 0, fmt.Errorf("%w: cost is too large", ErrValidation)
+	}
+	if strings.HasPrefix(raw, "+") {
+		raw = raw[1:]
+	}
+	if strings.HasPrefix(raw, "-") {
+		return 0, fmt.Errorf("%w: cost must be >= 0", ErrValidation)
+	}
+	whole, frac, hasDot := strings.Cut(raw, ".")
+	if hasDot && strings.Contains(frac, ".") {
+		return 0, fmt.Errorf("%w: cost is not a decimal number", ErrValidation)
+	}
+	if whole == "" && frac == "" {
+		return 0, fmt.Errorf("%w: cost is not a decimal number", ErrValidation)
+	}
+	if whole == "" {
+		whole = "0"
+	}
+	if strings.Trim(whole, "0123456789") != "" || strings.Trim(frac, "0123456789") != "" {
+		return 0, fmt.Errorf("%w: cost is not a decimal number", ErrValidation)
+	}
+	if len(frac) > 6 {
+		return 0, fmt.Errorf("%w: cost allows at most 6 decimal places", ErrValidation)
+	}
+	w, err := strconv.ParseInt(whole, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%w: cost is out of range", ErrValidation)
+	}
+	f := int64(0)
+	if frac != "" {
+		f, err = strconv.ParseInt(frac+strings.Repeat("0", 6-len(frac)), 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("%w: cost is not a decimal number", ErrValidation)
+		}
+	}
+	if w > (math.MaxInt64-f)/1_000_000 {
+		return 0, fmt.Errorf("%w: cost is out of range", ErrValidation)
+	}
+	return w*1_000_000 + f, nil
+}
+
+// parseCostPtr maps nil to NULL and a non-nil string through parseCost.
+func parseCostPtr(p *string) (*int64, error) {
+	if p == nil {
+		return nil, nil
+	}
+	v, err := parseCost(*p)
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+// validateModelInput normalises the model name and validates every field.
+func validateModelInput(in ModelInput) (string, error) {
+	name := strings.TrimSpace(in.Model)
+	if name == "" {
+		return "", fmt.Errorf("%w: model is required", ErrValidation)
+	}
+	if len([]rune(name)) > modelNameMax {
+		return "", fmt.Errorf("%w: model must be at most %d characters", ErrValidation, modelNameMax)
+	}
+	if in.ContextTokens != nil && *in.ContextTokens <= 0 {
+		return "", fmt.Errorf("%w: context_tokens must be > 0", ErrValidation)
+	}
+	return name, nil
+}
+
+func (s *Store) providerExists(ctx context.Context, providerID int64) error {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM providers WHERE id = ?`, providerID).Scan(&n); err != nil {
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+const modelCols = `id, provider_id, model, context_tokens, input_cost_usd, output_cost_usd, cache_read_usd, cache_write_usd, created_at, updated_at`
+
+func scanModel(sc interface{ Scan(...any) error }) (ModelView, error) {
+	var m ModelView
+	var ctxTok, inCost, outCost, cacheRead, cacheWrite *int64
+	if err := sc.Scan(&m.ID, &m.ProviderID, &m.Model, &ctxTok, &inCost, &outCost, &cacheRead, &cacheWrite, &m.CreatedAt, &m.UpdatedAt); err != nil {
+		return ModelView{}, err
+	}
+	m.ContextTokens = ctxTok
+	if inCost != nil {
+		v := CostUSD(*inCost)
+		m.InputCost = &v
+	}
+	if outCost != nil {
+		v := CostUSD(*outCost)
+		m.OutputCost = &v
+	}
+	if cacheRead != nil {
+		v := CostUSD(*cacheRead)
+		m.CacheReadCost = &v
+	}
+	if cacheWrite != nil {
+		v := CostUSD(*cacheWrite)
+		m.CacheWriteCost = &v
+	}
+	return m, nil
+}
+
+// ListModels is O14: paginated models of one provider, ORDER BY id.
+func (s *Store) ListModels(ctx context.Context, providerID int64, page, pageSize int) (ModelsPage, error) {
+	if page < 1 {
+		return ModelsPage{}, fmt.Errorf("%w: page must be >= 1", ErrValidation)
+	}
+	if pageSize < 1 || pageSize > 100 {
+		return ModelsPage{}, fmt.Errorf("%w: page_size must be 1-100", ErrValidation)
+	}
+	if err := s.providerExists(ctx, providerID); err != nil {
+		return ModelsPage{}, err
+	}
+	var total int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM provider_models WHERE provider_id = ?`, providerID).Scan(&total); err != nil {
+		return ModelsPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	offset := (page - 1) * pageSize
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+modelCols+` FROM provider_models WHERE provider_id = ? ORDER BY id LIMIT ? OFFSET ?`,
+		providerID, pageSize, offset)
+	if err != nil {
+		return ModelsPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer rows.Close()
+	models := make([]ModelView, 0)
+	for rows.Next() {
+		m, err := scanModel(rows)
+		if err != nil {
+			return ModelsPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		models = append(models, m)
+	}
+	if err := rows.Err(); err != nil {
+		return ModelsPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return ModelsPage{Models: models, Total: total, Page: page, PageSize: pageSize}, nil
+}
+
+// ModelRef is the minimal identity of a provider model row: what a virtual
+// key grant (api_key_provider_models.provider_model_id) resolves through.
+type ModelRef struct {
+	ID         int64
+	ProviderID int64
+	Model      string
+}
+
+// FindModelID resolves one model name under a provider to provider_models.id
+// (case-insensitive, like the table's NOCASE unique). Unknown provider ->
+// ErrNotFound; unknown model -> ErrModelNotFound.
+func (s *Store) FindModelID(ctx context.Context, providerID int64, model string) (int64, error) {
+	if err := s.providerExists(ctx, providerID); err != nil {
+		return 0, err
+	}
+	var id int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id FROM provider_models WHERE provider_id = ? AND model = ? COLLATE NOCASE`,
+		providerID, model).Scan(&id)
+	if errors.Is(err, platform.ErrNoRows) {
+		return 0, ErrModelNotFound
+	}
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return id, nil
+}
+
+// ProviderModelRefs returns every registered provider model identity, for
+// resolving virtual key model grants (ADR-10). Lookup is by id so grants are
+// immune to model renames and treat a deleted model as dangling. The list is
+// cached per registry generation (loaded once until Invalidate), and callers
+// receive their own copy.
+func (s *Store) ProviderModelRefs() []ModelRef {
+	s.mu.RLock()
+	fresh, gen, cached := !s.modelRefsDirty, s.generation, s.modelRefs
+	s.mu.RUnlock()
+	if fresh {
+		return copyModelRefs(cached)
+	}
+	out, err := s.loadModelRefs()
+	if err != nil {
+		return nil
+	}
+	s.mu.Lock()
+	if s.generation == gen {
+		s.modelRefs = out
+		s.modelRefsDirty = false
+	}
+	s.mu.Unlock()
+	return copyModelRefs(out)
+}
+
+func (s *Store) loadModelRefs() ([]ModelRef, error) {
+	rows, err := s.db.Query(`SELECT id, provider_id, model FROM provider_models ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ModelRef, 0)
+	for rows.Next() {
+		var r ModelRef
+		if err := rows.Scan(&r.ID, &r.ProviderID, &r.Model); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func copyModelRefs(in []ModelRef) []ModelRef {
+	out := make([]ModelRef, len(in))
+	copy(out, in)
+	return out
+}
+
+// AddModel is O15.
+func (s *Store) AddModel(ctx context.Context, providerID int64, in ModelInput) (ModelView, error) {
+	name, err := validateModelInput(in)
+	if err != nil {
+		return ModelView{}, err
+	}
+	inCost, err := parseCostPtr(in.InputCost)
+	if err != nil {
+		return ModelView{}, err
+	}
+	outCost, err := parseCostPtr(in.OutputCost)
+	if err != nil {
+		return ModelView{}, err
+	}
+	cacheRead, err := parseCostPtr(in.CacheReadCost)
+	if err != nil {
+		return ModelView{}, err
+	}
+	cacheWrite, err := parseCostPtr(in.CacheWriteCost)
+	if err != nil {
+		return ModelView{}, err
+	}
+	if err := s.providerExists(ctx, providerID); err != nil {
+		return ModelView{}, err
+	}
+	ts := platform.FormatTS(time.Now())
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO provider_models
+			(provider_id, model, context_tokens, input_cost_usd, output_cost_usd, cache_read_usd, cache_write_usd, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?)`,
+		providerID, name, in.ContextTokens, inCost, outCost, cacheRead, cacheWrite, ts, ts)
+	if err != nil {
+		if platform.IsUniqueViolation(err) {
+			return ModelView{}, fmt.Errorf("%w: model already exists for this provider", ErrConflict)
+		}
+		return ModelView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return ModelView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	s.Invalidate()
+	return s.getModel(ctx, providerID, id)
+}
+
+// UpdateModel is O16: full replace of model name and all manual values.
+func (s *Store) UpdateModel(ctx context.Context, providerID, modelID int64, in ModelInput) (ModelView, error) {
+	name, err := validateModelInput(in)
+	if err != nil {
+		return ModelView{}, err
+	}
+	inCost, err := parseCostPtr(in.InputCost)
+	if err != nil {
+		return ModelView{}, err
+	}
+	outCost, err := parseCostPtr(in.OutputCost)
+	if err != nil {
+		return ModelView{}, err
+	}
+	cacheRead, err := parseCostPtr(in.CacheReadCost)
+	if err != nil {
+		return ModelView{}, err
+	}
+	cacheWrite, err := parseCostPtr(in.CacheWriteCost)
+	if err != nil {
+		return ModelView{}, err
+	}
+	if err := s.providerExists(ctx, providerID); err != nil {
+		return ModelView{}, err
+	}
+	ts := platform.FormatTS(time.Now())
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE provider_models
+		SET model = ?, context_tokens = ?, input_cost_usd = ?, output_cost_usd = ?, cache_read_usd = ?, cache_write_usd = ?, updated_at = ?
+		WHERE id = ? AND provider_id = ?`,
+		name, in.ContextTokens, inCost, outCost, cacheRead, cacheWrite, ts, modelID, providerID)
+	if err != nil {
+		if platform.IsUniqueViolation(err) {
+			return ModelView{}, fmt.Errorf("%w: model already exists for this provider", ErrConflict)
+		}
+		return ModelView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ModelView{}, ErrModelNotFound
+	}
+	s.Invalidate()
+	return s.getModel(ctx, providerID, modelID)
+}
+
+// DeleteModel is O17.
+func (s *Store) DeleteModel(ctx context.Context, providerID, modelID int64) error {
+	if err := s.providerExists(ctx, providerID); err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, `DELETE FROM provider_models WHERE id = ? AND provider_id = ?`, modelID, providerID)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrModelNotFound
+	}
+	s.Invalidate()
+	return nil
+}
+
+// getModel reads one model row by id under a provider.
+func (s *Store) getModel(ctx context.Context, providerID, modelID int64) (ModelView, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT `+modelCols+` FROM provider_models WHERE id = ? AND provider_id = ?`, modelID, providerID)
+	m, err := scanModel(row)
+	if errors.Is(err, platform.ErrNoRows) {
+		return ModelView{}, ErrModelNotFound
+	}
+	if err != nil {
+		return ModelView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return m, nil
+}
+
+// ErrInvalidBody is returned by DecodeModelInput when the body is not a JSON
+// object at all (console answers 400 invalid_request).
+var ErrInvalidBody = errors.New("registry: invalid request body")
+
+// DecodeModelInput parses an O15/O16 JSON body into ModelInput. Costs are
+// kept as raw JSON numbers so precision is never lost through a float; a
+// string or boolean is rejected (contract: number | null).
+func DecodeModelInput(body []byte) (ModelInput, error) {
+	var raw struct {
+		Model          *string         `json:"model"`
+		ContextTokens  *int64          `json:"context_tokens"`
+		InputCost      json.RawMessage `json:"input_cost"`
+		OutputCost     json.RawMessage `json:"output_cost"`
+		CacheReadCost  json.RawMessage `json:"cache_read_cost"`
+		CacheWriteCost json.RawMessage `json:"cache_write_cost"`
+	}
+	trimmedBody := strings.TrimSpace(string(body))
+	if trimmedBody == "" || trimmedBody[0] != '{' {
+		return ModelInput{}, ErrInvalidBody
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return ModelInput{}, ErrInvalidBody
+	}
+	in := ModelInput{ContextTokens: raw.ContextTokens}
+	if raw.Model != nil {
+		in.Model = *raw.Model
+	}
+	for _, f := range []struct {
+		raw json.RawMessage
+		dst **string
+	}{
+		{raw.InputCost, &in.InputCost},
+		{raw.OutputCost, &in.OutputCost},
+		{raw.CacheReadCost, &in.CacheReadCost},
+		{raw.CacheWriteCost, &in.CacheWriteCost},
+	} {
+		t := strings.TrimSpace(string(f.raw))
+		if t == "" || t == "null" {
+			continue
+		}
+		if t[0] != '-' && (t[0] < '0' || t[0] > '9') {
+			return ModelInput{}, fmt.Errorf("%w: cost must be a number or null", ErrValidation)
+		}
+		var num json.Number
+		if err := json.Unmarshal(f.raw, &num); err != nil {
+			return ModelInput{}, fmt.Errorf("%w: cost must be a number or null", ErrValidation)
+		}
+		text := num.String()
+		*f.dst = &text
+	}
+	return in, nil
+}

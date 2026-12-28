@@ -8,12 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
 
-	"goga/internal/registry"
 	"goga/pkg/openaiapi"
 )
 
@@ -31,15 +29,11 @@ const sseBuf = 4 << 10
 // The log row is submitted from inside the stream writer, when the stream has
 // actually ended: fasthttp serves the body after the handler returns, so the
 // handler cannot wait for the outcome without delaying the response.
-func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, conns []registry.Connection) error {
-	// Idle timeout: cancel the upstream request when no chunk arrives for
-	// p.idleTimeout. Reset on every line read.
+func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, cands []candidate) error {
 	ctx, cancel := context.WithCancel(c.Context())
-	timer := time.AfterFunc(p.idleTimeout, cancel)
 
-	resp, ok := p.openStream(ctx, c, st, body, conns)
+	resp, ok := p.openStream(ctx, c, st, body, cands)
 	if !ok {
-		timer.Stop()
 		cancel()
 		return nil // error response already written and logged
 	}
@@ -51,6 +45,10 @@ func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, conns 
 	c.Status(http.StatusOK)
 
 	streamErr := c.SendStreamWriter(func(w *bufio.Writer) {
+		// Idle timeout: cancel the upstream request when no chunk arrives for
+		// p.idleTimeout. Starts only once the stream is active (resp is open)
+		// and is reset on every line read.
+		timer := time.AfterFunc(p.idleTimeout, cancel)
 		defer timer.Stop()
 		defer cancel()
 		defer resp.Body.Close()
@@ -79,6 +77,15 @@ func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, conns 
 				if werr := w.Flush(); werr != nil {
 					finalErr = werr
 					break
+				}
+				if !firstByteSent {
+					// TTFT: ms from request start to the first flushed SSE chunk
+					// (same measure as the provider/rule probe's first byte).
+					ttft := int(time.Since(st.started).Milliseconds())
+					if ttft < 0 {
+						ttft = 0
+					}
+					st.ttftMS = ttft
 				}
 				firstByteSent = true
 			}
@@ -110,6 +117,7 @@ func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, conns 
 		}
 		if hasUsage {
 			st.prompt, st.completion, st.hasUsage = usage.PromptTokens, usage.CompletionTokens, true
+			p.limiter.addTokens(st.principal.APIKeyID, st.policy.Limits, usage.PromptTokens+usage.CompletionTokens)
 		}
 		p.submitLog(st)
 	})
@@ -118,20 +126,47 @@ func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, conns 
 
 // openStream performs the pre-first-byte phase: selection and failover over
 // retryable upstream responses (connect error, 401, 429, 5xx). A
-// non-retryable non-200 is relayed as-is. ok=false means the response was
-// already written and logged.
-func (p *Proxy) openStream(ctx context.Context, c fiber.Ctx, st *requestState, body []byte, conns []registry.Connection) (*http.Response, bool) {
-	for _, conn := range p.fo.order(conns) {
+// non-retryable non-200 is relayed as-is: status, Content-Type and body are
+// copied to the client like the non-stream path and the request is logged with
+// that status. ok=false means the response was already written and logged.
+func (p *Proxy) openStream(ctx context.Context, c fiber.Ctx, st *requestState, body []byte, cands []candidate) (*http.Response, bool) {
+	for _, cand := range cands {
 		if st.attempts >= maxAttempts {
 			break
 		}
-		resp, err := p.streamAttempt(ctx, c, st, body, conn)
+		resp, err := p.streamAttempt(ctx, c, st, body, cand)
 		if err != nil {
 			continue
+		}
+		if resp.StatusCode == http.StatusOK && cand.model != "" {
+			st.resolvedModel = cand.model
 		}
 		if retryable(resp.StatusCode, nil) {
 			resp.Body.Close()
 			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			// Non-retryable non-200: relay status, Content-Type and body like
+			// the non-stream path; do not open an SSE stream for an error.
+			payload, _ := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+			ct := resp.Header.Get("Content-Type")
+			resp.Body.Close()
+			st.status = resp.StatusCode
+			st.errCode = codeForStatus(resp.StatusCode)
+			if len(payload) > 0 {
+				ttft := int(time.Since(st.started).Milliseconds())
+				if ttft < 0 {
+					ttft = 0
+				}
+				st.ttftMS = ttft
+			}
+			p.submitLog(st)
+			if ct != "" {
+				c.Set("Content-Type", ct)
+			}
+			c.Status(resp.StatusCode)
+			_ = c.Send(payload)
+			return nil, false
 		}
 		return resp, true
 	}
@@ -141,23 +176,16 @@ func (p *Proxy) openStream(ctx context.Context, c fiber.Ctx, st *requestState, b
 	return nil, false
 }
 
-// streamAttempt sends the request and returns the open upstream response
-// (body still unread) or a transport error.
-func (p *Proxy) streamAttempt(ctx context.Context, c fiber.Ctx, st *requestState, body []byte, conn registry.Connection) (*http.Response, error) {
+// streamAttempt sends the request to one candidate and returns the open
+// upstream response (body still unread) or a transport error.
+func (p *Proxy) streamAttempt(ctx context.Context, c fiber.Ctx, st *requestState, body []byte, cand candidate) (*http.Response, error) {
+	conn := cand.conn
 	st.attempts++
 	st.conn = &conn
-	url := strings.TrimRight(conn.BaseURL, "/") + "/chat/completions"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	req, err := buildUpstreamRequest(ctx, st, body, cand, true)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+conn.Secret)
-	req.Header.Set("Content-Type", "application/json")
-	if ua := c.Get("User-Agent"); ua != "" {
-		req.Header.Set("User-Agent", ua)
-	}
-	req.Header.Set("X-Request-Id", st.id)
-	req.Header.Set("Accept", "text/event-stream")
 
 	resp, err := p.client.Do(req)
 	if err != nil {
