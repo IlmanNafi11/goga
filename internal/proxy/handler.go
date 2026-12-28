@@ -233,7 +233,7 @@ func (p *Proxy) candidates(st *requestState, conns []registry.Connection, rules 
 					subset = append(subset, c)
 				}
 			}
-			for _, c := range p.fo.order(subset) {
+			for _, c := range p.fo.order(subset, conns) {
 				out = append(out, candidate{conn: c, model: hop.Model})
 			}
 		}
@@ -248,7 +248,7 @@ func (p *Proxy) candidates(st *requestState, conns []registry.Connection, rules 
 			}
 		}
 	}
-	ordered := p.fo.order(filtered)
+	ordered := p.fo.order(filtered, conns)
 	out := make([]candidate, len(ordered))
 	for i, c := range ordered {
 		out[i] = candidate{conn: c}

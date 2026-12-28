@@ -688,7 +688,7 @@ func TestProbeModelWeightedPick(t *testing.T) {
 	}
 	counts := map[int64]int{}
 	for range 300 {
-		counts[s.pickWeighted(conns).ID]++
+		counts[s.pickWeighted(conns, conns).ID]++
 	}
 	if counts[101] != 100 || counts[102] != 200 {
 		t.Fatalf("weighted probe picks = %v, want 100/200", counts)
@@ -699,11 +699,13 @@ func TestProbeModelWeightedPick(t *testing.T) {
 // does not grow forever.
 func TestProbeWeightsPruned(t *testing.T) {
 	s := newStore(t)
-	s.pickWeighted([]Connection{{ID: 1, Weight: 10}, {ID: 2, Weight: 20}})
+	live := []Connection{{ID: 1, Weight: 10}, {ID: 2, Weight: 20}}
+	s.pickWeighted([]Connection{{ID: 1, Weight: 10}, {ID: 2, Weight: 20}}, live)
 	if _, ok := s.probeWeights[2]; !ok {
 		t.Fatal("connection 2 missing from probeWeights before removal")
 	}
-	s.pickWeighted([]Connection{{ID: 1, Weight: 10}, {ID: 3, Weight: 20}})
+	live = []Connection{{ID: 1, Weight: 10}, {ID: 3, Weight: 20}}
+	s.pickWeighted([]Connection{{ID: 1, Weight: 10}, {ID: 3, Weight: 20}}, live)
 	if _, ok := s.probeWeights[2]; ok {
 		t.Fatalf("probeWeights still retain removed connection 2: %v", s.probeWeights)
 	}
@@ -994,5 +996,22 @@ func TestUpdateConnectionSealError(t *testing.T) {
 		[]ConnectionInput{{ID: p.Connections[0].ID, APIKey: "sk-new-123456789", Enabled: true}})
 	if err == nil || !strings.Contains(err.Error(), "nonce") {
 		t.Fatalf("seal failure = %v, want a nonce error", err)
+	}
+}
+
+// Regression A7/R2: pickWeighted prunes its rotation state against all live
+// connections, not just the connections of the provider being probed (A36).
+func TestProbeWeightsKeptAcrossProviders(t *testing.T) {
+	s := newStore(t)
+	connsA := []Connection{{ID: 1, Weight: 10}, {ID: 2, Weight: 20}}
+	connsB := []Connection{{ID: 3, Weight: 10}, {ID: 4, Weight: 20}}
+	live := append(append([]Connection{}, connsA...), connsB...)
+
+	s.pickWeighted(connsA, live)
+	s.pickWeighted(connsB, live)
+	for _, id := range []int64{1, 2} {
+		if _, ok := s.probeWeights[id]; !ok {
+			t.Fatalf("cross-provider pruning dropped probe weight state for connection %d: %v", id, s.probeWeights)
+		}
 	}
 }

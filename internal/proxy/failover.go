@@ -39,7 +39,7 @@ func newFailover(cooldown time.Duration) *failover {
 // entirely when every connection is cooling). Cooled-down connections are
 // skipped before weight is accumulated, so a dead connection cannot earn a
 // turn while it is out of rotation.
-func (f *failover) order(conns []registry.Connection) []registry.Connection {
+func (f *failover) order(conns []registry.Connection, live []registry.Connection) []registry.Connection {
 	n := len(conns)
 	if n == 0 {
 		return nil
@@ -47,12 +47,12 @@ func (f *failover) order(conns []registry.Connection) []registry.Connection {
 
 	f.mu.Lock()
 	if len(f.weights) > 0 {
-		live := make(map[int64]struct{}, len(conns))
-		for _, c := range conns {
-			live[c.ID] = struct{}{}
+		livemap := make(map[int64]struct{}, len(live))
+		for _, c := range live {
+			livemap[c.ID] = struct{}{}
 		}
 		for id := range f.weights {
-			if _, ok := live[id]; !ok {
+			if _, ok := livemap[id]; !ok {
 				delete(f.weights, id)
 			}
 		}

@@ -74,8 +74,38 @@ func (s *Store) ProbeModel(ctx context.Context, providerID int64, model string) 
 			Message:   "No enabled connection on this provider.",
 		}, nil
 	}
-	picked := s.pickWeighted(conns)
+	live, err := s.probeLiveConnections(ctx)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	picked := s.pickWeighted(conns, live)
 	return s.probeOnce(ctx, model, picked), nil
+}
+
+// probeLiveConnections returns every enabled connection of every enabled
+// provider (id and weight only), for weight-state pruning.
+func (s *Store) probeLiveConnections(ctx context.Context) ([]Connection, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT c.id, c.provider_id, c.weight
+		FROM connections c JOIN providers p ON p.id = c.provider_id
+		WHERE p.enabled = 1 AND c.enabled = 1
+		ORDER BY c.id`)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer rows.Close()
+	var out []Connection
+	for rows.Next() {
+		var c Connection
+		if err := rows.Scan(&c.ID, &c.ProviderID, &c.Weight); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return out, nil
 }
 
 // probeConnections reads the enabled connections of an enabled provider.
@@ -116,7 +146,7 @@ func (s *Store) probeConnections(ctx context.Context, providerID int64) ([]Conne
 // same smooth weighted round-robin idea as the proxy's failover.order, with
 // its own state so the probe never touches the proxy's selection state.
 // Weight <= 0 counts as 1.
-func (s *Store) pickWeighted(conns []Connection) Connection {
+func (s *Store) pickWeighted(conns []Connection, live []Connection) Connection {
 	if len(conns) == 1 {
 		return conns[0]
 	}
@@ -126,12 +156,12 @@ func (s *Store) pickWeighted(conns []Connection) Connection {
 		s.probeWeights = make(map[int64]int)
 	}
 	if len(s.probeWeights) > 0 {
-		live := make(map[int64]struct{}, len(conns))
-		for _, c := range conns {
-			live[c.ID] = struct{}{}
+		livemap := make(map[int64]struct{}, len(live))
+		for _, c := range live {
+			livemap[c.ID] = struct{}{}
 		}
 		for id := range s.probeWeights {
-			if _, ok := live[id]; !ok {
+			if _, ok := livemap[id]; !ok {
 				delete(s.probeWeights, id)
 			}
 		}

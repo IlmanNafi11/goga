@@ -135,7 +135,13 @@ func (s *Store) probeHop(ctx context.Context, index int, role string, hop Routin
 		base.Message = "No enabled connection on this provider."
 		return base
 	}
-	picked := s.pickWeighted(conns)
+	live, err := s.probeLiveConnections(ctx)
+	if err != nil {
+		base.ErrorCode = "provider_unavailable"
+		base.Message = "Could not read connections."
+		return base
+	}
+	picked := s.pickWeighted(conns, live)
 	pr := s.probeOnce(ctx, hop.Model, picked)
 	base.OK = pr.OK
 	base.TTFTMS = pr.TTFTMS

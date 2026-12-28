@@ -518,3 +518,61 @@ func TestRoutingStreamHopFailover(t *testing.T) {
 		t.Fatalf("mid-stream log row = %v", midRow)
 	}
 }
+
+// Regression A7/R2: a routing rule with a fallback hop must not reset the
+// target hop's weighted split across its own connections (A36).
+func TestRoutingRuleWeightedSplitWithFallback(t *testing.T) {
+	var keyA, keyB atomic.Int64
+	targetUp := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Authorization"), "sk-target-a-") {
+			keyA.Add(1)
+		} else if strings.Contains(r.Header.Get("Authorization"), "sk-target-b-") {
+			keyB.Add(1)
+		}
+		completionJSON(w, "m")
+	}}
+	targetSrv := httptest.NewServer(targetUp)
+	t.Cleanup(targetSrv.Close)
+	var fallbackCalls atomic.Int64
+	fallbackUp := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+		fallbackCalls.Add(1)
+		completionJSON(w, "m")
+	}}
+	fallbackSrv := httptest.NewServer(fallbackUp)
+	t.Cleanup(fallbackSrv.Close)
+
+	e := newEnv(t)
+	ctx := context.Background()
+	pTarget, err := e.registry.SaveProvider(ctx, 0, "target", localURL(targetSrv.URL)+"/v1",
+		[]registry.ConnectionInput{
+			{APIKey: "sk-target-a-123456789", Enabled: true, Weight: intPtr(10)},
+			{APIKey: "sk-target-b-123456789", Enabled: true, Weight: intPtr(20)},
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pFallback := e.addProviderWithModels(localURL(fallbackSrv.URL)+"/v1", "fallback", "gpt-4o-mini")
+	if _, err := e.registry.AddModel(ctx, pTarget.ID, registry.ModelInput{Model: "gpt-4o"}); err != nil {
+		t.Fatal(err)
+	}
+	e.createRule("fast-chat",
+		registry.RoutingHopInput{ProviderID: pTarget.ID, Model: "gpt-4o"},
+		registry.RoutingHopInput{ProviderID: pFallback.ID, Model: "gpt-4o-mini"},
+	)
+
+	for range 6 {
+		resp := e.chat(chatBody("fast-chat"), e.bearer())
+		if resp.StatusCode != 200 {
+			resp.Body.Close()
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+	// Smooth weighted round-robin over 6 requests with weights 10:20: 2 and 4.
+	if keyA.Load() != 2 || keyB.Load() != 4 {
+		t.Fatalf("target connection hits = %d/%d, want 2/4 (weight 10:20)", keyA.Load(), keyB.Load())
+	}
+	if fallbackCalls.Load() != 0 {
+		t.Fatalf("fallback calls = %d, want 0", fallbackCalls.Load())
+	}
+}
