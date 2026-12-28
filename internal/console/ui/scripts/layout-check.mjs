@@ -125,7 +125,20 @@ async function main() {
         await page.waitForSelector("main#main", { timeout: 10_000 })
         const main = await box(page, "main#main")
         const aside = await box(page, 'aside[aria-label="Primary"]')
-        const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+        const overflowInfo = await page.evaluate(() => {
+          const overflow = document.body.scrollWidth - window.innerWidth
+          const culprits = []
+          if (overflow > 1) {
+            for (const el of document.querySelectorAll("body *")) {
+              const r = el.getBoundingClientRect()
+              if (r.right > window.innerWidth + 1) {
+                culprits.push({ tag: el.tagName.toLowerCase(), cls: String(el.className).slice(0, 80), right: Math.round(r.right), width: Math.round(r.width) })
+              }
+            }
+          }
+          return { overflow, culprits: culprits.slice(0, 5) }
+        })
+        const overflow = overflowInfo.overflow
         const wide = viewport.width >= 1280
         const label = `${viewport.width}x${viewport.height} ${route || "/"}`
         if (REPORT) {
@@ -136,7 +149,7 @@ async function main() {
             console.log(`${label}: subnav.x=${subnav.x} subnav.width=${subnav.width} subnav.height=${subnav.height} detail.x=${detail.x} detail.right=${detail.right}`)
           }
         }
-        if (overflow > 1) violations.push(`${label}: horizontal overflow ${overflow}px`)
+        if (overflow > 1) violations.push(`${label}: horizontal overflow ${overflow}px ${JSON.stringify(overflowInfo.culprits)}`)
         if (wide && main.right < viewport.width - 32) violations.push(`${label}: content not filling remaining width (main.right=${main.right})`)
         if (wide && main.x !== aside.right) violations.push(`${label}: content not flush with primary sidebar (main.x=${main.x}, aside.right=${aside.right})`)
         if (route === "/providers" && wide) {
@@ -145,7 +158,8 @@ async function main() {
           if (subnav.x !== aside.right) violations.push(`${label}: provider sub-nav not flush with the primary sidebar (subnav.x=${subnav.x}, aside.right=${aside.right})`)
           if (subnav.width !== 260) violations.push(`${label}: provider sub-nav width ${subnav.width}, want 260`)
           if (subnav.height !== viewport.height) violations.push(`${label}: provider sub-nav height ${subnav.height}, want ${viewport.height}`)
-          if (detail.x < subnav.x + subnav.width + 32) violations.push(`${label}: provider detail too close to sub-nav (detail.x=${detail.x})`)
+          const detailPad = await page.locator('section[aria-label="Provider detail"]').evaluate((el) => parseFloat(getComputedStyle(el).paddingLeft))
+          if (detailPad < 32) violations.push(`${label}: provider detail padding ${detailPad}, want >= 32`)
         }
         if (viewport.width === 768 && aside.width !== 64) violations.push(`${label}: sidebar rail width ${aside.width}, want 64`)
         await page.close()

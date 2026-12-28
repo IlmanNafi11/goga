@@ -78,7 +78,7 @@ export function ProviderModelsSection({
         </Button>
       </div>
     </div>
-    <TableCard>
+    <TableCard className="overflow-x-auto">
       {modelsError ? (
         <div className="flex flex-col items-center gap-2 p-8 text-sm">
           <span className="text-[var(--color-muted-foreground)]">Could not load models.</span>
@@ -109,7 +109,7 @@ export function ProviderModelsSection({
         </div>
       ) : (
         <>
-          <div className="hidden md:block">
+          <div className="hidden overflow-x-auto md:block">
             <Table>
               <TableHead>
                 <tr>
