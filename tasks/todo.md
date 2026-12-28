@@ -155,7 +155,7 @@ Checklist dari `plan.md §Routing v9` (audit-verify atas laporan audit codebase 
 - [x] A30 — Console: helper parse ID untuk sisa 9 `strconv.ParseInt` + pesan `model_id` (temuan 5.2 bagian 3) (S, A29)
 - [x] A31 — Registry: `updateConnection` satu jalur UPDATE dinamis (sisa temuan 5.1) (S, none)
 - [x] A32 — UI: pecah `Providers.tsx` jadi section ≤700 baris (sisa temuan 5.3) (M, A24)
-- [ ] A33 — Sisa dead code: field `dropped`/`mu`, dependency npm tak terpakai, drift tipe `ProviderView` (sisa temuan 6/A16/A17) (S, A32)
+- [x] A33 — Sisa dead code: field `dropped`/`mu`, dependency npm tak terpakai, drift tipe `ProviderView` (sisa temuan 6/A16/A17) (S, A32)
 - [ ] A34 — Docs sinkron dengan kode + tick todo v9 (M, A33)
 - [x] **CP-V9-1** — `make verify` + `go test -race ./...` (setelah A25)
 - [x] **CP-V9-2** — `make verify && ./scripts/verify.sh` (setelah A27)

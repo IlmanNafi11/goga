@@ -143,9 +143,6 @@ type Store struct {
 	done   chan struct{}
 	closed sync.Once
 	wg     sync.WaitGroup
-
-	mu      sync.Mutex
-	dropped int64 // events that could not be persisted even synchronously
 }
 
 // New builds the Usage Log and starts its flush and purge workers.
@@ -199,9 +196,6 @@ func (s *Store) Submit(e LogEvent) error {
 	default:
 	}
 	if err := s.insertBatch(context.Background(), []LogEvent{e}); err != nil {
-		s.mu.Lock()
-		s.dropped++
-		s.mu.Unlock()
 		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	return nil

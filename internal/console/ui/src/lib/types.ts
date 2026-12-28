@@ -67,8 +67,6 @@ export interface ProviderView {
   base_url: string
   enabled: boolean
   connections: ConnectionView[]
-  created_at: string
-  updated_at: string
 }
 
 export interface ModelView {
