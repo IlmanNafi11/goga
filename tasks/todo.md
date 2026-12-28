@@ -179,3 +179,21 @@ Checklist dari `plan.md §Routing v10`. Unit maju hanya bila proof command exit 
 - [x] **CP-V10-2** — `make verify && ./scripts/verify.sh && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI` (setelah A38)
 - [x] **CP-V10-3** — `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh` (setelah A40)
 - [x] **CP-V10-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && go test -race ./...` (setelah A42)
+
+## v11 — Perbaikan temuan issue: layout console + Refresh models provider (2026-12-28) ([plan.md §Routing v11](plan.md))
+
+Checklist dari `plan.md §Routing v11`. Unit maju hanya bila proof command exit 0; satu unit = satu commit. Menutup 3 temuan issue (I1 konten center, I2 sub sidebar terdorong, I3 Refresh models disabled) + menutup harness gap I4. Menunggu persetujuan owner atas asumsi P1–P6 di plan.
+
+- [ ] R11-0 — Harness layout browser (playwright-core + Chromium sistem; mode ketat exit 1 saat layout salah) (S, none)
+- [ ] R11-1 — ADR-12 (model discovery) + contracts O34 + architecture/fitness index (M, none)
+- [ ] R11-2 — Registry `DiscoverModels`: fetch `/models` provider + upsert tanpa hapus/timpa (M, R11-1)
+- [ ] R11-3 — Console `POST /admin/api/providers/{id}/models/refresh` (O34) (S, R11-2)
+- [ ] **CP-R11-1** — `./scripts/contract-check.sh && ./scripts/arch-check.sh && ./scripts/data-check.sh` (setelah R11-1)
+- [ ] **CP-R11-2** — `make verify && go test -race ./...` (setelah R11-3)
+- [ ] R11-4 — AppShell isi ruang tersisa + `PageContainer` (Dashboard, Logs) (M, R11-0)
+- [ ] R11-5 — RoutingRules/VirtualKeys/NotFound ikut `PageContainer` (S, R11-4)
+- [ ] R11-6 — Providers sub-nav flush + full-height (`ProviderSubNav.tsx`) (M, R11-5)
+- [ ] **CP-R11-3** — `./scripts/ui-layout-check.sh && ./scripts/ui-parity-check.sh && bun run build && go test ./internal/console/ -run UI && ./scripts/verify.sh` (setelah R11-6)
+- [ ] R11-7 — UI `Refresh models` live + copy/error states + assertion bundle (M, R11-3, R11-6)
+- [ ] R11-8 — e2e + drive F2 + docs sinkron + final gate (M, R11-7)
+- [ ] **CP-R11-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...` (setelah R11-8)

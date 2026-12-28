@@ -1284,3 +1284,156 @@ Paralel aman: A35, A36 (file berbeda: platform vs proxy/registry), A37 (UI), A38
 
 - **4.12 laporan audit versi awal vs laporan final:** laporan audit versi awal (sebelum revisi) punya butir berbeda per nomor (mis. 4.12 = pesan error ID/EN campur, 4.5 = `isUnique`, 4.6 = timestamp, 4.10 = card/table/separator, 4.11 = queryWindow). Laporan final yang dirujuk `tasks/plan.md` v8 menomori 4.12 = `queryWindow` dan sudah ditutup A20. Bila owner ingin butir "pesan error Bahasa Indonesia vs Inggris tidak konsisten" juga ditutup, tambahkan unit terpisah (bukan bagian v10 ini) karena menyentuh pesan kontrak & test UI. Catat keputusan owner sebelum A42.
 - **`TooltipProvider`** (P2) dan **tipe `openaiapi` Choice/Completion/Chunk** (P1) sebelumnya diputuskan dipertahankan di v9; v10 memilih menghapusnya agar temuan 6 ditutup nyata. Unit A40/A41 bisa dibatalkan tanpa memengaruhi A35–A39 bila owner memilih mempertahankan.
+
+## Routing v11 (2026-12-28) — Perbaikan temuan issue: layout console (konten center) + Refresh models provider
+
+Restated request: dua temuan issue pada console yang dijalankan di `http://<host>/admin` dan `/admin/providers` harus ditutup tuntas, tanpa menyentuh file desain Straye:
+
+1. **Layout `/admin`**: container konten diatur center (`mx-auto` + `max-w`), sehingga pada desktop 1920 konten tidak memenuhi ruang yang tersisa. Konten harus mengisi ruang yang tersedia, bukan di-center.
+2. **Layout `/admin/providers`**: efek yang sama membuat sub sidebar provider ikut terdorong ke tengah; sub sidebar harus menempel ke tepi sidebar utama dan konten utama mengisi sisanya.
+3. **`Refresh models`**: belum ada dukungan refresh/fetch model list (`/models`) milik provider; tombol di-hardcode `disabled`. Fitur harus berfungsi nyata (bukan mock), dengan backend Go + UI + bukti otomatis.
+
+Primary skill: `se-plan-verifiable-units` untuk urutan unit, `se-test-first` untuk tiap unit (check merah dulu), dan `arch-record-decision` untuk satu-satunya kemampuan baru yang mahal dibalik: operasi admin `POST /admin/api/providers/{id}/models/refresh` (**ADR-12**), karena ADR-8 secara eksplisit menaruh discovery model di luar cakupannya (`docs/architecture/plan.md:106`, asumsi A2 + falsifier).
+
+Konteks pemetaan kode: indeks `codebase-memory` untuk worktree ini (4108 node, 19353 edge) dipakai untuk menelusuri `internal/registry` → `internal/console` → `internal/console/ui/src`. Semua nomor baris di bawah diverifikasi pada HEAD `bc84b10`.
+
+### Bukti temuan (terukur, 2026-12-28)
+
+| # | Temuan | Bukti | Akar masalah |
+|---|---|---|---|
+| I1 | Konten `/admin` di-center, menyisakan ruang mati di kanan | Diukur 1920×927 (Chromium, bundle di `internal/console/static/`): `main#main` `x=440`, `width=1280`, `right=1720`; `aside[aria-label="Primary"]` 0–240. Straye `evidence/dashboard-desktop.jpg` (1440×900): konten mulai `x=273` dan memenuhi sampai `x=1409` | `internal/console/ui/src/layouts/AppShell.tsx:254` `mx-auto w-full max-w-[var(--container-content)]` pada `<main id="main">`; `:208` `mx-auto` pada wrapper flex |
+| I2 | Sub sidebar Providers tidak menempel ke sidebar utama | Diukur 1920×927: `nav[aria-label="Providers"]` `x=472`, `width=260` (harus `x=240`); `section[aria-label="Provider detail"]` `x=756`, `right=1688`. Straye `evidence/providers-desktop.jpg`: sub-nav 240–500, konten 533–1409 | Sub-nav dirender **di dalam** `<main>` yang ber-padding (`Providers.tsx:316-318`, `:314`), jadi tidak mungkin full-height/flush; ditambah `<main>` yang di-center (I1) |
+| I3 | `Refresh models` tidak berfungsi | `internal/console/ui/src/pages/sections/ProviderModelsSection.tsx:59-70` `<Button … disabled>` tanpa `onClick`; `docs/architecture/ui-system.md:87,152,175` menyatakan tombol "remains disabled"; `docs/architecture/contracts.md` tidak punya operasi discovery model (O14–O18 hanya CRUD + probe) | Belum ada operasi admin, method registry, dan wiring UI; ADR-8 menunda dengan falsifier di `docs/architecture/plan.md:106` |
+| I4 | Tidak ada check yang bisa membuktikan layout | `scripts/ui-parity-check.sh` hanya `grep` string; `.verify/drives/f0-page.sh` hanya status/asset; `.verify/README.md:108-109` mencatat "SPA tidak di-drive headless browser" | Harness gap: I1/I2 tidak punya command proof, sehingga regresi layout tidak tertangkap |
+
+### Asumsi dan keputusan yang perlu persetujuan owner sebelum mulai
+
+| # | Asumsi / keputusan | Bila owner menolak |
+|---|---|---|
+| P1 | **Semantik refresh = upsert, tidak pernah menghapus.** Model id dari provider yang belum ada di `provider_models` ditambahkan dengan `context_tokens`/4 biaya = NULL; baris yang sudah ada **tidak diubah** (context/biaya manual dipertahankan). Model yang sudah ada di Goga tetapi tidak lagi dikembalikan provider **tidak dihapus** (sesuai `specs/providers.md` edge case "Must not clear existing manually added models") | Bila owner ingin provider menjadi sumber kebenaran (hapus yang hilang): ubah ADR-12 (butuh keputusan eksplisit karena menghapus data manual) |
+| P2 | **Bentuk kegagalan O34 = HTTP 200 `ok:false`** dengan `error_code` dari daftar tertutup yang sudah ada (`invalid_api_key`, `not_found`, `rate_limited`, `provider_unavailable`, `no_provider_configured`), konsisten dengan O18 (probe). Kegagalan request yang tidak valid tetap memakai amplop biasa (401/403/400/422/404/500) | Bila owner ingin amplop 502 untuk kegagalan upstream: ubah kontrak O34 sebelum R11-3 |
+| P3 | **Batas refresh**: satu connection enabled dipilih berbobot (state terpisah dari proxy, seperti probe), timeout 10 s (bukan 30 s: discovery bukan pengukuran), body maksimum 2 MiB, maksimum 1000 id unik per refresh, id > 200 karakter / kosong diabaikan dan dilaporkan sebagai `skipped` | Bila owner ingin angka lain: ubah konstanta di unit R11-2 tanpa ubah kontrak |
+| P4 | **Layout = isi ruang tersisa.** `--container-content` (1280) tidak lagi menjadi `max-width` kolom konten app shell; konten mengisi sisa lebar setelah sidebar (dan sub sidebar). Ini deviasi sadar dari `docs/design/language.md:15` atas instruksi owner, dicatat di `docs/architecture/ui-system.md` (file desain Straye tidak diubah) | Bila owner ingin tetap dibatasi 1280 tetapi rata kiri (bukan center): ganti `w-full` → `w-full max-w-[var(--container-content)]` tanpa `mx-auto` di R11-4 |
+| P5 | **Sub sidebar Providers menjadi kolom penuh** setinggi viewport, menempel ke sidebar utama (`border-r`), dengan header + footer sticky; judul halaman `Providers` pindah ke header sub-nav pada desktop dan h1 konten dihapus (sesuai artboard Straye). Di <1024px perilaku sekarang (chooser Select + tombol `+`) dipertahankan | Bila owner ingin h1 konten dipertahankan: tambahkan kembali h1 di R11-6, layout sub-nav tidak berubah |
+| P6 | **Harness layout baru**: `internal/console/ui/scripts/layout-check.mjs` + `scripts/ui-layout-check.sh` memakai `playwright-core` (devDependency, tidak masuk binary) dan Chromium sistem (`CHROME_PATH`, fallback `/usr/bin/chromium`). Dijalankan di checkpoint dan CI opsional, **bukan** di `make verify` (bun/Chromium tidak dijamin ada di semua mesin) | Bila owner menolak dependency JS baru: hapus R11-0 dan ganti proof I1/I2 dengan pemeriksaan manual bertanggal di `docs/architecture/reviews/` (kehilangan regression guard) |
+
+### Dependency graph
+
+```mermaid
+flowchart TD
+  R0[R11-0 harness layout: check merah] --> CP1[CP-R11-1 docs gate]
+  R1[R11-1 ADR-12 + contracts O34 + index] --> CP1
+  R1 --> R2[R11-2 registry DiscoverModels + upsert]
+  R2 --> R3[R11-3 console POST models/refresh]
+  R3 --> CP2[CP-R11-2 backend gate]
+  R0 --> R4[R11-4 AppShell fill + PageContainer + Dashboard/Logs]
+  R4 --> R5[R11-5 RoutingRules/VirtualKeys/NotFound]
+  R5 --> R6[R11-6 Providers sub-nav flush/full-height]
+  R6 --> CP3[CP-R11-3 layout gate]
+  R3 --> R7[R11-7 UI Refresh models]
+  R6 --> R7
+  R7 --> R8[R11-8 e2e + harness + docs + bundle]
+  CP3 --> R8
+  R8 --> CP4[CP-R11-4 final gate]
+```
+
+Paralel aman: R11-0 (harness) ∥ R11-1 (docs) ∥ R11-2 (registry). Harus berurutan: R11-1 → R11-2 → R11-3 (kontrak sebelum dua sisi); R11-4 → R11-5 → R11-6 (satu shell, satu build bundle per langkah); R11-7 menunggu R11-3 dan R11-6 (butuh endpoint + tata letak final); R11-8 terakhir.
+
+### Checkpoints
+
+| CP | Setelah | Isi |
+|---|---|---|
+| CP-R11-1 | R11-1 | `./scripts/contract-check.sh && ./scripts/arch-check.sh && ./scripts/data-check.sh` (O34 punya 7 field + contoh JSON valid, jumlah operasi naik, tidak ada regresi skema) |
+| CP-R11-2 | R11-3 | `make verify && go test -race ./...` (registry + console hijau, `request_log` tidak bertambah oleh refresh) |
+| CP-R11-3 | R11-6 | `./scripts/ui-layout-check.sh && ./scripts/ui-parity-check.sh && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/verify.sh` |
+| CP-R11-4 | R11-8 | final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...` |
+
+### Units
+
+### R11-0: Harness layout — check browser yang bisa gagal (menutup I4)
+
+- Does: menambahkan harness layout deterministik yang menjalankan bundle `internal/console/static` di server stub (respons `/admin/api/me`, `/providers`, `/providers/{id}/models`, `/dashboard`, `/logs`, `/logs/summary`), lalu mengukur `main#main`, `aside[aria-label="Primary"]`, `nav[aria-label="Providers"]`, `section[aria-label="Provider detail"]` pada viewport 1920×927, 1440×900, 1280×900, 1024×768, 768×1024, 390×844, 320×640; menulis `internal/console/ui/scripts/layout-check.mjs` (playwright-core, `CHROME_PATH` atau `/usr/bin/chromium`, `prefers-reduced-motion: reduce`, animasi dimatikan) dan `scripts/ui-layout-check.sh` (mode `--report` = cetak angka & exit 0; mode ketat = exit 1 bila melanggar); menambahkan `playwright-core` sebagai devDependency UI.
+- Done when: `./scripts/ui-layout-check.sh --report` mencetak `main.x=440 main.width=1280 subnav.x=472` pada 1920×927 (reproduksi I1/I2), dan `./scripts/ui-layout-check.sh` **exit 1** dengan pesan pelanggaran `content not filling remaining width` + `provider sub-nav not flush with the primary sidebar`; pada 390×844 tidak ada horizontal overflow (`document.scrollWidth <= innerWidth`) dan sidebar rail 64px pada 768/900.
+- Proof: `(cd internal/console/ui && bun install --frozen-lockfile) && ./scripts/ui-layout-check.sh --report; echo "strict:"; ./scripts/ui-layout-check.sh; test $? -eq 1`
+- Touches: `internal/console/ui/scripts/layout-check.mjs` (baru), `scripts/ui-layout-check.sh` (baru), `internal/console/ui/package.json`, `internal/console/ui/bun.lock`
+- Depends on: none. Size: S.
+
+### R11-1: ADR-12 + kontrak O34 + indeks/fitness (design untuk Refresh models)
+
+- Does: menulis `docs/architecture/decisions/ADR-12-provider-model-discovery.md` (Status/Date/Deciders/Related; Context tanpa solusi; Options ≥2 + Rejected beralasan — termasuk opsi "auto-detect context/biaya" yang ditolak karena bertentangan dengan brief; Decision: op O34, upsert-only, tidak menghapus, tidak menimpa nilai manual, satu connection enabled berbobot, timeout 10 s, body ≤ 2 MiB, ≤ 1000 id, `ok:false` 200 dengan kode tertutup; Consequences harder + checks; asumsi P1–P3); menambahkan **O34** `POST /admin/api/providers/{id}/models/refresh` di `docs/architecture/contracts.md` (7 field + contoh request/response JSON valid + baris di tabel Konsumen + klasifikasi **non-breaking** di §Aturan perubahan); menaut ADR-12 di `docs/architecture/architecture.md`; menambah baris coverage ADR-12 di `docs/architecture/fitness.md`.
+- Done when: ADR-12 punya seksi `## Rejected options`; `docs/architecture/contracts.md` punya `### O34` dengan 7 field; `./scripts/contract-check.sh` exit 0 dan melaporkan **34 operasi**; `architecture.md` menaut ADR-12 dan O34; `fitness.md` memuat baris ADR-12.
+- Proof: `./scripts/contract-check.sh && ./scripts/arch-check.sh && ./scripts/data-check.sh && test "$(grep -c '^### O[0-9]' docs/architecture/contracts.md)" -eq 34 && grep -q 'ADR-12' docs/architecture/architecture.md && grep -q '^## Rejected options' docs/architecture/decisions/ADR-12-provider-model-discovery.md && grep -q 'ADR-12' docs/architecture/fitness.md`
+- Touches: `docs/architecture/decisions/ADR-12-provider-model-discovery.md` (baru), `docs/architecture/contracts.md`, `docs/architecture/architecture.md`, `docs/architecture/fitness.md`
+- Depends on: none. Size: M.
+
+### R11-2: Registry — `DiscoverModels` (fetch `/models` + upsert) (I3, backend)
+
+- Does: menambahkan `internal/registry/discover.go` dengan `func (s *Store) DiscoverModels(ctx context.Context, providerID int64) (ModelDiscovery, error)`: validasi provider ada (`ErrNotFound`), ambil connection enabled berbobot (state sendiri, pola `probeLiveConnections`/`pickWeighted`), `GET <base_url>/models` dengan `Authorization: Bearer <secret>` + `Accept: application/json`, timeout 10 s, `io.LimitReader` 2 MiB, parse `{"data":[{"id":…}]}`, dedupe case-insensitive, buang id kosong/>200 karakter (hitung `Skipped`), batasi 1000 id, lalu **satu transaksi** upsert: `INSERT` hanya untuk id yang belum ada (`context_tokens`/4 biaya NULL, timestamp `platform.FormatTS`), baris lama tidak disentuh; `s.Invalidate()` sekali; kembalikan `ModelDiscovery{OK, ProviderID, Fetched, Added, Existing, Skipped, Total, ErrorCode, Message}`. Kegagalan upstream dipetakan ke kode tertutup (`invalid_api_key`, `not_found`, `rate_limited`, `provider_unavailable`, `no_provider_configured`) dengan `OK:false` dan **tanpa** membocorkan secret/body mentah.
+- Done when: test baru hijau — sukses menambah 2 model + mempertahankan biaya manual baris lama (`Added=2`, `Existing=1`, biaya lama utuh); refresh kedua `Added=0`; 401/404/429/5xx/timeout → `OK:false` + kode yang tepat; tanpa connection enabled → `no_provider_configured`; body bukan JSON/`data` hilang → `provider_unavailable`; id > 200 karakter masuk `Skipped`; `DiscoverModels` **tidak** menulis `request_log` (assert jumlah baris) dan tidak mengubah `Snapshot()` generation lebih dari sekali; tidak ada secret di `Message`.
+- Proof: `go test ./internal/registry/ -run 'DiscoverModels' -count=1 && go test -race ./internal/registry/ -count=1`
+- Touches: `internal/registry/discover.go` (baru), `internal/registry/discover_test.go` (baru)
+- Depends on: R11-1. Size: M.
+
+### R11-3: Console — `POST /admin/api/providers/{id}/models/refresh` (O34)
+
+- Does: menambahkan cabang `parts[1]=="models" && parts[2]=="refresh"` di `handleProviders` (sebelum `modelIDStr` dianggap id) yang hanya menerima `POST`, memanggil `Registry.DiscoverModels`, dan mengembalikan JSON O34 apa adanya (200, termasuk `ok:false`); id provider tidak valid → 422 `validation_failed`, provider tidak ada → 404 `provider_not_found`, tanpa sesi → 401 `unauthorized_admin`, method lain → 404 `not_found` (konsisten dengan cabang `/probe`).
+- Done when: test console baru hijau — refresh sukses menambah model dan `GET /models` langsung memperlihatkannya; `ok:false` untuk upstream 401 dengan body 200 dan kode `invalid_api_key`; 404 provider, 422 id non-numerik, 401 tanpa sesi, 404 untuk `PUT`/`GET` pada path refresh; `request_log` tidak bertambah.
+- Proof: `go test ./internal/console/ -run 'ProviderModelRefresh' -count=1 && go test ./internal/console/ -count=1`
+- Touches: `internal/console/handlers.go`, `internal/console/console_test.go`
+- Depends on: R11-2. Size: S.
+
+### R11-4: AppShell — konten mengisi ruang tersisa + `PageContainer` (I1)
+
+- Does: menghapus `mx-auto`/`max-w-[var(--container-content)]` dari `<main id="main">` dan `mx-auto` dari wrapper (`AppShell.tsx:208,254`), memindahkan padding/`pb` milik halaman ke komponen baru `internal/console/ui/src/components/layout/page-container.tsx` (`<PageContainer>` dengan `className`, `bleed` untuk dua kolom penuh), lalu memigrasikan `Dashboard.tsx` dan `Logs.tsx` ke `PageContainer`; membangun ulang bundle.
+- Done when: `./scripts/ui-layout-check.sh` tidak lagi melaporkan `content not filling remaining width` untuk `/admin` dan `/admin/logs` pada 1920×927/1440×900/1280×900 (`main.right ≥ viewport - 32px - 1`, `main.x == aside.right`); `go test ./internal/console/ -run UI` hijau; `./scripts/ui-parity-check.sh` hijau.
+- Proof: `(cd internal/console/ui && bun run build) && ./scripts/ui-layout-check.sh && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/layouts/AppShell.tsx`, `internal/console/ui/src/components/layout/page-container.tsx` (baru), `internal/console/ui/src/pages/Dashboard.tsx`, `internal/console/ui/src/pages/Logs.tsx`, `internal/console/static/` (build)
+- Depends on: R11-0. Size: M.
+
+### R11-5: Halaman list lain ikut `PageContainer` (I1, konsistensi)
+
+- Does: memigrasikan `RoutingRules.tsx`, `VirtualKeys.tsx`, dan `NotFound.tsx` ke `PageContainer` (tanpa mengubah markup/string/perilaku), membangun ulang bundle.
+- Done when: layout-check hijau untuk `/admin/routing-rules` dan `/admin/virtual-keys` pada semua viewport uji; `go test ./internal/console/ -run UI` dan `./scripts/ui-parity-check.sh` hijau; `grep -c 'mx-auto w-full max-w' internal/console/ui/src/pages/*.tsx` = 0.
+- Proof: `(cd internal/console/ui && bun run build) && ./scripts/ui-layout-check.sh && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/pages/RoutingRules.tsx`, `internal/console/ui/src/pages/VirtualKeys.tsx`, `internal/console/ui/src/pages/NotFound.tsx`, `internal/console/static/` (build)
+- Depends on: R11-4. Size: S.
+
+### R11-6: Providers — sub sidebar menempel & setinggi viewport (I2)
+
+- Does: memindahkan sub sidebar dari dalam `<main>` ber-padding ke region dua kolom milik halaman (`<PageContainer bleed>` → `flex` dengan `nav` `h-dvh`/`sticky` `border-r` `w-[260px]` + `section` detail ber-padding `px-8`), mengekstrak sub sidebar menjadi `internal/console/ui/src/pages/sections/ProviderSubNav.tsx` (header `Providers` + count + caption, filter >12, list item 56px dengan frame 28×28 + dot 8px, footer sticky `Add new provider`), menghapus h1 konten pada ≥1024px (judul pindah ke header sub-nav, sesuai `evidence/providers-desktop.jpg`), mempertahankan chooser Select + tombol `+` di <1024px; memperbarui `docs/architecture/ui-system.md` (sub sidebar full-height/flush + catatan deviasi P4/P5); membangun ulang bundle.
+- Done when: layout-check melaporkan `subnav.x == aside.right` (240), `subnav.width == 260`, `subnav.height == viewport height`, `detail.x == subnav.right + 32` dan `main.right ≥ viewport - 32px - 1` pada 1920/1440/1280; tidak ada overflow horizontal pada 320/390/768; `go test ./internal/console/ -run UI` hijau; `./scripts/ui-parity-check.sh` hijau.
+- Proof: `(cd internal/console/ui && bun run build) && ./scripts/ui-layout-check.sh && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/pages/Providers.tsx`, `internal/console/ui/src/pages/sections/ProviderSubNav.tsx` (baru), `docs/architecture/ui-system.md`, `internal/console/static/` (build)
+- Depends on: R11-5. Size: M.
+
+### R11-7: UI — `Refresh models` berfungsi (I3, frontend)
+
+- Does: mengaktifkan tombol `Refresh models` di `ProviderModelsSection.tsx` (state `refreshing`, spinner + label `Fetching…`, `aria-busy`, disabled selama flight), memanggil O34 lewat `Providers.tsx` (handler `refreshModels`), menampilkan hasil sesuai copy `specs/providers.md`: sukses `Fetched N models from <provider>.` / `Models already up to date.` / info `The provider returned no models. Add one manually.`, gagal → banner `Could not fetch models from the provider. <reason>.` + `Retry` di atas tabel (memakai `ErrorState`/`InlineError` yang ada), reset ke halaman 1 dan reload O14 setelah sukses; menambah tipe `ModelRefreshResult` di `lib/types.ts`; menambah assertion bundle di `ui_test.go` dan `scripts/ui-parity-check.sh`; membangun ulang bundle.
+- Done when: `ui_test.go` memuat string baru (`Fetching…`, `Fetched `, `Models already up to date.`, `Could not fetch models from the provider.`, `/models/refresh`) dan tidak lagi memuat penanda tombol mati; `ui-parity-check.sh` meng-assert tombol refresh punya handler; `go test ./internal/console/ -run UI` hijau.
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(grep -c 'models/refresh' internal/console/ui/src/pages/sections/ProviderModelsSection.tsx internal/console/ui/src/pages/Providers.tsx | awk -F: '{s+=$2} END{print s}')" -ge 1`
+- Touches: `internal/console/ui/src/pages/sections/ProviderModelsSection.tsx`, `internal/console/ui/src/pages/Providers.tsx`, `internal/console/ui/src/lib/types.ts`, `internal/console/ui_test.go`, `scripts/ui-parity-check.sh`, `internal/console/static/` (build)
+- Depends on: R11-3, R11-6. Size: M.
+
+### R11-8: e2e + harness + docs sinkron + gate final
+
+- Does: menambah e2e (`test/e2e/e2e_test.go`) yang menjalankan binary + stub provider `/models` lalu memastikan refresh menambah model dan chat memakainya; memperluas `.verify/drives/f2-providers.sh` (refresh sukses, refresh kedua `added=0`, upstream 401 → `ok:false`, biaya manual tidak tertimpa) + `.verify/features/f2-providers.md`; menyinkronkan `docs/architecture/ui-system.md` (Refresh models live, sub sidebar full-height, deviasi `container.content`, komponen `PageContainer`/`ProviderSubNav`), `docs/architecture/building-blocks.md` (Registry exposes `DiscoverModels`), dan `docs/architecture/data.md` (tidak ada perubahan skema — dicatat eksplisit); menandai `docs/architecture/plan.md:106` A2 sebagai terjawab oleh ADR-12; mencentang `tasks/todo.md` v11.
+- Done when: `./scripts/verify.sh` hijau (smoke memuat drive f2 yang diperluas); `go test ./test/e2e/ -run 'RefreshModels'` hijau; `grep -c 'Refresh models' docs/architecture/ui-system.md` tidak lagi mengandung "remains disabled"; `grep -c 'DiscoverModels' docs/architecture/building-blocks.md` ≥ 1.
+- Proof: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...`
+- Touches: `test/e2e/e2e_test.go`, `.verify/drives/f2-providers.sh`, `.verify/features/f2-providers.md`, `docs/architecture/ui-system.md`, `docs/architecture/building-blocks.md`, `docs/architecture/plan.md`
+- Depends on: R11-7. Size: M.
+
+### Risiko dan mitigasi
+
+| Risiko | Mitigasi |
+|---|---|
+| Playwright/Chromium tidak ada di mesin lain → gate palsu | `scripts/ui-layout-check.sh` gagal keras dengan pesan prasyarat; tidak dimasukkan ke `make verify`; dicatat di `fitness.md` sebagai gate manual/CI opsional |
+| Rebuild `internal/console/static/` menghasilkan diff besar & hash asset berubah | Satu unit = satu build; hash baru dibaca dari `index.html` oleh `.verify` (sudah begitu), tidak ada path hardcode |
+| `ui_test.go` string assertion pecah karena string pindah file | Assertion diarahkan ke file yang tepat (`ProviderModelsSection.tsx` vs `Providers.tsx`) dan diverifikasi di R11-7 |
+| Refresh menimpa biaya manual | Dikunci di test R11-2 (`Existing` tidak berubah) dan drive R11-8 |
+| Refactor layout menyentuh 6 halaman | Dipecah R11-4/R11-5/R11-6 dengan layout-check sebagai jaring; tiap langkah hijau sendiri |
+| Menyimpang dari `docs/design/*` (file Straye tidak boleh diubah) | Semua deviasi hanya di `docs/architecture/ui-system.md` dengan alasan + instruksi owner |
+
+### Catatan
+- Tidak ada unit yang mengubah file desain di `/data/home/projects/design/goga` (sesuai out-of-scope issue).
+- Tidak ada perubahan skema DB; ADR-12 hanya menambah operasi admin (non-breaking per ADR-4).
+- Plan v10 sudah seluruhnya tercentang sebelum bagian ini ditambahkan; tidak ada unit incomplete yang tertimpa.
