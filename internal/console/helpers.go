@@ -6,7 +6,6 @@ package console
 
 import (
 	"errors"
-	"fmt"
 	"strconv"
 
 	"github.com/gofiber/fiber/v3"
@@ -40,9 +39,15 @@ func parsePageQuery(c fiber.Ctx) (page, pageSize int, msg string) {
 
 // parseIDParam parses a URL path id segment as a positive integer.
 func parseIDParam(raw, label string) (int64, error) {
+	return parseID(raw, "id "+label+" tidak valid", false)
+}
+
+// parseID parses a path/query id with the handler's own message. Zero is
+// rejected unless allowZero is set (PUT /providers/0 means "create").
+func parseID(raw, msg string, allowZero bool) (int64, error) {
 	n, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || n <= 0 {
-		return 0, fmt.Errorf("id %s tidak valid", label)
+	if err != nil || n < 0 || (n == 0 && !allowZero) {
+		return 0, errors.New(msg)
 	}
 	return n, nil
 }

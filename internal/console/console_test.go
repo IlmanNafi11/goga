@@ -985,3 +985,47 @@ func TestInvalidBodyMessages(t *testing.T) {
 		})
 	}
 }
+
+// parseID / parseIDMsg carry the exact per-resource 422 messages (A30, audit
+// 5.2 part 3): non-numeric and negative inputs are rejected with the message
+// the handler has always used; id 0 is allowed only where the route means
+// "create" (PUT /providers/0).
+func TestParseIDHelpers(t *testing.T) {
+	cases := []struct {
+		raw, msg string
+		allowZero bool
+		want      int64
+		wantErr   bool
+	}{
+		{"12", "user_id tidak valid", false, 12, false},
+		{"0", "user_id tidak valid", false, 0, true},
+		{"-1", "user_id tidak valid", false, 0, true},
+		{"abc", "user_id tidak valid", false, 0, true},
+		{"12", "id tidak valid", false, 12, false},
+		{"0", "id tidak valid", false, 0, true},
+		{"abc", "id tidak valid", false, 0, true},
+		{"12", "id provider tidak valid", false, 12, false},
+		{"0", "id provider tidak valid", true, 0, false},
+		{"-1", "id provider tidak valid", true, 0, true},
+		{"abc", "id provider tidak valid", true, 0, true},
+		{"12", "model_id tidak valid", false, 12, false},
+		{"0", "model_id tidak valid", false, 0, true},
+		{"abc", "model_id tidak valid", false, 0, true},
+		{"12", "id routing rule tidak valid", false, 12, false},
+		{"0", "id routing rule tidak valid", false, 0, true},
+		{"12", "id virtual key tidak valid", false, 12, false},
+		{"abc", "id virtual key tidak valid", false, 0, true},
+	}
+	for _, c := range cases {
+		got, err := parseID(c.raw, c.msg, c.allowZero)
+		if c.wantErr {
+			if err == nil || err.Error() != c.msg {
+				t.Fatalf("parseID(%q,%q,%v) err = %v, want %q", c.raw, c.msg, c.allowZero, err, c.msg)
+			}
+			continue
+		}
+		if err != nil || got != c.want {
+			t.Fatalf("parseID(%q,%q,%v) = %d, %v, want %d", c.raw, c.msg, c.allowZero, got, err, c.want)
+		}
+	}
+}
