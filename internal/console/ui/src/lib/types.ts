@@ -89,6 +89,20 @@ export interface ModelsPage {
   page_size: number
 }
 
+/** O34 (ADR-12): result of a full provider model synchronisation. */
+export interface ModelRefreshResult {
+  ok: boolean
+  provider_id: number
+  fetched: number
+  added: number
+  removed: number
+  existing: number
+  skipped: number
+  total: number
+  error_code: string
+  message: string
+}
+
 export interface ProbeResult {
   ok: boolean
   model: string

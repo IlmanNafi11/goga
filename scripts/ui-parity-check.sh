@@ -85,6 +85,13 @@ for want in 'OpenAI-compatible endpoints' 'traffic split by weight · disabled k
   grep -q "$want" "$ROOT_JSX" "$ROOT_SECTION_KEYS_JSX" "$ROOT_SECTION_MODELS_JSX" "$ROOT_SECTION_SUBNAV_JSX" && ok "Providers page has '$want'" || bad "Providers page missing '$want'"
 done
 
+# R11-7: Refresh models must be wired, not a disabled placeholder.
+grep -q 'onClick={refreshModels}' "$ROOT_SECTION_MODELS_JSX" && ok 'Refresh models has a handler' || bad 'Refresh models has no handler'
+grep -q '/models/refresh' "$ROOT_JSX" "$ROOT_SECTION_MODELS_JSX" && ok 'Refresh models calls O34' || bad 'Refresh models does not call O34'
+for want in 'Fetching…' 'Models already up to date.' 'Could not fetch models from the provider.' 'The provider returned no models. Add one manually.'; do
+  grep -q "$want" "$ROOT_JSX" "$ROOT_SECTION_MODELS_JSX" && ok "Refresh copy has '$want'" || bad "Refresh copy missing '$want'"
+done
+
 # Straye parity: the Routing rules screen carries the list + dialog labels
 # from the Straye Routing rules artboards and specs/routing-rules.md.
 ROUTING_JSX="$ROOT/internal/console/ui/src/pages/RoutingRules.tsx"

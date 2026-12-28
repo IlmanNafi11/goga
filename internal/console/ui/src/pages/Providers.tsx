@@ -8,7 +8,7 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 import { api, ApiError } from "@/lib/api"
-import type { ProviderView, ConnectionView, ModelView, ModelsPage, ProbeResult } from "@/lib/types"
+import type { ProviderView, ConnectionView, ModelView, ModelsPage, ProbeResult, ModelRefreshResult } from "@/lib/types"
 import { formatProbeLatency } from "@/lib/format"
 import { probeReason, useProbe } from "@/lib/probe"
 import { PAGE_SIZE } from "@/lib/constants"
@@ -85,6 +85,8 @@ export function Providers() {
   const [modelsPage, setModelsPage] = React.useState(1)
   const [modelsLoading, setModelsLoading] = React.useState(false)
   const [modelsError, setModelsError] = React.useState(false)
+  const [refreshing, setRefreshing] = React.useState(false)
+  const [refreshError, setRefreshError] = React.useState("")
 
   const [modelDialogOpen, setModelDialogOpen] = React.useState(false)
   const [editingModel, setEditingModel] = React.useState<ModelView | null>(null)
@@ -133,6 +135,38 @@ export function Providers() {
       setModelsLoading(false)
     }
   }, [])
+
+  const refreshModels = React.useCallback(async () => {
+    if (selectedId === null || refreshing) return
+    setRefreshing(true)
+    setRefreshError("")
+    try {
+      const res = await api<ModelRefreshResult>(`/providers/${selectedId}/models/refresh`, {
+        method: "POST",
+      })
+      if (!res.ok) {
+        setRefreshError(res.message || "The provider refused the request")
+        return
+      }
+      if (res.total === 0) {
+        toast.info("The provider returned no models. Add one manually.")
+      } else {
+        const parts: string[] = []
+        if (res.added > 0) parts.push(`Fetched ${res.added} models from ${selected?.name ?? "the provider"}.`)
+        if (res.removed > 0) parts.push(`Removed ${res.removed} unavailable models.`)
+        if (parts.length === 0) parts.push("Models already up to date.")
+        const message = parts.join(" ")
+        if (res.removed > 0) toast.info(message)
+        else toast.success(message)
+      }
+      setModelsPage(1)
+      await loadModels(selectedId, 1)
+    } catch {
+      setRefreshError("The request failed")
+    } finally {
+      setRefreshing(false)
+    }
+  }, [selectedId, selected, refreshing, loadModels])
 
   React.useEffect(() => {
     setModelsPage(1)
@@ -461,6 +495,9 @@ export function Providers() {
                 modelsLoading={modelsLoading}
                 modelsError={modelsError}
                 probing={probing}
+                refreshing={refreshing}
+                refreshError={refreshError}
+                refreshModels={() => void refreshModels()}
                 loadModels={loadModels}
                 runProbe={runProbe}
                 openAddModel={openAddModel}

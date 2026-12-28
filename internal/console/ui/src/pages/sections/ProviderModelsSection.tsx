@@ -2,10 +2,12 @@ import { Ellipsis, Pencil, Play, Plus, RefreshCw, Trash2 } from "lucide-react"
 import type { ModelView, ProviderView } from "@/lib/types"
 import { formatContext, formatModelCost } from "@/lib/format"
 import { PAGE_SIZE } from "@/lib/constants"
+import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Pagination } from "@/components/ui/pagination"
 import { Table, TableCard, TableHead, TH } from "@/components/ui/table"
+import { ErrorState } from "@/components/ui/error-state"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -21,6 +23,9 @@ export type ProviderModelsSectionProps = {
   modelsLoading: boolean
   modelsError: boolean
   probing: Record<string, boolean>
+  refreshing: boolean
+  refreshError: string
+  refreshModels: () => void
   loadModels: (providerId: number, page: number) => void | Promise<void>
   runProbe: (p: ProviderView, m: ModelView) => void | Promise<void>
   openAddModel: () => void
@@ -39,6 +44,9 @@ export function ProviderModelsSection({
   modelsLoading,
   modelsError,
   probing,
+  refreshing,
+  refreshError,
+  refreshModels,
   loadModels,
   runProbe,
   openAddModel,
@@ -62,10 +70,12 @@ export function ProviderModelsSection({
           variant="outline"
           size="sm"
           className="h-9 border-[var(--color-input)] bg-[var(--color-card)]"
-          disabled
+          aria-busy={refreshing}
+          disabled={refreshing}
+          onClick={refreshModels}
         >
-          <RefreshCw className="size-4" aria-hidden="true" />
-          Refresh models
+          <RefreshCw className={cn("size-4", refreshing && "animate-spin")} aria-hidden="true" />
+          {refreshing ? "Fetching…" : "Refresh models"}
         </Button>
         <Button
           variant="outline"
@@ -79,6 +89,15 @@ export function ProviderModelsSection({
       </div>
     </div>
     <TableCard className="overflow-x-auto">
+      {refreshError && (
+        <div className="p-3 md:p-4">
+          <ErrorState
+            title={`Could not fetch models from the provider. ${refreshError}.`}
+            center
+            onRetry={refreshModels}
+          />
+        </div>
+      )}
       {modelsError ? (
         <div className="flex flex-col items-center gap-2 p-8 text-sm">
           <span className="text-[var(--color-muted-foreground)]">Could not load models.</span>
