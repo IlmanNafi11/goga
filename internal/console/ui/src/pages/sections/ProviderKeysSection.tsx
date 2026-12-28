@@ -4,6 +4,7 @@ import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
 import { Table, TableCard, TableHead, TH } from "@/components/ui/table"
+import { EmptyState } from "@/components/ui/empty-state"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -60,20 +61,22 @@ export function ProviderKeysSection({
       </p>
     )}
     {selected.connections.length === 0 ? (
-      <div className="flex flex-col items-center gap-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-card)] p-8 text-center">
-        <h4 className="text-[17px] font-semibold leading-6">No configuration keys</h4>
-        <p className="text-sm text-[var(--color-muted-foreground)]">
-          Add a key to connect this provider.
-        </p>
-        <Button
-          variant="outline"
-          size="sm"
-          className="border-[var(--color-input)] bg-[var(--color-card)]"
-          onClick={openAddKey}
-        >
-          Add key
-        </Button>
-      </div>
+      <EmptyState
+        title="No configuration keys"
+        titleAs="h4"
+        description="Add a key to connect this provider."
+        descriptionClassName="max-w-none"
+        action={
+          <Button
+            variant="outline"
+            size="sm"
+            className="border-[var(--color-input)] bg-[var(--color-card)]"
+            onClick={openAddKey}
+          >
+            Add key
+          </Button>
+        }
+      />
     ) : (
       <TableCard>
         <Table className="hidden table-fixed md:table">

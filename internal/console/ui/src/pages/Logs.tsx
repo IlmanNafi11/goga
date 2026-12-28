@@ -24,6 +24,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { StatusBadge } from "@/components/ui/status-badge"
 import { EmptyState } from "@/components/ui/empty-state"
 import { GridTableHeader, TableCard } from "@/components/ui/table"
+import { ErrorState } from "@/components/ui/error-state"
 import {
   Dialog,
   DialogBody,
@@ -533,13 +534,13 @@ export function Logs() {
           ))}
         </div>
       ) : error ? (
-        <div className="flex flex-col items-center gap-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-card)] p-8 text-center">
-          <p className="text-sm text-[var(--color-muted-foreground)]">Could not load logs.</p>
-          <Button variant="secondary" size="sm" onClick={() => void loadFirst()}>
-            <RefreshCw className="size-4" aria-hidden="true" />
-            Retry
-          </Button>
-        </div>
+        <ErrorState
+          title="Could not load logs."
+          center
+          titleClassName="font-normal text-[var(--color-muted-foreground)]"
+          retryIcon={<RefreshCw className="size-4" aria-hidden="true" />}
+          onRetry={() => void loadFirst()}
+        />
       ) : rows.length === 0 ? (
         customIncomplete ? (
           <EmptyState

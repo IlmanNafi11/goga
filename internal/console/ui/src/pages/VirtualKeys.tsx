@@ -12,6 +12,8 @@ import { PAGE_SIZE } from "@/lib/constants"
 import { Badge } from "@/components/ui/badge"
 import { Skeleton } from "@/components/ui/skeleton"
 import { GridTableHeader, TableCard } from "@/components/ui/table"
+import { EmptyState } from "@/components/ui/empty-state"
+import { ErrorState } from "@/components/ui/error-state"
 import { Pagination } from "@/components/ui/pagination"
 import {
   AlertDialog,
@@ -151,23 +153,20 @@ export function VirtualKeys() {
           ))}
         </div>
       ) : error ? (
-        <div className="flex flex-col items-start gap-3 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-card)] p-6">
-          <p className="text-sm font-medium">Could not load virtual keys.</p>
-          <Button variant="secondary" size="sm" onClick={() => void load(page, pageSize)}>
-            Retry
-          </Button>
-        </div>
+        <ErrorState title="Could not load virtual keys." onRetry={() => void load(page, pageSize)} />
       ) : keys.length === 0 ? (
-        <div className="flex flex-col items-center gap-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-card)] p-10 text-center">
-          <h2 className="text-[17px] font-semibold leading-6">No virtual keys yet.</h2>
-          <p className="max-w-[60ch] text-sm text-[var(--color-muted-foreground)]">
-            Create a key to let a client call your providers and rules.
-          </p>
-          <Button size="sm" onClick={openCreate}>
-            <Plus className="size-4" aria-hidden="true" />
-            Create virtual key
-          </Button>
-        </div>
+        <EmptyState
+          title="No virtual keys yet."
+          titleAs="h2"
+          description="Create a key to let a client call your providers and rules."
+          className="p-10"
+          action={
+            <Button size="sm" onClick={openCreate}>
+              <Plus className="size-4" aria-hidden="true" />
+              Create virtual key
+            </Button>
+          }
+        />
       ) : (
         <TableCard>
           {/* Desktop table */}

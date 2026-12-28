@@ -18,6 +18,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Skeleton } from "@/components/ui/skeleton"
+import { EmptyState } from "@/components/ui/empty-state"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { ProviderDialog } from "@/pages/dialogs/ProviderDialog"
 import { KeyDialog } from "@/pages/dialogs/KeyDialog"
@@ -444,16 +445,18 @@ export function Providers() {
               <Skeleton className="h-40 w-full" />
             </div>
           ) : !selected ? (
-            <div className="flex flex-col items-center gap-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-card)] p-10 text-center">
-              <h2 className="text-[17px] font-semibold leading-6">No providers yet</h2>
-              <p className="max-w-[60ch] text-sm text-[var(--color-muted-foreground)]">
-                Add an OpenAI-compatible provider to start routing requests.
-              </p>
-              <Button onClick={openAddProvider}>
-                <Plus className="size-4" aria-hidden="true" />
-                Add provider
-              </Button>
-            </div>
+            <EmptyState
+              title="No providers yet"
+              titleAs="h2"
+              description="Add an OpenAI-compatible provider to start routing requests."
+              className="p-10"
+              action={
+                <Button onClick={openAddProvider}>
+                  <Plus className="size-4" aria-hidden="true" />
+                  Add provider
+                </Button>
+              }
+            />
           ) : (
             <div className="flex flex-col gap-6">
               {/* Provider header */}

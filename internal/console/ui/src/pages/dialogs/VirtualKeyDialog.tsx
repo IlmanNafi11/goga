@@ -356,14 +356,7 @@ export function VirtualKeyDialog({
             </DialogHeader>
             <DialogBody>
               <InlineError message={error} />
-              {expired && (
-                <div
-                  role="alert"
-                  className="rounded-[var(--radius-md)] bg-[var(--color-destructive-muted)] px-3 py-2 text-sm text-[var(--color-destructive-muted-foreground)]"
-                >
-                  Revoked keys cannot be changed.
-                </div>
-              )}
+              {expired && <InlineError message="Revoked keys cannot be changed." />}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="flex flex-col gap-1.5">
                   <Label htmlFor="vk-name">Name</Label>

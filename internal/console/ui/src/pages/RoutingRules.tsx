@@ -10,6 +10,8 @@ import { InlineError } from "@/components/ui/inline-error"
 import { PAGE_SIZE } from "@/lib/constants"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Table, TableCard, TableHead, TH } from "@/components/ui/table"
+import { EmptyState } from "@/components/ui/empty-state"
+import { ErrorState } from "@/components/ui/error-state"
 import { Pagination } from "@/components/ui/pagination"
 import { RoutingRuleDialog } from "@/pages/dialogs/RuleDialog"
 import {
@@ -199,23 +201,20 @@ export function RoutingRules() {
           ))}
         </div>
       ) : error ? (
-        <div className="flex flex-col items-start gap-3 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-card)] p-6">
-          <p className="text-sm font-medium">Could not load routing rules.</p>
-          <Button variant="secondary" size="sm" onClick={() => void load(page, pageSize)}>
-            Retry
-          </Button>
-        </div>
+        <ErrorState title="Could not load routing rules." onRetry={() => void load(page, pageSize)} />
       ) : rules.length === 0 ? (
-        <div className="flex flex-col items-center gap-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-card)] p-10 text-center">
-          <h2 className="text-[17px] font-semibold leading-6">No routing rules yet.</h2>
-          <p className="max-w-[60ch] text-sm text-[var(--color-muted-foreground)]">
-            Create a rule to give clients one identifier with automatic fallbacks.
-          </p>
-          <Button size="sm" onClick={openCreate}>
-            <Plus className="size-4" aria-hidden="true" />
-            Create rule
-          </Button>
-        </div>
+        <EmptyState
+          title="No routing rules yet."
+          titleAs="h2"
+          description="Create a rule to give clients one identifier with automatic fallbacks."
+          className="p-10"
+          action={
+            <Button size="sm" onClick={openCreate}>
+              <Plus className="size-4" aria-hidden="true" />
+              Create rule
+            </Button>
+          }
+        />
       ) : (
         <TableCard>
           {/* Desktop table */}

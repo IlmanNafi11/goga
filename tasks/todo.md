@@ -168,7 +168,7 @@ Checklist dari `plan.md §Routing v10`. Unit maju hanya bila proof command exit 
 
 - [x] A35 — Platform: perbaiki `sqliteDSN` untuk path relatif + test regresi (regresi A1 / temuan 1.1) (S, none)
 - [x] A36 — Proxy/Registry: pruning bobot berdasarkan seluruh connection aktif, bukan subset hop (regresi A7 / temuan 2.2) (M, none)
-- [ ] A37 — UI: sisa banner `InlineError` + wrapper empty-state/error card memakai komponen bersama (sisa temuan 4.2, 4.11) (M, none)
+- [x] A37 — UI: sisa banner `InlineError` + wrapper empty-state/error card memakai komponen bersama (sisa temuan 4.2, 4.11) (M, none)
 - [ ] A38 — Console: helper `parseIDOrFail` menggantikan 12 blok parseID + 422 berulang (sisa temuan 5.2) (S, none)
 - [ ] A39 — UI: pecah `DetailSheet` dari `Logs.tsx` agar ≤700 baris (sisa P5 / R9) (S, A37)
 - [ ] A40 — Published language: hapus `openaiapi.Choice/Completion/Chunk` yang tidak dipakai produksi (temuan 6 / P1) (XS, none)

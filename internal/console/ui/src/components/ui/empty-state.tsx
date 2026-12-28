@@ -6,10 +6,21 @@ export interface EmptyStateProps {
   description?: string
   action?: React.ReactNode
   className?: string
+  /** Heading element for the title (default h3). */
+  titleAs?: "h2" | "h3" | "h4"
+  descriptionClassName?: string
 }
 
-/** Centered empty block used by Dashboard recent requests and Logs. */
-export function EmptyState({ title, description, action, className }: EmptyStateProps) {
+/** Centered empty block used across pages. */
+export function EmptyState({
+  title,
+  description,
+  action,
+  className,
+  titleAs = "h3",
+  descriptionClassName,
+}: EmptyStateProps) {
+  const Title = titleAs
   return (
     <div
       className={cn(
@@ -17,9 +28,11 @@ export function EmptyState({ title, description, action, className }: EmptyState
         className,
       )}
     >
-      <h3 className="text-[17px] font-semibold leading-6">{title}</h3>
+      <Title className="text-[17px] font-semibold leading-6">{title}</Title>
       {description && (
-        <p className="max-w-[60ch] text-sm text-[var(--color-muted-foreground)]">{description}</p>
+        <p className={cn("max-w-[60ch] text-sm text-[var(--color-muted-foreground)]", descriptionClassName)}>
+          {description}
+        </p>
       )}
       {action}
     </div>
