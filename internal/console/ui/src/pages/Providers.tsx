@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Table, TableCard, TableHead, TH } from "@/components/ui/table"
 import { Pagination } from "@/components/ui/pagination"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { ProviderDialog } from "@/pages/dialogs/ProviderDialog"
@@ -592,36 +593,18 @@ export function Providers() {
                     </Button>
                   </div>
                 ) : (
-                  <div className="overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-card)]">
-                    <table className="hidden w-full table-fixed text-sm md:table">
-                      <thead className="bg-[var(--color-muted)]">
+                  <TableCard>
+                    <Table className="hidden table-fixed md:table">
+                      <TableHead>
                         <tr>
-                          <th
-                            scope="col"
-                            className="h-9 px-3 text-left text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]"
-                          >
-                            Name
-                          </th>
-                          <th
-                            scope="col"
-                            className="h-9 w-[100px] px-3 text-right text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]"
-                          >
-                            Weight
-                          </th>
-                          <th
-                            scope="col"
-                            className="h-9 w-[100px] px-3 text-left text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]"
-                          >
-                            Enabled
-                          </th>
-                          <th
-                            scope="col"
-                            className="h-9 w-12 px-3 text-right text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]"
-                          >
+                          <TH className="h-9 px-3">Name</TH>
+                          <TH className="h-9 w-[100px] px-3" align="right">Weight</TH>
+                          <TH className="h-9 w-[100px] px-3">Enabled</TH>
+                          <TH className="h-9 w-12 px-3" align="right">
                             <span className="sr-only">Action</span>
-                          </th>
+                          </TH>
                         </tr>
-                      </thead>
+                      </TableHead>
                       <tbody>
                         {selected.connections.map((k) => (
                           <tr key={k.id} className="border-t border-[var(--color-border)]">
@@ -685,7 +668,7 @@ export function Providers() {
                           </tr>
                         ))}
                       </tbody>
-                    </table>
+                    </Table>
                     {/* Stacked cards below md */}
                     <ul className="flex flex-col md:hidden">
                       {selected.connections.map((k) => (
@@ -754,7 +737,7 @@ export function Providers() {
                         </li>
                       ))}
                     </ul>
-                  </div>
+                  </TableCard>
                 )}
               </section>
 
@@ -789,7 +772,7 @@ export function Providers() {
                     </Button>
                   </div>
                 </div>
-                <div className="overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-card)]">
+                <TableCard>
                   {modelsError ? (
                     <div className="flex flex-col items-center gap-2 p-8 text-sm">
                       <span className="text-[var(--color-muted-foreground)]">Could not load models.</span>
@@ -821,59 +804,21 @@ export function Providers() {
                   ) : (
                     <>
                       <div className="hidden md:block">
-                        <table className="w-full text-sm">
-                          <thead className="bg-[var(--color-muted)]">
+                        <Table>
+                          <TableHead>
                             <tr>
-                              <th
-                                scope="col"
-                                className="h-10 px-3 text-left text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]"
-                              >
-                                Model
-                              </th>
-                              <th
-                                scope="col"
-                                className="h-10 w-16 px-3 text-right text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]"
-                              >
-                                Context
-                              </th>
-                              <th
-                                scope="col"
-                                className="h-10 w-[84px] px-3 text-right text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]"
-                              >
-                                Input $/M
-                              </th>
-                              <th
-                                scope="col"
-                                className="h-10 w-[84px] px-3 text-right text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]"
-                              >
-                                Output $/M
-                              </th>
-                              <th
-                                scope="col"
-                                className="h-10 w-[92px] px-3 text-right text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]"
-                              >
-                                Cache read
-                              </th>
-                              <th
-                                scope="col"
-                                className="h-10 w-[92px] px-3 text-right text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]"
-                              >
-                                Cache write
-                              </th>
-                              <th
-                                scope="col"
-                                className="h-10 w-[92px] px-3 text-left text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]"
-                              >
-                                Probe
-                              </th>
-                              <th
-                                scope="col"
-                                className="h-10 w-[72px] px-3 text-left text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]"
-                              >
+                              <TH className="h-10 px-3">Model</TH>
+                              <TH className="h-10 w-16 px-3" align="right">Context</TH>
+                              <TH className="h-10 w-[84px] px-3" align="right">Input $/M</TH>
+                              <TH className="h-10 w-[84px] px-3" align="right">Output $/M</TH>
+                              <TH className="h-10 w-[92px] px-3" align="right">Cache read</TH>
+                              <TH className="h-10 w-[92px] px-3" align="right">Cache write</TH>
+                              <TH className="h-10 w-[92px] px-3">Probe</TH>
+                              <TH className="h-10 w-[72px] px-3">
                                 <span className="sr-only">Update</span>
-                              </th>
+                              </TH>
                             </tr>
-                          </thead>
+                          </TableHead>
                           <tbody>
                             {models.map((m) => {
                               const busy = !!probing[`${selected.id}:${m.id}`]
@@ -955,7 +900,7 @@ export function Providers() {
                               )
                             })}
                           </tbody>
-                        </table>
+                        </Table>
                       </div>
                       {/* Phone: stacked cards */}
                       <ul className="flex flex-col md:hidden">
@@ -1065,7 +1010,7 @@ export function Providers() {
                       />
                     </>
                   )}
-                </div>
+                </TableCard>
               </section>
             </div>
           )}

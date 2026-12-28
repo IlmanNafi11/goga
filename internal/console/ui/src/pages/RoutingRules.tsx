@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button"
 import { InlineError } from "@/components/ui/inline-error"
 import { PAGE_SIZE } from "@/lib/constants"
 import { Skeleton } from "@/components/ui/skeleton"
+import { Table, TableCard, TableHead, TH } from "@/components/ui/table"
 import { Pagination } from "@/components/ui/pagination"
 import { RoutingRuleDialog } from "@/pages/dialogs/RuleDialog"
 import {
@@ -216,40 +217,28 @@ export function RoutingRules() {
           </Button>
         </div>
       ) : (
-        <div className="overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-card)]">
+        <TableCard>
           {/* Desktop table */}
           <div className="hidden md:block">
-            <table className="w-full table-fixed text-sm">
+            <Table className="table-fixed">
               <caption className="sr-only">Routing rules</caption>
               <colgroup>
                 <col className="w-[minmax(140px,0.9fr)]" />
                 <col />
               </colgroup>
-              <thead className="bg-[var(--color-muted)]">
+              <TableHead>
                 <tr>
-                  <th scope="col" className="h-10 px-3 text-left text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]">
-                    Rule identifier
-                  </th>
-                  <th scope="col" className="h-10 px-3 text-left text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]">
-                    Target
-                  </th>
-                  <th scope="col" className="h-10 px-3 text-left text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]">
-                    Fallbacks
-                  </th>
-                  <th scope="col" className="h-10 w-[110px] px-3 text-left text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]">
-                    Created at
-                  </th>
-                  <th scope="col" className="h-10 w-[84px] px-3 text-left text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]">
-                    Probe
-                  </th>
-                  <th scope="col" className="h-10 w-[88px] px-3 text-left text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]">
-                    Update
-                  </th>
-                  <th scope="col" className="h-10 w-[36px] px-2 text-left text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]">
+                  <TH className="h-10 px-3">Rule identifier</TH>
+                  <TH className="h-10 px-3">Target</TH>
+                  <TH className="h-10 px-3">Fallbacks</TH>
+                  <TH className="h-10 w-[110px] px-3">Created at</TH>
+                  <TH className="h-10 w-[84px] px-3">Probe</TH>
+                  <TH className="h-10 w-[88px] px-3">Update</TH>
+                  <TH className="h-10 w-[36px] px-2">
                     <span className="sr-only">Actions</span>
-                  </th>
+                  </TH>
                 </tr>
-              </thead>
+              </TableHead>
               <tbody>
                 {rules.map((rule) => {
                   const extra = Math.max(0, (rule.fallbacks?.length ?? 0) - 1)
@@ -341,7 +330,7 @@ export function RoutingRules() {
                   )
                 })}
               </tbody>
-            </table>
+            </Table>
           </div>
 
           {/* Phone: stacked rule cards */}
@@ -447,7 +436,7 @@ export function RoutingRules() {
               setPage(1)
             }}
           />
-        </div>
+        </TableCard>
       )}
 
       <RoutingRuleDialog
