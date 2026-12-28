@@ -1,7 +1,6 @@
 package console
 
 import (
-	"encoding/json"
 	"errors"
 	"strconv"
 	"strings"
@@ -93,8 +92,8 @@ func (k *Console) handleUsers(c fiber.Ctx, rest string) error {
 			Email string `json:"email"`
 			Name  string `json:"name"`
 		}
-		if err := c.Bind().Body(&body); err != nil {
-			return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON user yang valid")
+		if ok, err := bindBodyOrFail(k, c, &body, "user"); !ok {
+			return err
 		}
 		u, err := k.deps.Access.CreateUser(c.Context(), body.Email, body.Name)
 		if err != nil {
@@ -125,8 +124,8 @@ func (k *Console) handleIssueAPIKey(c fiber.Ctx, idStr string) error {
 	var body struct {
 		ExpiresAt *string `json:"expires_at"`
 	}
-	if err := c.Bind().Body(&body); err != nil {
-		return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON yang valid")
+	if ok, err := bindBodyOrFail(k, c, &body, ""); !ok {
+		return err
 	}
 	if body.ExpiresAt == nil || *body.ExpiresAt == "" {
 		return k.fail(c, 422, openaiapi.CodeValidationFailed, "expires_at wajib (tidak ada key permanen)")
@@ -194,9 +193,8 @@ func (k *Console) handleProviders(c fiber.Ctx, rest string) error {
 		var body struct {
 			Model string `json:"model"`
 		}
-		raw := strings.TrimSpace(string(c.Body()))
-		if raw == "" || raw[0] != '{' || json.Unmarshal(c.Body(), &body) != nil {
-			return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON probe yang valid")
+		if ok, err := bindBodyOrFail(k, c, &body, "probe"); !ok {
+			return err
 		}
 		res, err := k.deps.Registry.ProbeModel(c.Context(), id, body.Model)
 		if err != nil {
@@ -279,12 +277,9 @@ func (k *Console) handleRoutingRules(c fiber.Ctx, rest string) error {
 			return c.JSON(out)
 
 		case fiber.MethodPost:
-			in, err := registry.DecodeRoutingRuleInput(c.Body())
-			if err != nil {
-				if errors.Is(err, registry.ErrInvalidBody) {
-					return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON routing rule yang valid")
-				}
-				return k.failRegistry(c, err)
+			in, ok, err := decodeBodyOrFail(k, c, "routing rule", registry.DecodeRoutingRuleInput, k.failRegistry)
+			if !ok {
+				return err
 			}
 			view, err := k.deps.Registry.CreateRule(c.Context(), in)
 			if err != nil {
@@ -329,12 +324,9 @@ func (k *Console) handleRoutingRules(c fiber.Ctx, rest string) error {
 		return c.JSON(view)
 
 	case fiber.MethodPut:
-		in, err := registry.DecodeRoutingRuleInput(c.Body())
-		if err != nil {
-			if errors.Is(err, registry.ErrInvalidBody) {
-				return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON routing rule yang valid")
-			}
-			return k.failRegistry(c, err)
+		in, ok, err := decodeBodyOrFail(k, c, "routing rule", registry.DecodeRoutingRuleInput, k.failRegistry)
+		if !ok {
+			return err
 		}
 		view, err := k.deps.Registry.UpdateRule(c.Context(), ruleID, in)
 		if err != nil {
@@ -365,8 +357,8 @@ func (k *Console) putProvider(c fiber.Ctx, id int64) error {
 			Weight  *int   `json:"weight"`
 		} `json:"connections"`
 	}
-	if err := c.Bind().Body(&body); err != nil {
-		return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON provider yang valid")
+	if ok, err := bindBodyOrFail(k, c, &body, "provider"); !ok {
+		return err
 	}
 	conns := make([]registry.ConnectionInput, 0, len(body.Connections))
 	for _, in := range body.Connections {
@@ -490,12 +482,9 @@ func (k *Console) handleProviderModels(c fiber.Ctx, providerID int64, modelIDStr
 			return c.JSON(out)
 
 		case fiber.MethodPost:
-			in, err := registry.DecodeModelInput(c.Body())
-			if err != nil {
-				if errors.Is(err, registry.ErrInvalidBody) {
-					return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON model yang valid")
-				}
-				return k.failRegistry(c, err)
+			in, ok, err := decodeBodyOrFail(k, c, "model", registry.DecodeModelInput, k.failRegistry)
+			if !ok {
+				return err
 			}
 			view, err := k.deps.Registry.AddModel(c.Context(), providerID, in)
 			if err != nil {
@@ -516,12 +505,9 @@ func (k *Console) handleProviderModels(c fiber.Ctx, providerID int64, modelIDStr
 	}
 	switch c.Method() {
 	case fiber.MethodPut:
-		in, err := registry.DecodeModelInput(c.Body())
-		if err != nil {
-			if errors.Is(err, registry.ErrInvalidBody) {
-				return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON model yang valid")
-			}
-			return k.failRegistry(c, err)
+		in, ok, err := decodeBodyOrFail(k, c, "model", registry.DecodeModelInput, k.failRegistry)
+		if !ok {
+			return err
 		}
 		view, err := k.deps.Registry.UpdateModel(c.Context(), providerID, modelID, in)
 		if err != nil {

@@ -147,12 +147,10 @@ func (k *Console) listVirtualKeys(c fiber.Ctx) error {
 }
 
 func (k *Console) createVirtualKey(c fiber.Ctx) error {
-	body, err := decodeVirtualKeyBody(c.Body(), true)
-	if err != nil {
-		if errors.Is(err, errInvalidBody) {
-			return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON virtual key yang valid")
-		}
-		return k.failAccess(c, err)
+	body, ok, err := decodeBodyOrFail(k, c, "virtual key",
+		func(raw []byte) (virtualKeyBody, error) { return decodeVirtualKeyBody(raw, true) }, k.failAccess)
+	if !ok {
+		return err
 	}
 	in, err := k.resolveVirtualKeyInput(c, body)
 	if err != nil {
@@ -182,12 +180,10 @@ func (k *Console) createVirtualKey(c fiber.Ctx) error {
 }
 
 func (k *Console) updateVirtualKey(c fiber.Ctx, id int64) error {
-	body, err := decodeVirtualKeyBody(c.Body(), false)
-	if err != nil {
-		if errors.Is(err, errInvalidBody) {
-			return k.fail(c, 400, openaiapi.CodeInvalidRequest, "body bukan JSON virtual key yang valid")
-		}
-		return k.failAccess(c, err)
+	body, ok, err := decodeBodyOrFail(k, c, "virtual key",
+		func(raw []byte) (virtualKeyBody, error) { return decodeVirtualKeyBody(raw, false) }, k.failAccess)
+	if !ok {
+		return err
 	}
 	in, err := k.resolveVirtualKeyInput(c, body)
 	if err != nil {

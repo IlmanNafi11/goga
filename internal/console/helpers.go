@@ -5,11 +5,13 @@ package console
 // provider models and virtual keys endpoints.
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 
 	"github.com/gofiber/fiber/v3"
 
+	"goga/internal/registry"
 	"goga/pkg/openaiapi"
 )
 
@@ -48,4 +50,42 @@ func parseIDParam(raw, label string) (int64, error) {
 // notFound answers 404 not_found for an unknown admin resource.
 func (k *Console) notFound(c fiber.Ctx) error {
 	return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+}
+
+// bindBodyOrFail decodes the JSON body into dst. A bind failure is answered
+// here with the shared 400 invalid_request for this resource label; ok=false
+// means the response is already written and the caller must stop.
+func bindBodyOrFail[T any](k *Console, c fiber.Ctx, dst *T, label string) (ok bool, err error) {
+	if err := c.Bind().Body(dst); err != nil {
+		return false, k.invalidBody(c, label)
+	}
+	return true, nil
+}
+
+// decodeBodyOrFail runs a decoder over the raw body. A body-shape failure
+// (registry.ErrInvalidBody / errInvalidBody) is answered here with the shared
+// 400; any other error is mapped by fail. ok=false means the caller must stop.
+func decodeBodyOrFail[T any](
+	k *Console, c fiber.Ctx, label string,
+	decode func([]byte) (T, error), fail func(fiber.Ctx, error) error,
+) (v T, ok bool, err error) {
+	v, err = decode(c.Body())
+	if err == nil {
+		return v, true, nil
+	}
+	if errors.Is(err, registry.ErrInvalidBody) || errors.Is(err, errInvalidBody) {
+		return v, false, k.invalidBody(c, label)
+	}
+	return v, false, fail(c, err)
+}
+
+// invalidBody is the single 400 invalid_request answer for an unparsable body,
+// with the resource label when given.
+func (k *Console) invalidBody(c fiber.Ctx, label string) error {
+	msg := "body bukan JSON"
+	if label != "" {
+		msg += " " + label
+	}
+	msg += " yang valid"
+	return k.fail(c, 400, openaiapi.CodeInvalidRequest, msg)
 }

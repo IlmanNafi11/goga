@@ -944,3 +944,44 @@ func TestNotFoundHelper(t *testing.T) {
 		t.Fatalf("message = %q, want %q", msg, "resource admin tidak dikenal")
 	}
 }
+
+// Every invalid JSON body is answered by the shared decode helper with the
+// same 400 invalid_request message per resource (A29, audit 5.2).
+func TestInvalidBodyMessages(t *testing.T) {
+	e := newEnv(t)
+	u := e.mkUser("a@example.com")
+	uid := itoa(u.ID)
+
+	_, pv := e.do(http.MethodPut, "/admin/api/providers/0", `{"name":"p1","base_url":"https://x.example.com/v1","connections":[{"api_key":"sk-body-123456789","enabled":true}]}`, "ok")
+	pid := toJS(pv["id"])
+	_, mv := e.do(http.MethodPost, "/admin/api/providers/"+pid+"/models", `{"model":"gpt-4o"}`, "ok")
+	mid := toJS(mv["id"])
+	_, rv := e.do(http.MethodPost, "/admin/api/routing-rules", `{"identifier":"fast-chat","target":{"provider_id":`+pid+`,"model":"gpt-4o"}}`, "ok")
+	rid := toJS(rv["id"])
+
+	cases := []struct {
+		name, method, path, body, want string
+	}{
+		{"user", http.MethodPost, "/admin/api/users", `{`, "body bukan JSON user yang valid"},
+		{"apikey", http.MethodPost, "/admin/api/users/" + uid + "/apikeys", `{`, "body bukan JSON yang valid"},
+		{"probe", http.MethodPost, "/admin/api/providers/" + pid + "/probe", `{`, "body bukan JSON probe yang valid"},
+		{"routing rule create", http.MethodPost, "/admin/api/routing-rules", `{`, "body bukan JSON routing rule yang valid"},
+		{"routing rule update", http.MethodPut, "/admin/api/routing-rules/" + rid, `{`, "body bukan JSON routing rule yang valid"},
+		{"provider", http.MethodPut, "/admin/api/providers/0", `{`, "body bukan JSON provider yang valid"},
+		{"model create", http.MethodPost, "/admin/api/providers/" + pid + "/models", `{`, "body bukan JSON model yang valid"},
+		{"model update", http.MethodPut, "/admin/api/providers/" + pid + "/models/" + mid, `{`, "body bukan JSON model yang valid"},
+		{"virtual key create", http.MethodPost, "/admin/api/virtual-keys", `{`, "body bukan JSON virtual key yang valid"},
+		{"virtual key update", http.MethodPut, "/admin/api/virtual-keys/1", `{`, "body bukan JSON virtual key yang valid"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			resp, v := e.do(c.method, c.path, c.body, "ok")
+			if resp.StatusCode != 400 || errorCode(t, v) != "invalid_request" {
+				t.Fatalf("= %d %v, want 400 invalid_request", resp.StatusCode, v)
+			}
+			if msg := errorMessage(t, v); msg != c.want {
+				t.Fatalf("message = %q, want %q", msg, c.want)
+			}
+		})
+	}
+}
