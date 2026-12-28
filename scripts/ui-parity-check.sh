@@ -7,12 +7,16 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TOKENS="${1:-/data/home/projects/design/goga/docs/design/tokens.json}"
 CSS="$ROOT/internal/console/ui/src/styles/globals.css"
 ROOT_JSX="$ROOT/internal/console/ui/src/pages/Providers.tsx"
+ROOT_SECTION_KEYS_JSX="$ROOT/internal/console/ui/src/pages/sections/ProviderKeysSection.tsx"
+ROOT_SECTION_MODELS_JSX="$ROOT/internal/console/ui/src/pages/sections/ProviderModelsSection.tsx"
 fail=0
 bad() { printf 'FAIL: %s\n' "$*"; fail=1; }
 ok() { printf 'PASS: %s\n' "$*"; }
 
 [ -f "$CSS" ] || { printf 'FAIL: missing %s\n' "$CSS"; exit 1; }
 [ -f "$ROOT_JSX" ] || { printf 'FAIL: missing %s\n' "$ROOT_JSX"; exit 1; }
+[ -f "$ROOT_SECTION_KEYS_JSX" ] || { printf 'FAIL: missing %s\n' "$ROOT_SECTION_KEYS_JSX"; exit 1; }
+[ -f "$ROOT_SECTION_MODELS_JSX" ] || { printf 'FAIL: missing %s\n' "$ROOT_SECTION_MODELS_JSX"; exit 1; }
 [ -f "$TOKENS" ] || { printf 'FAIL: missing %s\n' "$TOKENS"; exit 1; }
 
 python3 - "$TOKENS" "$CSS" <<'PY' || fail=1
@@ -76,7 +80,7 @@ PY
 # Straye Providers artboard (recorded 2026-12-26 from get_jsx/get_computed_styles).
 for want in 'OpenAI-compatible endpoints' 'traffic split by weight · disabled keys are skipped' \
             'Add new provider' 'Refresh models' 'Add model' 'Probe' 'Cache read' 'Cache write'; do
-  grep -q "$want" "$ROOT_JSX" && ok "Providers page has '$want'" || bad "Providers page missing '$want'"
+  grep -q "$want" "$ROOT_JSX" "$ROOT_SECTION_KEYS_JSX" "$ROOT_SECTION_MODELS_JSX" && ok "Providers page has '$want'" || bad "Providers page missing '$want'"
 done
 
 # Straye parity: the Routing rules screen carries the list + dialog labels

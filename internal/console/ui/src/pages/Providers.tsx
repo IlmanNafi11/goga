@@ -1,8 +1,6 @@
 import * as React from "react"
 import {
   Plus,
-  RefreshCw,
-  Play,
   Pencil,
   Trash2,
   Ellipsis,
@@ -12,7 +10,7 @@ import {
 import { toast } from "sonner"
 import { api, ApiError } from "@/lib/api"
 import type { ProviderView, ConnectionView, ModelView, ModelsPage, ProbeResult } from "@/lib/types"
-import { formatProbeLatency, formatModelCost, formatContext, hostOf } from "@/lib/format"
+import { formatProbeLatency, hostOf } from "@/lib/format"
 import { probeReason, useProbe } from "@/lib/probe"
 import { PAGE_SIZE } from "@/lib/constants"
 import { cn } from "@/lib/utils"
@@ -20,12 +18,12 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Skeleton } from "@/components/ui/skeleton"
-import { Table, TableCard, TableHead, TH } from "@/components/ui/table"
-import { Pagination } from "@/components/ui/pagination"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { ProviderDialog } from "@/pages/dialogs/ProviderDialog"
 import { KeyDialog } from "@/pages/dialogs/KeyDialog"
 import { ModelDialog } from "@/pages/dialogs/ModelDialog"
+import { ProviderKeysSection } from "@/pages/sections/ProviderKeysSection"
+import { ProviderModelsSection } from "@/pages/sections/ProviderModelsSection"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -42,8 +40,6 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
-
-const PROVIDER_DISABLED_HINT = "Provider disabled — all keys are skipped."
 
 export interface ProviderPutBody {
   name: string
@@ -550,468 +546,32 @@ export function Providers() {
               </div>
 
               {/* Configuration keys */}
-              <section aria-label="Configuration keys" className="flex flex-col gap-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-[17px] font-semibold leading-6">Configuration keys</h3>
-                    <p className="text-xs text-[var(--color-muted-foreground)]">
-                      {selected.connections.length} key{selected.connections.length === 1 ? "" : "s"} ·
-                      traffic split by weight · disabled keys are skipped
-                    </p>
-                  </div>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="border-[var(--color-input)] bg-[var(--color-card)]"
-                    onClick={openAddKey}
-                  >
-                    <Plus className="size-4" aria-hidden="true" />
-                    Add key
-                  </Button>
-                </div>
-                {!selected.enabled && (
-                  <p
-                    id="provider-disabled-hint"
-                    className="text-xs text-[var(--color-muted-foreground)]"
-                  >
-                    {PROVIDER_DISABLED_HINT}
-                  </p>
-                )}
-                {selected.connections.length === 0 ? (
-                  <div className="flex flex-col items-center gap-2 rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-card)] p-8 text-center">
-                    <h4 className="text-[17px] font-semibold leading-6">No configuration keys</h4>
-                    <p className="text-sm text-[var(--color-muted-foreground)]">
-                      Add a key to connect this provider.
-                    </p>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="border-[var(--color-input)] bg-[var(--color-card)]"
-                      onClick={openAddKey}
-                    >
-                      Add key
-                    </Button>
-                  </div>
-                ) : (
-                  <TableCard>
-                    <Table className="hidden table-fixed md:table">
-                      <TableHead>
-                        <tr>
-                          <TH className="h-9 px-3">Name</TH>
-                          <TH className="h-9 w-[100px] px-3" align="right">Weight</TH>
-                          <TH className="h-9 w-[100px] px-3">Enabled</TH>
-                          <TH className="h-9 w-12 px-3" align="right">
-                            <span className="sr-only">Action</span>
-                          </TH>
-                        </tr>
-                      </TableHead>
-                      <tbody>
-                        {selected.connections.map((k) => (
-                          <tr key={k.id} className="border-t border-[var(--color-border)]">
-                            <td className="h-11 px-3 font-mono text-[13px] font-medium">
-                              <span
-                                className={cn(
-                                  "block truncate",
-                                  (!selected.enabled || !k.enabled) &&
-                                    "text-[var(--color-muted-foreground)]",
-                                )}
-                                title={`${k.api_key_prefix}…`}
-                              >
-                                {k.api_key_prefix}…
-                              </span>
-                            </td>
-                            <td className="h-11 px-3 text-right text-[13px] tabular">{k.weight}</td>
-                            <td className="h-11 px-3">
-                              <Switch
-                                size="sm"
-                                aria-label={`Enabled — key ${k.api_key_prefix}…`}
-                                aria-disabled={!selected.enabled}
-                                aria-describedby={!selected.enabled ? "provider-disabled-hint" : undefined}
-                                disabled={!selected.enabled}
-                                checked={k.enabled}
-                                onCheckedChange={(v) => void toggleKeyEnabled(selected, k, v)}
-                              />
-                            </td>
-                            <td className="h-11 px-3 text-right">
-                              <DropdownMenu>
-                                <DropdownMenuTrigger asChild>
-                                  <Button
-                                    variant="ghost"
-                                    size="icon"
-                                    aria-label={`Open actions for key ${k.api_key_prefix}…`}
-                                    className="size-8 border border-[var(--color-border)]"
-                                  >
-                                    <Ellipsis className="size-4" />
-                                  </Button>
-                                </DropdownMenuTrigger>
-                                <DropdownMenuContent align="end">
-                                  <DropdownMenuItem
-                                    disabled={!selected.enabled}
-                                    onSelect={() => {
-                                      setEditingKey(k)
-                                      setKeyDialogOpen(true)
-                                    }}
-                                  >
-                                    <Pencil className="size-4" />
-                                    Update
-                                  </DropdownMenuItem>
-                                  <DropdownMenuItem
-                                    className="text-[var(--color-destructive)]"
-                                    onSelect={() => setDeleteKeyTarget(k)}
-                                  >
-                                    <Trash2 className="size-4" />
-                                    Delete
-                                  </DropdownMenuItem>
-                                </DropdownMenuContent>
-                              </DropdownMenu>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </Table>
-                    {/* Stacked cards below md */}
-                    <ul className="flex flex-col md:hidden">
-                      {selected.connections.map((k) => (
-                        <li
-                          key={k.id}
-                          className="flex flex-col gap-2 border-b border-[var(--color-border)] px-3.5 py-3 last:border-b-0"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="flex min-w-0 flex-col">
-                              <span
-                                className={cn(
-                                  "truncate font-mono text-[13px] font-medium",
-                                  (!selected.enabled || !k.enabled) &&
-                                    "text-[var(--color-muted-foreground)]",
-                                )}
-                              >
-                                {k.api_key_prefix}…
-                              </span>
-                              <span className="font-mono text-xs text-[var(--color-muted-foreground)]">
-                                Weight {k.weight}
-                              </span>
-                            </span>
-                            <div className="flex items-center gap-2">
-                              <Switch
-                                size="touch"
-                                aria-label={`Enabled — key ${k.api_key_prefix}…`}
-                                aria-disabled={!selected.enabled}
-                                aria-describedby={!selected.enabled ? "provider-disabled-hint" : undefined}
-                                disabled={!selected.enabled}
-                                checked={k.enabled}
-                                onCheckedChange={(v) => void toggleKeyEnabled(selected, k, v)}
-                              />
-                              <DropdownMenu>
-                                <DropdownMenuTrigger asChild>
-                                  <Button
-                                    variant="ghost"
-                                    size="icon"
-                                    aria-label={`Open actions for key ${k.api_key_prefix}…`}
-                                    className="size-9 border border-[var(--color-border)]"
-                                  >
-                                    <Ellipsis className="size-4" />
-                                  </Button>
-                                </DropdownMenuTrigger>
-                                <DropdownMenuContent align="end">
-                                  <DropdownMenuItem
-                                    disabled={!selected.enabled}
-                                    onSelect={() => {
-                                      setEditingKey(k)
-                                      setKeyDialogOpen(true)
-                                    }}
-                                  >
-                                    <Pencil className="size-4" />
-                                    Update
-                                  </DropdownMenuItem>
-                                  <DropdownMenuItem
-                                    className="text-[var(--color-destructive)]"
-                                    onSelect={() => setDeleteKeyTarget(k)}
-                                  >
-                                    <Trash2 className="size-4" />
-                                    Delete
-                                  </DropdownMenuItem>
-                                </DropdownMenuContent>
-                              </DropdownMenu>
-                            </div>
-                          </div>
-                        </li>
-                      ))}
-                    </ul>
-                  </TableCard>
-                )}
-              </section>
+              <ProviderKeysSection
+                selected={selected}
+                openAddKey={openAddKey}
+                toggleKeyEnabled={toggleKeyEnabled}
+                setEditingKey={setEditingKey}
+                setKeyDialogOpen={setKeyDialogOpen}
+                setDeleteKeyTarget={setDeleteKeyTarget}
+              />
 
               {/* Models */}
-              <section aria-label="Models" className="flex flex-col gap-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-[17px] font-semibold leading-6">Models</h3>
-                    <p className="text-xs text-[var(--color-muted-foreground)]">
-                      {modelsTotal} model{modelsTotal === 1 ? "" : "s"} · context in tokens, costs in $
-                      per 1M
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="h-9 border-[var(--color-input)] bg-[var(--color-card)]"
-                      disabled
-                    >
-                      <RefreshCw className="size-4" aria-hidden="true" />
-                      Refresh models
-                    </Button>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="h-9 border-[var(--color-input)] bg-[var(--color-card)]"
-                      onClick={openAddModel}
-                    >
-                      <Plus className="size-4" aria-hidden="true" />
-                      Add model
-                    </Button>
-                  </div>
-                </div>
-                <TableCard>
-                  {modelsError ? (
-                    <div className="flex flex-col items-center gap-2 p-8 text-sm">
-                      <span className="text-[var(--color-muted-foreground)]">Could not load models.</span>
-                      <Button variant="secondary" size="sm" onClick={() => void loadModels(selected.id, modelsPage)}>
-                        Retry
-                      </Button>
-                    </div>
-                  ) : modelsLoading ? (
-                    <div className="flex flex-col gap-2 p-4">
-                      {Array.from({ length: 3 }).map((_, i) => (
-                        <Skeleton key={i} className="h-9 w-full" />
-                      ))}
-                    </div>
-                  ) : models.length === 0 ? (
-                    <div className="flex flex-col items-center gap-2 p-8 text-center">
-                      <p className="text-sm text-[var(--color-muted-foreground)]">
-                        No models yet. Refresh from the provider or add one manually.
-                      </p>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="border-[var(--color-input)] bg-[var(--color-card)]"
-                        onClick={openAddModel}
-                      >
-                        <Plus className="size-4" aria-hidden="true" />
-                        Add model
-                      </Button>
-                    </div>
-                  ) : (
-                    <>
-                      <div className="hidden md:block">
-                        <Table>
-                          <TableHead>
-                            <tr>
-                              <TH className="h-10 px-3">Model</TH>
-                              <TH className="h-10 w-16 px-3" align="right">Context</TH>
-                              <TH className="h-10 w-[84px] px-3" align="right">Input $/M</TH>
-                              <TH className="h-10 w-[84px] px-3" align="right">Output $/M</TH>
-                              <TH className="h-10 w-[92px] px-3" align="right">Cache read</TH>
-                              <TH className="h-10 w-[92px] px-3" align="right">Cache write</TH>
-                              <TH className="h-10 w-[92px] px-3">Probe</TH>
-                              <TH className="h-10 w-[72px] px-3">
-                                <span className="sr-only">Update</span>
-                              </TH>
-                            </tr>
-                          </TableHead>
-                          <tbody>
-                            {models.map((m) => {
-                              const busy = !!probing[`${selected.id}:${m.id}`]
-                              return (
-                                <tr key={m.id} className="border-t border-[var(--color-border)]">
-                                  <td
-                                    className="h-11 max-w-0 px-3 font-mono text-[13px] font-medium"
-                                    title={m.model}
-                                  >
-                                    <span className="block truncate">{m.model}</span>
-                                  </td>
-                                  <td className="h-11 px-3 text-right text-[13px] tabular">
-                                    {formatContext(m.context_tokens)}
-                                  </td>
-                                  <td className="h-11 px-3 text-right text-[13px] tabular">
-                                    {formatModelCost(m.input_cost)}
-                                  </td>
-                                  <td className="h-11 px-3 text-right text-[13px] tabular">
-                                    {formatModelCost(m.output_cost)}
-                                  </td>
-                                  <td className="h-11 px-3 text-right text-[13px] tabular">
-                                    {formatModelCost(m.cache_read_cost)}
-                                  </td>
-                                  <td className="h-11 px-3 text-right text-[13px] tabular">
-                                    {formatModelCost(m.cache_write_cost)}
-                                  </td>
-                                  <td className="h-11 px-3">
-                                    <Button
-                                      variant="outline"
-                                      size="sm"
-                                      className="h-7 px-2 text-xs"
-                                      aria-label={`Probe ${m.model} on ${selected.name}`}
-                                      aria-busy={busy}
-                                      disabled={busy}
-                                      onClick={() => void runProbe(selected, m)}
-                                    >
-                                      <Play className="size-3" aria-hidden="true" />
-                                      {busy ? "Probing…" : "Probe"}
-                                    </Button>
-                                  </td>
-                                  <td className="h-11 px-3">
-                                    <div className="flex items-center gap-1">
-                                      <Button
-                                        variant="ghost"
-                                        size="icon"
-                                        className="size-8"
-                                        aria-label={`Update ${m.model}`}
-                                        onClick={() => {
-                                          setEditingModel(m)
-                                          setModelDialogOpen(true)
-                                        }}
-                                      >
-                                        <Pencil className="size-4" />
-                                      </Button>
-                                      <DropdownMenu>
-                                        <DropdownMenuTrigger asChild>
-                                          <Button
-                                            variant="ghost"
-                                            size="icon"
-                                            className="size-8"
-                                            aria-label={`Open actions for ${m.model}`}
-                                          >
-                                            <Ellipsis className="size-4" />
-                                          </Button>
-                                        </DropdownMenuTrigger>
-                                        <DropdownMenuContent align="end">
-                                          <DropdownMenuItem
-                                            className="text-[var(--color-destructive)]"
-                                            onSelect={() => setDeleteModelTarget(m)}
-                                          >
-                                            <Trash2 className="size-4" />
-                                            Delete model
-                                          </DropdownMenuItem>
-                                        </DropdownMenuContent>
-                                      </DropdownMenu>
-                                    </div>
-                                  </td>
-                                </tr>
-                              )
-                            })}
-                          </tbody>
-                        </Table>
-                      </div>
-                      {/* Phone: stacked cards */}
-                      <ul className="flex flex-col md:hidden">
-                        {models.map((m) => {
-                          const busy = !!probing[`${selected.id}:${m.id}`]
-                          return (
-                            <li
-                              key={m.id}
-                              className="flex flex-col gap-3 border-b border-[var(--color-border)] px-3.5 py-3 last:border-b-0"
-                            >
-                              <div className="flex items-start justify-between gap-2">
-                                <div className="min-w-0">
-                                  <p className="truncate font-mono text-[13px] font-medium" title={m.model}>
-                                    {m.model}
-                                  </p>
-                                  <p className="text-xs text-[var(--color-muted-foreground)]">
-                                    Context {formatContext(m.context_tokens)}
-                                  </p>
-                                </div>
-                                <Button
-                                  variant="ghost"
-                                  size="icon"
-                                  className="size-9 shrink-0"
-                                  aria-label={`Update ${m.model}`}
-                                  onClick={() => {
-                                    setEditingModel(m)
-                                    setModelDialogOpen(true)
-                                  }}
-                                >
-                                  <Pencil className="size-4" />
-                                </Button>
-                              </div>
-                              <div className="grid grid-cols-3 gap-2 text-xs">
-                                <div>
-                                  <div className="text-[10px] font-semibold uppercase text-[var(--color-muted-foreground)]">
-                                    Input $/M
-                                  </div>
-                                  <div className="tabular">{formatModelCost(m.input_cost)}</div>
-                                </div>
-                                <div>
-                                  <div className="text-[10px] font-semibold uppercase text-[var(--color-muted-foreground)]">
-                                    Output $/M
-                                  </div>
-                                  <div className="tabular">{formatModelCost(m.output_cost)}</div>
-                                </div>
-                                <div>
-                                  <div className="text-[10px] font-semibold uppercase text-[var(--color-muted-foreground)]">
-                                    Cache read
-                                  </div>
-                                  <div className="tabular">{formatModelCost(m.cache_read_cost)}</div>
-                                </div>
-                                <div>
-                                  <div className="text-[10px] font-semibold uppercase text-[var(--color-muted-foreground)]">
-                                    Cache write
-                                  </div>
-                                  <div className="tabular">{formatModelCost(m.cache_write_cost)}</div>
-                                </div>
-                              </div>
-                              <div className="flex items-center gap-2">
-                                <Button
-                                  variant="outline"
-                                  size="sm"
-                                  className="h-9 flex-1"
-                                  aria-label={`Probe ${m.model} on ${selected.name}`}
-                                  aria-busy={busy}
-                                  disabled={busy}
-                                  onClick={() => void runProbe(selected, m)}
-                                >
-                                  <Play className="size-3" aria-hidden="true" />
-                                  {busy ? "Probing…" : "Probe"}
-                                </Button>
-                                <DropdownMenu>
-                                  <DropdownMenuTrigger asChild>
-                                    <Button
-                                      variant="ghost"
-                                      size="icon"
-                                      className="size-9 border border-[var(--color-border)]"
-                                      aria-label={`Open actions for ${m.model}`}
-                                    >
-                                      <Ellipsis className="size-4" />
-                                    </Button>
-                                  </DropdownMenuTrigger>
-                                  <DropdownMenuContent align="end">
-                                    <DropdownMenuItem
-                                      className="text-[var(--color-destructive)]"
-                                      onSelect={() => setDeleteModelTarget(m)}
-                                    >
-                                      <Trash2 className="size-4" />
-                                      Delete model
-                                    </DropdownMenuItem>
-                                  </DropdownMenuContent>
-                                </DropdownMenu>
-                              </div>
-                            </li>
-                          )
-                        })}
-                      </ul>
-                      <Pagination
-                        page={modelsPage}
-                        pageSize={PAGE_SIZE}
-                        total={modelsTotal}
-                        loading={modelsLoading}
-                        onPageChange={(page) => {
-                          setModelsPage(page)
-                          void loadModels(selected.id, page)
-                        }}
-                      />
-                    </>
-                  )}
-                </TableCard>
-              </section>
+              <ProviderModelsSection
+                selected={selected}
+                models={models}
+                modelsTotal={modelsTotal}
+                modelsPage={modelsPage}
+                modelsLoading={modelsLoading}
+                modelsError={modelsError}
+                probing={probing}
+                loadModels={loadModels}
+                runProbe={runProbe}
+                openAddModel={openAddModel}
+                setModelsPage={setModelsPage}
+                setEditingModel={setEditingModel}
+                setModelDialogOpen={setModelDialogOpen}
+                setDeleteModelTarget={setDeleteModelTarget}
+              />
             </div>
           )}
         </section>
