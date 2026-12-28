@@ -74,7 +74,7 @@ yesterday`, `All statuses`, `Choose a start date on or before the end date.`,
 ## Gotchas
 
 - Metrics are computed over the last 24 hours only; a past `started_at` row
-  is excluded (matches `usagelog.Summary`'s `started_at >= from`).
+  is excluded (matches `usagelog.SummaryWindow`'s `started_at >= from`).
 - The aggregate depends on the asynchronous log writer: poll briefly (the
   drive does) instead of reading immediately after a chat request.
 - The Dashboard screen is the default route (`/` under `/admin`); deep links

@@ -26,7 +26,7 @@ Usage Log is the sole writer of `request_log`: Gateway Proxy calls `UsageLog.Sub
 - Easier: latency budget stays isolated from logging; one row per request with `attempts` field captures retries; retention is an internal job, no manual cleanup; `scripts/data-check.sh` rehearses purge and PK idempotency.
 - Harder: the console may show a log row up to 250 ms late (stated lag); a crash can drop the last batch of logs (accepted risk, not client-visible); Usage Log needs a flush worker and a purge worker with tests; `request_log` cannot be treated as a synchronous audit ledger.
 - Forbidden: proxy writing `request_log` directly or synchronously; storing chat messages, API keys or secrets in log rows; deleting logs younger than the cutoff; an unbounded retention or one bulk DELETE of the whole table.
-- Must be checked at: `contracts.md` O4 (`Submit` idempotency, `ErrQueueFull`/`ErrStoreUnavailable`, timeout/flush fields); `data.md` consistency "eventual, lag ≤ 250 ms" + purge rule; `schema.sql` PK `request_id` and indexes `idx_rl_started`/`idx_rl_user_started`; `scripts/data-check.sh` (PK idempotency, purge removes only rows older than 1 day); integration test counting one row per request.
+- Must be checked at: `contracts.md` O4 (`Submit` idempotency, `ErrStoreUnavailable`, timeout/flush fields; antrean penuh → fallback insert sinkron); `data.md` consistency "eventual, lag ≤ 250 ms" + purge rule; `schema.sql` PK `request_id` and indexes `idx_rl_started`/`idx_rl_user_started`; `scripts/data-check.sh` (PK idempotency, purge removes only rows older than 1 day); integration test counting one row per request.
 
 ## Rejected options
 

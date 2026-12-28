@@ -155,7 +155,7 @@ Karena kedua langkah hanya menambah (bukan mengubah/menghapus), tidak ada backfi
 | 1 expand | ya | Buat `admins_v3` (`id`, `email`, `google_sub` UNIQUE, `created_at`, `updated_at`) | `SELECT COUNT(*) FROM admins_v3` = `SELECT COUNT(*) FROM admins` | `DROP TABLE admins_v3` |
 | 2 backfill | ya | `INSERT INTO admins_v3(id, email, google_sub, created_at, updated_at) SELECT id, lower(email), auth0_sub, created_at, updated_at FROM admins` — id dan email dipertahankan, `auth0_sub` lama dipindah ke `google_sub` | `COUNT(admins_v3)` = COUNT lama; sample: `SELECT COUNT(*) FROM admins_v3 WHERE google_sub IS NULL` = jumlah admin yang belum pernah login | idempoten / abaikan |
 | 3 contract | ya | `DROP TABLE admins`; `ALTER TABLE admins_v3 RENAME TO admins`; backup `.bak-3` sudah ada; `schema_migrations` versi 3 dicatat | `PRAGMA table_info(admins)` = 5 kolom (`id,email,google_sub,created_at,updated_at`); `schema_migrations` versi 3 = 1 | restore file `goga.db.bak-3` |
-| 4 seed allowlist | ya | Bila `GOGA_BOOTSTRAP_ADMIN` ter-set dan email belum ada di `admins`: insert row (`google_sub` NULL). Skip bila sudah ada — tidak pernah menimpa | restart ganda = row tunggal, `google_sub` tak berubah | hapus row seed (manual, runbook) |
+| 4 seed allowlist | ya | Bila `GOGA_BOOTSTRAP_ADMIN` ter-set dan email belum terdaftar di `admins`: insert row (`google_sub` NULL). Skip bila sudah ada — tidak pernah menimpa | restart ganda = row tunggal, `google_sub` tak berubah | hapus row seed (manual, runbook) |
 
 Rollback: restore file `.bak-3` (copy sebelum migrasi, WAL checkpoint dulu) lalu jalankan binary v2. `users`, `api_keys`, `providers`, `connections`, `request_log` tidak disentuh migrasi ini. Rehearsal tercatat di `scripts/data-check.sh` (bagian `v2 -> v3 migration rehearsal`: kolom password terhapus, `auth0_sub` terbawa ke `google_sub`, `NULL` dipertahankan) dan `internal/platform/platform_test.go` (`TestMigrateV2toV3`).
 
@@ -168,7 +168,7 @@ Deployment saat ini (beta) berisi data uji, bukan produksi. Strategi: migrasi ex
 | 1 expand | ya | Buat tabel `admins_v2` bentuk baru; salin `admins` lama (email + `auth0_sub`, `password_hash` NULL, `must_change_password=1`) | `SELECT COUNT(*) FROM admins_v2` = COUNT lama | drop `admins_v2` |
 | 2 drop `users.auth0_sub` | ya | SQLite tidak mendukung `DROP COLUMN` lama: buat `users_v2` tanpa kolom itu, `INSERT ... SELECT` semua kolom lain, ganti nama | `COUNT(users_v2)` = COUNT users; FK `api_keys`/`request_log` di-recreate dan menghitung sama | restore `.bak` file DB |
 | 3 contract | ya | Rename `admins_v2` → `admins`; drop tabel lama; backup `.bak-2` dibuat sebelum langkah apa pun | schema_migrations versi 2 tercatat | restore `.bak-2` |
-| 4 seed admin | ya | Bila `GOGA_BOOTSTRAP_ADMIN` ter-set dan email belum ada di `admins`: insert row (hash NULL, flag 1). Skip bila sudah ada — tidak pernah menimpa | restart ganda = row tunggal | hapus row seed (manual, runbook) |
+| 4 seed admin | ya | Bila `GOGA_BOOTSTRAP_ADMIN` ter-set dan email belum terdaftar di `admins`: insert row (hash NULL, flag 1). Skip bila sudah ada — tidak pernah menimpa | restart ganda = row tunggal | hapus row seed (manual, runbook) |
 
 Rollback: restore file `.bak-2` (copy startup, data.go mengikuti mekanisme yang sudah di-rehearse). Key apikey/revoke milik `api_keys` tidak tersentuh migrasi ini.
 
