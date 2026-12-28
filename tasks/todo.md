@@ -170,7 +170,7 @@ Checklist dari `plan.md §Routing v10`. Unit maju hanya bila proof command exit 
 - [x] A36 — Proxy/Registry: pruning bobot berdasarkan seluruh connection aktif, bukan subset hop (regresi A7 / temuan 2.2) (M, none)
 - [x] A37 — UI: sisa banner `InlineError` + wrapper empty-state/error card memakai komponen bersama (sisa temuan 4.2, 4.11) (M, none)
 - [x] A38 — Console: helper `parseIDOrFail` menggantikan 12 blok parseID + 422 berulang (sisa temuan 5.2) (S, none)
-- [ ] A39 — UI: pecah `DetailSheet` dari `Logs.tsx` agar ≤700 baris (sisa P5 / R9) (S, A37)
+- [x] A39 — UI: pecah `DetailSheet` dari `Logs.tsx` agar ≤700 baris (sisa P5 / R9) (S, A37)
 - [ ] A40 — Published language: hapus `openaiapi.Choice/Completion/Chunk` yang tidak dipakai produksi (temuan 6 / P1) (XS, none)
 - [ ] A41 — UI: hapus `TooltipProvider` dan dependency `@radix-ui/react-tooltip` (temuan 6 / P2) (S, A37)
 - [ ] A42 — Docs: perbaiki drift `ui-system.md` dan koreksi plan A33 (R5, R9) (S, A37, A39, A40, A41)

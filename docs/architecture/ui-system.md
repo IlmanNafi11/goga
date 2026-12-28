@@ -63,7 +63,7 @@ Defined once in `internal/console/ui/src/styles/globals.css` under `@theme` and 
 
 Shell-specific components: `src/layouts/AppShell.tsx` (sidebar 240px ≥1024px, 64px icon rail 768–1023px, 64px bottom nav <768px with 5 fixed destinations, theme menu Light/Dark/System, account menu with email from `GET /admin/api/me` + Sign out), `src/components/brand-mark.tsx`.
 
-Dialog components live beside their pages in `src/pages/dialogs/`: `ProviderDialog.tsx`, `KeyDialog.tsx`, `ModelDialog.tsx` (Providers), `RuleDialog.tsx` (Routing rules), `VirtualKeyDialog.tsx` and `SecretBlock.tsx` (Virtual keys). Shared page helpers: `components/ui/inline-error.tsx`, `lib/logs.ts` (`LogsPage`, `rowTokens`), `lib/probe.ts` (`probeReason`, `ruleProbeToastCopy`, `useProbe`), `lib/constants.ts` (`PAGE_SIZE = 10`).
+Dialog components live beside their pages in `src/pages/dialogs/`: `ProviderDialog.tsx`, `KeyDialog.tsx`, `ModelDialog.tsx` (Providers), `RuleDialog.tsx` (Routing rules), `VirtualKeyDialog.tsx` and `SecretBlock.tsx` (Virtual keys), `DetailSheet.tsx` (Logs request detail). Shared page helpers: `components/ui/inline-error.tsx`, `lib/logs.ts` (`LogsPage`, `rowTokens`), `lib/probe.ts` (`probeReason`, `ruleProbeToastCopy`, `useProbe`), `lib/constants.ts` (`PAGE_SIZE = 10`).
 
 ## Screen map
 

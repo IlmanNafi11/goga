@@ -134,12 +134,14 @@ done
 # Straye parity: the Logs screen carries the Straye Logs artboard labels
 # (recorded 2026-12-27 from get_jsx/get_computed_styles, ADR-11).
 LOGS_JSX="$ROOT/internal/console/ui/src/pages/Logs.tsx"
+LOGS_DETAIL_JSX="$ROOT/internal/console/ui/src/pages/dialogs/DetailSheet.tsx"
 [ -f "$LOGS_JSX" ] || { printf 'FAIL: missing %s\n' "$LOGS_JSX"; exit 1; }
+[ -f "$LOGS_DETAIL_JSX" ] || { printf 'FAIL: missing %s\n' "$LOGS_DETAIL_JSX"; exit 1; }
 for want in 'All statuses' 'Time range' 'Reset' 'No requests in this time range.' \
             'No requests yet.' 'Could not load logs.' 'Copy request id' 'Copied' \
             'Choose a start date on or before the end date.' 'Apply' 'Refresh' \
             'Request details' 'Close request detail' 'TTFT'; do
-  grep -q "$want" "$LOGS_JSX" && ok "Logs page has '$want'" || bad "Logs page missing '$want'"
+  grep -q "$want" "$LOGS_JSX" "$LOGS_DETAIL_JSX" && ok "Logs page has '$want'" || bad "Logs page missing '$want'"
 done
 
 exit "$fail"
