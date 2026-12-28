@@ -11,6 +11,7 @@ import { InlineError } from "@/components/ui/inline-error"
 import { PAGE_SIZE } from "@/lib/constants"
 import { Badge } from "@/components/ui/badge"
 import { Skeleton } from "@/components/ui/skeleton"
+import { GridTableHeader, TableCard } from "@/components/ui/table"
 import { Pagination } from "@/components/ui/pagination"
 import {
   AlertDialog,
@@ -168,7 +169,7 @@ export function VirtualKeys() {
           </Button>
         </div>
       ) : (
-        <div className="overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-card)]">
+        <TableCard>
           {/* Desktop table */}
           <div className="hidden md:block">
             <div
@@ -176,23 +177,18 @@ export function VirtualKeys() {
               aria-label="Virtual keys"
               className="flex flex-col"
             >
-              <div
-                role="row"
-                className={cn("grid h-10 items-center gap-x-3 bg-[var(--color-muted)] px-4", TABLE_GRID)}
-              >
-                {["Name", "Key", "Expires", "Scope", "Rate limits", "Created at"].map((h) => (
-                  <span
-                    key={h}
-                    role="columnheader"
-                    className="text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]"
-                  >
-                    {h}
-                  </span>
-                ))}
-                <span role="columnheader" className="text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]">
-                  <span className="sr-only">Actions</span>
-                </span>
-              </div>
+              <GridTableHeader
+                grid={TABLE_GRID}
+                columns={[
+                  { label: "Name" },
+                  { label: "Key" },
+                  { label: "Expires" },
+                  { label: "Scope" },
+                  { label: "Rate limits" },
+                  { label: "Created at" },
+                  { label: "Actions", srOnly: true },
+                ]}
+              />
               {keys.map((k) => {
                 const exp = formatExpiry(k.expires_at)
                 const scopeSummary = formatScopeSummary(k.scope)
@@ -366,7 +362,7 @@ export function VirtualKeys() {
               setPage(1)
             }}
           />
-        </div>
+        </TableCard>
       )}
 
       <VirtualKeyDialog

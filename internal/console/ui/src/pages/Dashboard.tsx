@@ -20,6 +20,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Pagination } from "@/components/ui/pagination"
 import { StatCard } from "@/components/ui/stat-card"
 import { EmptyState } from "@/components/ui/empty-state"
+import { GridTableHeader, TableCard } from "@/components/ui/table"
 import type { DashboardMetrics, LogRow, LogsSummary } from "@/lib/types"
 import { rowTokens, type LogsPage } from "@/lib/logs"
 import { PAGE_SIZE } from "@/lib/constants"
@@ -31,20 +32,20 @@ function LogTable({ rows }: { rows: LogRow[] }) {
   return (
     <div className="hidden md:block">
       <div role="table" aria-label="Recent requests">
-        <div role="row" className={cn("grid h-9 items-center gap-x-3 bg-[var(--color-muted)] px-4", TABLE_GRID)}>
-          {["Time", "Type", "Model", "Latency", "Tokens", "IP", "Virtual key", "Rule"].map((h, i) => (
-            <span
-              key={h}
-              role="columnheader"
-              className={cn(
-                "text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]",
-                (i === 3 || i === 4) && "text-right",
-              )}
-            >
-              {h}
-            </span>
-          ))}
-        </div>
+        <GridTableHeader
+          grid={TABLE_GRID}
+          height="h-9"
+          columns={[
+            { label: "Time" },
+            { label: "Type" },
+            { label: "Model" },
+            { label: "Latency", align: "right" },
+            { label: "Tokens", align: "right" },
+            { label: "IP" },
+            { label: "Virtual key" },
+            { label: "Rule" },
+          ]}
+        />
         {rows.map((r) => (
           <div
             key={r.request_id}
@@ -402,10 +403,7 @@ export function Dashboard() {
         />
       </section>
 
-      <section
-        aria-label="Recent requests"
-        className="overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-card)]"
-      >
+      <TableCard as="section" aria-label="Recent requests">
         <div className="flex items-center justify-between gap-3 px-4 pb-3 pt-4">
           <div className="flex min-w-0 flex-col gap-0.5">
             <h2 className="text-[17px] font-semibold leading-6">Recent requests</h2>
@@ -465,7 +463,7 @@ export function Dashboard() {
             </div>
           </>
         )}
-      </section>
+      </TableCard>
     </div>
   )
 }

@@ -23,6 +23,7 @@ import { Label } from "@/components/ui/label"
 import { Skeleton } from "@/components/ui/skeleton"
 import { StatusBadge } from "@/components/ui/status-badge"
 import { EmptyState } from "@/components/ui/empty-state"
+import { GridTableHeader, TableCard } from "@/components/ui/table"
 import {
   Dialog,
   DialogBody,
@@ -562,30 +563,22 @@ export function Logs() {
           />
         )
       ) : (
-        <div className="overflow-hidden rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-card)]">
+        <TableCard>
           {/* Desktop table */}
           <div className="hidden md:block">
             <div role="table" aria-label="Request log, newest first">
-              <div
-                role="row"
-                className={cn(
-                  "grid h-10 items-center gap-x-3 bg-[var(--color-muted)] px-4",
-                  TABLE_GRID,
-                )}
-              >
-                {["Time", "Type", "Model", "Latency", "Tokens", "IP", "Status"].map((h, i) => (
-                  <span
-                    key={h}
-                    role="columnheader"
-                    className={cn(
-                      "whitespace-nowrap text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]",
-                      (i === 3 || i === 4) && "text-right",
-                    )}
-                  >
-                    {h}
-                  </span>
-                ))}
-              </div>
+              <GridTableHeader
+                grid={TABLE_GRID}
+                columns={[
+                  { label: "Time", className: "whitespace-nowrap" },
+                  { label: "Type", className: "whitespace-nowrap" },
+                  { label: "Model", className: "whitespace-nowrap" },
+                  { label: "Latency", align: "right", className: "whitespace-nowrap" },
+                  { label: "Tokens", align: "right", className: "whitespace-nowrap" },
+                  { label: "IP", className: "whitespace-nowrap" },
+                  { label: "Status", className: "whitespace-nowrap" },
+                ]}
+              />
               {rows.map((r) => (
                 <div
                   key={r.request_id}
@@ -719,7 +712,7 @@ export function Logs() {
               cursors.current = [null]
             }}
           />
-        </div>
+        </TableCard>
       )}
 
       <DetailSheet row={detail} onClose={() => setDetail(null)} />

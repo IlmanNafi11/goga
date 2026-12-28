@@ -146,7 +146,7 @@ Checklist dari `plan.md §Routing v8`. Unit maju hanya bila proof command exit 0
 Checklist dari `plan.md §Routing v9` (audit-verify atas laporan audit codebase 2026-12-27). Unit maju hanya bila proof command exit 0; satu unit = satu commit.
 
 - [x] A23 — UI: markup `<table>` native memakai komponen bersama `table.tsx` (temuan 4.11 bagian 1) (M, none)
-- [ ] A24 — UI: header grid `role="table"` + wrapper `TableCard` bersama (temuan 4.11 bagian 2) (M, A23)
+- [x] A24 — UI: header grid `role="table"` + wrapper `TableCard` bersama (temuan 4.11 bagian 2) (M, A23)
 - [ ] A25 — UI: banner error RuleDialog memakai `InlineError` (sisa temuan 4.2) (XS, A24)
 - [ ] A26 — Registry: snapshot immutable tanpa salin per panggilan (sisa temuan 3.6) (M, none)
 - [ ] A27 — Platform/UsageLog: literal layout timestamp tersisa pakai `platform.FormatTS` (sisa temuan 4.7) (XS, none)

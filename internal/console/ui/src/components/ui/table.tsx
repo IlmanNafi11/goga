@@ -37,3 +37,42 @@ export function TH({ className, align = "left", ...props }: THProps) {
     />
   )
 }
+
+export type GridColumn = {
+  label: string
+  align?: "left" | "right"
+  className?: string
+  /** Render the label in a screen-reader-only span (e.g. "Actions"). */
+  srOnly?: boolean
+}
+
+type GridTableHeaderProps = {
+  columns: GridColumn[]
+  /** The `grid-cols-[...]` template for the row. */
+  grid: string
+  height?: string
+}
+
+/** Header row of a CSS-grid table (`role="table"`). */
+export function GridTableHeader({ columns, grid, height = "h-10" }: GridTableHeaderProps) {
+  return (
+    <div
+      role="row"
+      className={cn("grid items-center gap-x-3 bg-[var(--color-muted)] px-4", height, grid)}
+    >
+      {columns.map((col, i) => (
+        <span
+          key={`${col.label}-${i}`}
+          role="columnheader"
+          className={cn(
+            "text-[11px] font-semibold uppercase tracking-[0.04em] text-[var(--color-muted-foreground)]",
+            col.align === "right" && "text-right",
+            col.className,
+          )}
+        >
+          {col.srOnly ? <span className="sr-only">{col.label}</span> : col.label}
+        </span>
+      ))}
+    </div>
+  )
+}
