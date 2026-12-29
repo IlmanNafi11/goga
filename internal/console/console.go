@@ -120,8 +120,8 @@ func (k *Console) Handler() fiber.Handler {
 func (k *Console) renderSessionError(c fiber.Ctx, err error) error {
 	switch {
 	case errors.Is(err, ErrForbiddenAdmin):
-		return k.fail(c, 403, openaiapi.CodeForbiddenAdmin, "admin tidak berwenang")
+		return failCode(c, 403, openaiapi.CodeForbiddenAdmin, "admin tidak berwenang")
 	default:
-		return k.fail(c, 401, openaiapi.CodeUnauthorizedAdmin, "sesi admin tidak ada atau kedaluwarsa; login ulang")
+		return failCode(c, 401, openaiapi.CodeUnauthorizedAdmin, "sesi admin tidak ada atau kedaluwarsa; login ulang")
 	}
 }

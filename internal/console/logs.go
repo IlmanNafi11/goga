@@ -102,13 +102,13 @@ func (k *Console) handleLogsSummary(c fiber.Ctx) error {
 		if v := c.Query(p.name); v != "" {
 			ts, err := time.Parse(time.RFC3339, v)
 			if err != nil {
-				return k.fail(c, 422, openaiapi.CodeValidationFailed, p.name+" harus RFC3339")
+				return failCode(c, 422, openaiapi.CodeValidationFailed, p.name+" harus RFC3339")
 			}
 			*p.dst = ts
 		}
 	}
 	if from.After(to) {
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, "from tidak boleh setelah to")
+		return failCode(c, 422, openaiapi.CodeValidationFailed, "from tidak boleh setelah to")
 	}
 	n, err := k.deps.UsageLog.Count(c.Context(), from, to)
 	if err != nil {

@@ -23,6 +23,7 @@ import (
 	"goga/internal/proxy"
 	"goga/internal/registry"
 	"goga/internal/usagelog"
+	"goga/pkg/openaiapi"
 )
 
 func main() {
@@ -130,7 +131,8 @@ func run() error {
 				code = fe.Code
 			}
 			c.Status(code)
-			return c.SendString(`{"error":{"message":"internal","type":"server_error","code":"internal_error","param":null,"request_id":""}}`)
+			c.Set("Content-Type", "application/json")
+			return c.SendString(string(openaiapi.MarshalEnvelope(openaiapi.NewError("", openaiapi.CodeInternalError, "internal"))))
 		},
 	})
 

@@ -127,7 +127,7 @@ func (k *Console) handleVirtualKeys(c fiber.Ctx, rest string) error {
 func (k *Console) listVirtualKeys(c fiber.Ctx) error {
 	page, pageSize, msg := parsePageQuery(c)
 	if msg != "" {
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, msg)
+		return failCode(c, 422, openaiapi.CodeValidationFailed, msg)
 	}
 	keys, err := k.deps.Access.ListVirtualKeys(c.Context(), page, pageSize)
 	if err != nil {

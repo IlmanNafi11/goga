@@ -14,67 +14,86 @@ import (
 	"goga/pkg/openaiapi"
 )
 
-// fail writes the one error envelope with the code's HTTP status.
-func (k *Console) fail(c fiber.Ctx, status int, code openaiapi.Code, message string) error {
-	return failCode(c, status, code, message)
+// errMapping is one row of a boundary's error table: a sentinel error and the
+// envelope it renders as. Rows are checked in order, so more specific
+// sentinels come first. An empty Message means the sentinel-wrapped reason,
+// with its package prefix stripped.
+type errMapping struct {
+	Sentinel error
+	Status   int
+	Code     openaiapi.Code
+	Message  string
+}
+
+// errInternal is the envelope for anything no row matches. The error text is
+// never sent to the admin.
+var errInternal = &errMapping{Status: 500, Code: openaiapi.CodeInternalError, Message: "kesalahan internal"}
+
+// The three boundaries' tables. Adding a sentinel means adding a row here; the
+// mapper and cleanErrMessage both derive from these tables, so there is no
+// second list to keep in sync.
+var (
+	accessErrors = []errMapping{
+		{Sentinel: access.ErrUserNotFound, Status: 404, Code: openaiapi.CodeUserNotFound, Message: "user tidak ditemukan"},
+		{Sentinel: access.ErrNotFound, Status: 404, Code: openaiapi.CodeNotFound, Message: "resource tidak ditemukan"},
+		{Sentinel: access.ErrConflict, Status: 409, Code: openaiapi.CodeConflict},
+		{Sentinel: access.ErrValidation, Status: 422, Code: openaiapi.CodeValidationFailed},
+	}
+	registryErrors = []errMapping{
+		{Sentinel: registry.ErrRuleNotFound, Status: 404, Code: openaiapi.CodeNotFound, Message: "routing rule tidak ditemukan"},
+		{Sentinel: registry.ErrModelNotFound, Status: 404, Code: openaiapi.CodeNotFound, Message: "model tidak ditemukan"},
+		{Sentinel: registry.ErrNotFound, Status: 404, Code: openaiapi.CodeProviderNotFound, Message: "provider tidak ditemukan"},
+		{Sentinel: registry.ErrConflict, Status: 409, Code: openaiapi.CodeConflict},
+		{Sentinel: registry.ErrValidation, Status: 422, Code: openaiapi.CodeValidationFailed},
+	}
+	usageErrors = []errMapping{
+		{Sentinel: usagelog.ErrValidation, Status: 422, Code: openaiapi.CodeValidationFailed},
+	}
+	allErrorTables = [][]errMapping{accessErrors, registryErrors, usageErrors}
+)
+
+// mapError is the one mapper: it matches err against a boundary's table and
+// writes the envelope, falling back to 500 internal_error.
+func mapError(c fiber.Ctx, table []errMapping, err error) error {
+	for _, row := range table {
+		if !errors.Is(err, row.Sentinel) {
+			continue
+		}
+		msg := row.Message
+		if msg == "" {
+			msg = cleanErrMessage(err)
+		}
+		return failCode(c, row.Status, row.Code, msg)
+	}
+	return failCode(c, errInternal.Status, errInternal.Code, errInternal.Message)
 }
 
 // cleanErrMessage strips the internal sentinel prefix ("<pkg>: validation
 // failed: ") from a sentinel-wrapped error so the admin only sees the
-// user-facing reason. Codes and statuses are unaffected.
+// user-facing reason. The prefixes come from the tables' own sentinels.
 func cleanErrMessage(err error) string {
 	msg := err.Error()
-	for _, prefix := range []string{
-		"access: validation failed: ",
-		"access: conflict: ",
-		"registry: validation failed: ",
-		"registry: conflict: ",
-		"usagelog: validation failed: ",
-	} {
-		msg = strings.TrimPrefix(msg, prefix)
+	for _, table := range allErrorTables {
+		for _, row := range table {
+			msg = strings.TrimPrefix(msg, row.Sentinel.Error()+": ")
+		}
 	}
 	return msg
 }
 
 // failAccess maps the Access sentinels onto the contract codes.
 func (k *Console) failAccess(c fiber.Ctx, err error) error {
-	switch {
-	case errors.Is(err, access.ErrUserNotFound):
-		return k.fail(c, 404, openaiapi.CodeUserNotFound, "user tidak ditemukan")
-	case errors.Is(err, access.ErrNotFound):
-		return k.fail(c, 404, openaiapi.CodeNotFound, "resource tidak ditemukan")
-	case errors.Is(err, access.ErrConflict):
-		return k.fail(c, 409, openaiapi.CodeConflict, cleanErrMessage(err))
-	case errors.Is(err, access.ErrValidation):
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, cleanErrMessage(err))
-	default:
-		return k.fail(c, 500, openaiapi.CodeInternalError, "kesalahan internal")
-	}
+	return mapError(c, accessErrors, err)
 }
 
 // failRegistry maps the Registry sentinels onto the contract codes.
 func (k *Console) failRegistry(c fiber.Ctx, err error) error {
-	switch {
-	case errors.Is(err, registry.ErrRuleNotFound):
-		return k.fail(c, 404, openaiapi.CodeNotFound, "routing rule tidak ditemukan")
-	case errors.Is(err, registry.ErrModelNotFound):
-		return k.fail(c, 404, openaiapi.CodeNotFound, "model tidak ditemukan")
-	case errors.Is(err, registry.ErrNotFound):
-		return k.fail(c, 404, openaiapi.CodeProviderNotFound, "provider tidak ditemukan")
-	case errors.Is(err, registry.ErrConflict):
-		return k.fail(c, 409, openaiapi.CodeConflict, cleanErrMessage(err))
-	case errors.Is(err, registry.ErrValidation):
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, cleanErrMessage(err))
-	default:
-		return k.fail(c, 500, openaiapi.CodeInternalError, "kesalahan internal")
-	}
+	return mapError(c, registryErrors, err)
 }
 
+// failUsage maps the Usage Log sentinels onto the contract codes.
 func (k *Console) failUsage(c fiber.Ctx, err error) error {
-	if errors.Is(err, usagelog.ErrValidation) {
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, cleanErrMessage(err))
-	}
-	return k.fail(c, 500, openaiapi.CodeInternalError, "kesalahan internal")
+	return mapError(c, usageErrors, err)
 }
 
 // handleUsers: POST /users (create), GET /users (list), POST /users/{id}/apikeys (O5).
@@ -128,11 +147,11 @@ func (k *Console) handleIssueAPIKey(c fiber.Ctx, idStr string) error {
 		return err
 	}
 	if body.ExpiresAt == nil || *body.ExpiresAt == "" {
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, "expires_at wajib (tidak ada key permanen)")
+		return failCode(c, 422, openaiapi.CodeValidationFailed, "expires_at wajib (tidak ada key permanen)")
 	}
 	exp, err := time.Parse(time.RFC3339, *body.ExpiresAt)
 	if err != nil {
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, "expires_at harus RFC3339")
+		return failCode(c, 422, openaiapi.CodeValidationFailed, "expires_at harus RFC3339")
 	}
 	issued, err := k.deps.Access.IssueAPIKey(c.Context(), userID, exp)
 	if err != nil {
@@ -285,7 +304,7 @@ func (k *Console) handleRoutingRules(c fiber.Ctx, rest string) error {
 		case fiber.MethodGet:
 			page, pageSize, msg := parsePageQuery(c)
 			if msg != "" {
-				return k.fail(c, 422, openaiapi.CodeValidationFailed, msg)
+				return failCode(c, 422, openaiapi.CodeValidationFailed, msg)
 			}
 			out, err := k.deps.Registry.ListRules(c.Context(), page, pageSize)
 			if err != nil {
@@ -438,7 +457,7 @@ func (k *Console) handleLogs(c fiber.Ctx) error {
 		Cursor:      c.Query("cursor"),
 	}
 	if f.StatusGroup != "" && f.StatusGroup != "success" && f.StatusGroup != "error" {
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, "status_group harus success atau error")
+		return failCode(c, 422, openaiapi.CodeValidationFailed, "status_group harus success atau error")
 	}
 	parse := func(name string) (string, bool) { return c.Query(name), c.Query(name) != "" }
 	if v, ok := parse("user_id"); ok {
@@ -451,7 +470,7 @@ func (k *Console) handleLogs(c fiber.Ctx) error {
 	if v, ok := parse("status"); ok {
 		n, err := strconv.Atoi(v)
 		if err != nil {
-			return k.fail(c, 422, openaiapi.CodeValidationFailed, "status tidak valid")
+			return failCode(c, 422, openaiapi.CodeValidationFailed, "status tidak valid")
 		}
 		f.Status = n
 	}
@@ -459,7 +478,7 @@ func (k *Console) handleLogs(c fiber.Ctx) error {
 		n, err := strconv.Atoi(v)
 		// An explicit limit must be in range; 0 would otherwise mean "default".
 		if err != nil || n < 1 || n > 200 {
-			return k.fail(c, 422, openaiapi.CodeValidationFailed, "limit harus 1-200")
+			return failCode(c, 422, openaiapi.CodeValidationFailed, "limit harus 1-200")
 		}
 		f.Limit = n
 	}
@@ -470,7 +489,7 @@ func (k *Console) handleLogs(c fiber.Ctx) error {
 		if v, ok := parse(p.name); ok {
 			ts, err := time.Parse(time.RFC3339, v)
 			if err != nil {
-				return k.fail(c, 422, openaiapi.CodeValidationFailed, p.name+" harus RFC3339")
+				return failCode(c, 422, openaiapi.CodeValidationFailed, p.name+" harus RFC3339")
 			}
 			*p.dst = ts
 		}
@@ -491,7 +510,7 @@ func (k *Console) handleProviderModels(c fiber.Ctx, providerID int64, modelIDStr
 		case fiber.MethodGet:
 			page, pageSize, msg := parsePageQuery(c)
 			if msg != "" {
-				return k.fail(c, 422, openaiapi.CodeValidationFailed, msg)
+				return failCode(c, 422, openaiapi.CodeValidationFailed, msg)
 			}
 			out, err := k.deps.Registry.ListModels(c.Context(), providerID, page, pageSize)
 			if err != nil {
