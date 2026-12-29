@@ -269,41 +269,52 @@ func (s *Store) SaveProvider(ctx context.Context, id int64, name, baseURL string
 // connections keep their id (and secret when APIKey is empty), and new
 // connections get an id first then their sealed secret.
 func (s *Store) saveConnections(ctx context.Context, tx *platform.Tx, providerID int64, conns []ConnectionInput, ts string) error {
-	keep := map[int64]bool{}
-	for _, in := range conns {
-		if in.ID == 0 {
-			continue
-		}
-		var exists int
-		if err := tx.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM connections WHERE id = ? AND provider_id = ?`, in.ID, providerID).Scan(&exists); err != nil {
-			return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-		}
-		if exists == 0 {
-			return fmt.Errorf("%w: connection %d not under provider %d", ErrValidation, in.ID, providerID)
-		}
-		keep[in.ID] = true
-	}
+	// Batch (R12-7): one SELECT of the provider's existing ids, validated
+	// against the requested ids in Go, then one DELETE ... IN for the rest.
 	rows, err := tx.QueryContext(ctx,
 		`SELECT id FROM connections WHERE provider_id = ?`, providerID)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	var drop []int64
+	existing := make(map[int64]bool)
 	for rows.Next() {
 		var cid int64
 		if err := rows.Scan(&cid); err != nil {
 			rows.Close()
 			return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
+		existing[cid] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	rows.Close()
+	keep := make(map[int64]bool, len(conns))
+	for _, in := range conns {
+		if in.ID == 0 {
+			continue
+		}
+		if !existing[in.ID] {
+			return fmt.Errorf("%w: connection %d not under provider %d", ErrValidation, in.ID, providerID)
+		}
+		keep[in.ID] = true
+	}
+	var drop []int64
+	for cid := range existing {
 		if !keep[cid] {
 			drop = append(drop, cid)
 		}
 	}
-	rows.Close()
-	for _, cid := range drop {
+	if len(drop) > 0 {
+		placeholders := make([]string, len(drop))
+		args := make([]any, len(drop))
+		for i, cid := range drop {
+			placeholders[i] = "?"
+			args[i] = cid
+		}
 		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM connections WHERE id = ?`, cid); err != nil {
+			`DELETE FROM connections WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...); err != nil {
 			return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 	}
