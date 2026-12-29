@@ -88,6 +88,9 @@ done
 # R11-7: Refresh models must be wired, not a disabled placeholder.
 grep -q 'onClick={refreshModels}' "$ROOT_SECTION_MODELS_JSX" && ok 'Refresh models has a handler' || bad 'Refresh models has no handler'
 grep -q '/models/refresh' "$ROOT_JSX" "$ROOT_SECTION_MODELS_JSX" && ok 'Refresh models calls O34' || bad 'Refresh models does not call O34'
+# O34 contract: the UI aborts a hung refresh after 30 s.
+grep -q 'refreshRequest<ModelRefreshResult>' "$ROOT_JSX" && ok 'Refresh models uses the 30s abort wrapper' || bad 'Refresh models has no 30s abort'
+grep -q 'REFRESH_TIMEOUT_MS = 30_000' "$ROOT/internal/console/ui/src/lib/timeout.ts" && ok 'Refresh timeout is 30s' || bad 'Refresh timeout constant missing'
 for want in 'Fetching…' 'Models already up to date.' 'Could not fetch models from the provider.' 'The provider returned no models. Add one manually.'; do
   grep -q "$want" "$ROOT_JSX" "$ROOT_SECTION_MODELS_JSX" && ok "Refresh copy has '$want'" || bad "Refresh copy missing '$want'"
 done

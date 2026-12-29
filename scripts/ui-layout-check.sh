@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ui-layout-check: browser measurement of the admin console shell layout.
-# Source of truth: tasks/plan.md Routing v11 (I1/I2/I4). Not part of make
-# verify: bun and a system Chromium are prerequisites, checked explicitly.
+# Source of truth: tasks/plan.md Routing v11 (I1/I2/I4). verify.sh runs this
+# gate when bun, playwright-core and Chromium are present, and reports an
+# explicit SKIP otherwise.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CHECK="$ROOT/internal/console/ui/scripts/layout-check.mjs"

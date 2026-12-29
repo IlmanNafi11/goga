@@ -8,6 +8,7 @@ import {
 } from "lucide-react"
 import { toast } from "sonner"
 import { api, ApiError } from "@/lib/api"
+import { refreshFailureReason, refreshRequest } from "@/lib/timeout"
 import type { ProviderView, ConnectionView, ModelView, ModelsPage, ProbeResult, ModelRefreshResult } from "@/lib/types"
 import { formatProbeLatency } from "@/lib/format"
 import { probeReason, useProbe } from "@/lib/probe"
@@ -141,9 +142,15 @@ export function Providers() {
     setRefreshing(true)
     setRefreshError("")
     try {
-      const res = await api<ModelRefreshResult>(`/providers/${selectedId}/models/refresh`, {
-        method: "POST",
-      })
+      const outcome = await refreshRequest<ModelRefreshResult>(
+        `/providers/${selectedId}/models/refresh`,
+        { method: "POST" },
+      )
+      if (!outcome.ok) {
+        setRefreshError(refreshFailureReason(outcome.error))
+        return
+      }
+      const res = outcome.value
       if (!res.ok) {
         setRefreshError(res.message || "The provider refused the request")
         return
@@ -161,8 +168,6 @@ export function Providers() {
       }
       setModelsPage(1)
       await loadModels(selectedId, 1)
-    } catch {
-      setRefreshError("The request failed")
     } finally {
       setRefreshing(false)
     }

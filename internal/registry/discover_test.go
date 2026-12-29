@@ -289,3 +289,33 @@ func TestDiscoverModelsKeepsReferencesToRemovedModel(t *testing.T) {
 		t.Fatalf("cascade removed references: rules=%d grants=%d", rules, grants)
 	}
 }
+
+// Review PR #9: a caller context expiring immediately after tx.Commit() must
+// not turn an already committed sync into an error.
+func TestDiscoverModelsCallerCancelAfterCommit(t *testing.T) {
+	base, _ := stubModels(t, []string{"gpt-4o", "new-a"}, 200)
+	s := discoverProvider(t, base)
+	pid := providerID(t, s)
+	addModelDirect(t, s, pid, "gpt-4o", nil, nil)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	previous := discoverAfterCommit
+	discoverAfterCommit = cancel
+	t.Cleanup(func() { discoverAfterCommit = previous })
+
+	res, err := s.DiscoverModels(ctx, pid)
+	if err != nil {
+		t.Fatalf("DiscoverModels after caller cancel: %v", err)
+	}
+	if !res.OK || res.Added != 1 || res.Total != 2 {
+		t.Fatalf("result = %+v", res)
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM provider_models WHERE provider_id = ?`, pid).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("committed rows = %d, want 2", n)
+	}
+}
