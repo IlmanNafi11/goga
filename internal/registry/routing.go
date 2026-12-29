@@ -518,6 +518,23 @@ func (s *Store) DeleteRule(ctx context.Context, id int64) error {
 // plus the shared cache generation (any provider, model or rule write bumps
 // it). It never returns an error: on reload failure it keeps the last valid
 // snapshot and records the error.
+// RuleIdentifiers resolves a batch of rule ids to identifiers from the
+// in-memory routing snapshot in one pass (R12-9). Unknown ids are omitted.
+func (s *Store) RuleIdentifiers(ids []int64) map[int64]string {
+	rules, _ := s.RoutingSnapshot()
+	out := make(map[int64]string, len(ids))
+	want := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	for _, rule := range rules {
+		if want[rule.ID] {
+			out[rule.ID] = rule.Identifier
+		}
+	}
+	return out
+}
+
 func (s *Store) RoutingSnapshot() ([]RoutingRule, uint64) {
 	s.mu.RLock()
 	fresh, gen, snap := !s.routingDirty, s.generation, s.routingSnapshot

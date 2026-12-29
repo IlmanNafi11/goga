@@ -32,33 +32,35 @@ func (k *Console) newLogNameResolver(ctx context.Context, rows []usagelog.LogRow
 		rules:     make(map[int64]string),
 		keys:      make(map[int64]string),
 	}
-	needProvider := false
-	needRule := false
+	needProvider := make(map[int64]struct{})
+	needRule := make(map[int64]struct{})
 	needKey := make(map[int64]struct{})
 	for _, row := range rows {
 		if row.ProviderID != nil && *row.ProviderID != 0 {
-			needProvider = true
+			needProvider[*row.ProviderID] = struct{}{}
 		}
 		if row.RoutingRuleID != nil && *row.RoutingRuleID != 0 {
-			needRule = true
+			needRule[*row.RoutingRuleID] = struct{}{}
 		}
 		if row.APIKeyID != 0 {
 			needKey[row.APIKeyID] = struct{}{}
 		}
 	}
-	if needProvider {
-		if providers, err := k.deps.Registry.ListProviders(ctx); err == nil {
-			for _, p := range providers {
-				r.providers[p.ID] = p.Name
-			}
+	if len(needProvider) > 0 {
+		ids := make([]int64, 0, len(needProvider))
+		for id := range needProvider {
+			ids = append(ids, id)
+		}
+		if names, err := k.deps.Registry.ProviderNames(ctx, ids); err == nil {
+			r.providers = names
 		}
 	}
-	if needRule {
-		if rules, _ := k.deps.Registry.RoutingSnapshot(); rules != nil {
-			for _, rule := range rules {
-				r.rules[rule.ID] = rule.Identifier
-			}
+	if len(needRule) > 0 {
+		ids := make([]int64, 0, len(needRule))
+		for id := range needRule {
+			ids = append(ids, id)
 		}
+		r.rules = k.deps.Registry.RuleIdentifiers(ids)
 	}
 	if len(needKey) > 0 {
 		ids := make([]int64, 0, len(needKey))

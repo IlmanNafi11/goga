@@ -448,6 +448,44 @@ func (s *Store) GetProvider(ctx context.Context, id int64) (ProviderView, error)
 
 // ListProviders returns all providers (console) in two queries: the providers
 // themselves, then every connection grouped by provider.
+// ProviderNames resolves a batch of provider ids to display names in one
+// query (R12-9). Unknown ids are omitted.
+func (s *Store) ProviderNames(ctx context.Context, ids []int64) (map[int64]string, error) {
+	out := make(map[int64]string, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	placeholders := make([]string, 0, len(ids))
+	args := make([]any, 0, len(ids))
+	for _, id := range ids {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		placeholders = append(placeholders, "?")
+		args = append(args, id)
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, name FROM providers WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		out[id] = name
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return out, nil
+}
+
 func (s *Store) ListProviders(ctx context.Context) ([]ProviderView, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, name, base_url, enabled FROM providers ORDER BY id`)
