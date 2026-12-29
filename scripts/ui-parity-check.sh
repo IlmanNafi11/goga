@@ -113,11 +113,13 @@ VIRTUAL_DIALOG_JSX="$ROOT/internal/console/ui/src/pages/dialogs/VirtualKeyDialog
 VIRTUAL_SECRET_JSX="$ROOT/internal/console/ui/src/pages/dialogs/SecretBlock.tsx"
 VIRTUAL_RATE_JSX="$ROOT/internal/console/ui/src/components/ui/rate-limit-row.tsx"
 VIRTUAL_FORMAT_TS="$ROOT/internal/console/ui/src/lib/format.ts"
+VIRTUAL_RESET_TS="$ROOT/internal/console/ui/src/lib/resetPeriods.ts"
 [ -f "$VIRTUAL_JSX" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_JSX"; exit 1; }
 [ -f "$VIRTUAL_DIALOG_JSX" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_DIALOG_JSX"; exit 1; }
 [ -f "$VIRTUAL_SECRET_JSX" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_SECRET_JSX"; exit 1; }
 [ -f "$VIRTUAL_RATE_JSX" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_RATE_JSX"; exit 1; }
 [ -f "$VIRTUAL_FORMAT_TS" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_FORMAT_TS"; exit 1; }
+[ -f "$VIRTUAL_RESET_TS" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_RESET_TS"; exit 1; }
 for want in 'Create virtual key' 'Virtual key created' \
             'Store this key now. It will not be shown again.' \
             'Maximum tokens' 'Maximum requests' 'Maximum IPs' 'Allowed IPs'; do
@@ -126,8 +128,10 @@ done
 for want in 'Reset period'; do
   grep -q "$want" "$VIRTUAL_RATE_JSX" && ok "RateLimitRow has '$want'" || bad "RateLimitRow missing '$want'"
 done
+# RESET_PERIODS lives in resetPeriods.ts (generated from pkg/periods, R12-11);
+# format.ts only re-exports it. Grep the generated file, not the re-export.
 for want in 'Every 5 minutes' 'Every 6 hours'; do
-  grep -q "$want" "$VIRTUAL_FORMAT_TS" && ok "RESET_PERIODS has '$want'" || bad "RESET_PERIODS missing '$want'"
+  grep -q "$want" "$VIRTUAL_RESET_TS" && ok "RESET_PERIODS has '$want'" || bad "RESET_PERIODS missing '$want'"
 done
 
 # Straye parity: the Dashboard screen carries the Straye Dashboard artboard

@@ -7,8 +7,11 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+
+	"goga/internal/platform"
 )
 
 // RuleProbeHop is one hop's outcome inside an O24 response.
@@ -59,25 +62,14 @@ func (s *Store) ProbeRule(ctx context.Context, ruleID int64) (RuleProbeResult, e
 	hops = append(hops, view.Fallbacks...)
 
 	// Preload provider names, registered models, connections and the live
-	// set once (R12-6); hops still probe sequentially in order, and a
-	// provider/model error on an early hop keeps short-circuiting the loop.
-	providers, err := s.probeProviderNames(ctx, hops)
-	if err != nil {
-		return RuleProbeResult{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	// set once (R12-6); hops still probe sequentially in order. A preload
+	// failure must not abort the whole request: fall back to per-hop
+	// lookups (the pre-R12-6 probeHop) so each hop still reports its own
+	// outcome instead of a whole-request ErrStoreUnavailable.
+	state, preloadErr := s.preloadProbeState(ctx, hops)
+	if preloadErr != nil {
+		return s.probeRulePerHop(ctx, view, hops)
 	}
-	registered, err := s.registeredModelPairs(ctx, probeModelPairs(hops))
-	if err != nil {
-		return RuleProbeResult{}, err
-	}
-	connsByProvider, err := s.probeConnectionsByProvider(ctx, hops)
-	if err != nil {
-		return RuleProbeResult{}, err
-	}
-	live, err := s.probeLiveConnections(ctx)
-	if err != nil {
-		return RuleProbeResult{}, err
-	}
-	state := probeHopState{providers: providers, registered: registered, conns: connsByProvider, live: live}
 
 	out := RuleProbeResult{
 		RuleID:     view.ID,
@@ -90,6 +82,60 @@ func (s *Store) ProbeRule(ctx context.Context, ruleID int64) (RuleProbeResult, e
 			role = "target"
 		}
 		res := s.probeHopWithState(ctx, i, role, hop, state)
+		out.Hops = append(out.Hops, res)
+		if res.OK {
+			out.OK = true
+			out.Answered = &RuleProbeAnswered{
+				Hop:          res.Hop,
+				Role:         res.Role,
+				ProviderID:   res.ProviderID,
+				ProviderName: res.ProviderName,
+				Model:        res.Model,
+			}
+			break
+		}
+	}
+	return out, nil
+}
+
+// preloadProbeState loads provider names, registered models, connections
+// and the live set in one batch per category (R12-6). Any failure returns
+// an error so ProbeRule falls back to per-hop lookups instead of aborting.
+func (s *Store) preloadProbeState(ctx context.Context, hops []RoutingHopView) (probeHopState, error) {
+	providers, err := s.probeProviderNames(ctx, hops)
+	if err != nil {
+		return probeHopState{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	registered, err := s.registeredModelPairs(ctx, probeModelPairs(hops))
+	if err != nil {
+		return probeHopState{}, err
+	}
+	conns, err := s.probeConnectionsByProvider(ctx, hops)
+	if err != nil {
+		return probeHopState{}, err
+	}
+	live, err := s.probeLiveConnections(ctx)
+	if err != nil {
+		return probeHopState{}, err
+	}
+	return probeHopState{providers: providers, registered: registered, conns: conns, live: live}, nil
+}
+
+// probeRulePerHop is the pre-R12-6 path, used only when the preload fails:
+// each hop does its own lookups and reports DB failures as per-hop
+// provider_unavailable outcomes, never as a whole-request error.
+func (s *Store) probeRulePerHop(ctx context.Context, view RoutingRuleView, hops []RoutingHopView) (RuleProbeResult, error) {
+	out := RuleProbeResult{
+		RuleID:     view.ID,
+		Identifier: view.Identifier,
+		Hops:       make([]RuleProbeHop, 0, len(hops)),
+	}
+	for i, hop := range hops {
+		role := "fallback"
+		if i == 0 {
+			role = "target"
+		}
+		res := s.probeHop(ctx, i, role, hop)
 		out.Hops = append(out.Hops, res)
 		if res.OK {
 			out.OK = true
@@ -213,6 +259,69 @@ func (s *Store) probeConnectionsByProvider(ctx context.Context, hops []RoutingHo
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	return out, nil
+}
+
+// probeHop probes one hop with its own lookups (pre-R12-6 behaviour).
+// A missing provider, an unregistered model, or a DB failure is a failed
+// hop with http_status 0 and no upstream call; DB failures report
+// provider_unavailable, never a whole-request error.
+func (s *Store) probeHop(ctx context.Context, index int, role string, hop RoutingHopView) RuleProbeHop {
+	base := RuleProbeHop{
+		Hop: index, Role: role,
+		ProviderID: hop.ProviderID, ProviderName: hop.ProviderName, Model: hop.Model,
+	}
+	var providerName string
+	err := s.db.QueryRowContext(ctx, `SELECT name FROM providers WHERE id = ?`, hop.ProviderID).Scan(&providerName)
+	if errors.Is(err, platform.ErrNoRows) {
+		base.ErrorCode = "provider_not_found"
+		base.Message = "Provider not found."
+		return base
+	}
+	if err != nil {
+		base.ErrorCode = "provider_unavailable"
+		base.Message = "Could not read provider."
+		return base
+	}
+	base.ProviderName = providerName
+
+	ok, err := s.modelRegistered(ctx, hop.ProviderID, hop.Model)
+	if err != nil {
+		base.ErrorCode = "provider_unavailable"
+		base.Message = "Could not read model."
+		return base
+	}
+	if !ok {
+		base.ErrorCode = "not_found"
+		base.Message = "Model not found at this provider."
+		return base
+	}
+
+	conns, err := s.probeConnections(ctx, hop.ProviderID)
+	if err != nil {
+		base.ErrorCode = "provider_unavailable"
+		base.Message = "Could not read connections."
+		return base
+	}
+	if len(conns) == 0 {
+		base.ErrorCode = "no_provider_configured"
+		base.Message = "No enabled connection on this provider."
+		return base
+	}
+	live, err := s.probeLiveConnections(ctx)
+	if err != nil {
+		base.ErrorCode = "provider_unavailable"
+		base.Message = "Could not read connections."
+		return base
+	}
+	picked := s.pickWeighted(conns, live)
+	pr := s.probeOnce(ctx, hop.Model, picked)
+	base.OK = pr.OK
+	base.TTFTMS = pr.TTFTMS
+	base.LatencyMS = pr.LatencyMS
+	base.HTTPStatus = pr.HTTPStatus
+	base.ErrorCode = pr.ErrorCode
+	base.Message = pr.Message
+	return base
 }
 
 // probeHopWithState runs one hop against the preloaded state. Errors

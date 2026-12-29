@@ -1566,8 +1566,8 @@ Urutan sengaja: unit termurah dan paling aman dulu (p95, envelope, weighted), he
 
 ### R12-6: Preload `probeHop` (#11)
 
-- Does: sebelum loop di `internal/registry/routing_probe.go:67-145`, preload provider/model/connections/live dengan `IN (...)` (satu query per kategori); `probeHop` membaca dari map preload, bukan query per hop. Probe upstream tetap berurutan dan berhenti di 200 pertama (kontrak O24 — tidak ada paralelisasi fetch).
-- Done when: test probe routing (`TestRoutingRuleProbe*` atau setara) hijau; urutan hop dan hasil `RuleProbeHop` identik; tidak ada `probeConnections`/`probeLiveConnections` di dalam loop.
+- Does: sebelum loop di `internal/registry/routing_probe.go:67-145`, preload provider/model/connections/live dengan `IN (...)` (satu query per kategori); `probeHopWithState` membaca dari map preload, bukan query per hop. Probe upstream tetap berurutan dan berhenti di 200 pertama (kontrak O24 — tidak ada paralelisasi fetch). Kegagalan preload tidak mengabort request: `ProbeRule` jatuh kembali ke `probeHop` per-hop (seperti sebelum R12-6), sehingga kegagalan DB dilaporkan per-hop (`provider_unavailable`), bukan `ErrStoreUnavailable` whole-request.
+- Done when: test probe routing (`TestRoutingRuleProbe*` atau setara) hijau; urutan hop dan hasil `RuleProbeHop` identik; tidak ada `probeConnections`/`probeLiveConnections` di dalam loop preload; `TestProbeRulePreloadFailureFallsBackPerHop` mengunci semantik per-hop saat preload gagal.
 - Proof: `go test ./internal/registry/ -run 'Test.*Probe' -count=1 && ./scripts/verify.sh`
 - Touches: `internal/registry/routing_probe.go`, `internal/registry/routing_probe_test.go` (atau file test yang ada)
 - Depends on: R12-5. Size: M.
@@ -1611,7 +1611,7 @@ Urutan sengaja: unit termurah dan paling aman dulu (p95, envelope, weighted), he
   2. `windowWhere(from, to time.Time, toInclusive bool) (string, []any, error)` di `internal/usagelog` menggantikan `from is after to` di tiga tempat (`:356,474,521`) dan predicate `<=` vs `<` (verifikasi: `SummaryWindow` `>= from`/`< to`; `Count` dan `List` keyset tetap apa adanya bila predicate berbeda).
   3. `hasColumn`/`addColumnsIfMissing` di `internal/platform/platform.go` menggantikan loop migrasi duplikat (`:384-397`, `:480-499`, single check `:284-290,324-333,422-431`).
   4. `platform.OpenTestDB(t)` menggantikan fixture duplikat di 4 package / 6 call site; builder request HTTP tes bersama untuk `proxy_test.go` dan `virtual_keys_test.go` (`fiberTestConfig` sudah satu — satukan `do`/`newRequest` bila duplikat masih ada).
-- Done when: semua test yang ada hijau; `grep -rn 'filepath.Join(t.TempDir(), "goga.db")' internal/*/*_test.go` tidak lagi mengembalikan call site (selain definisi `OpenTestDB`); pesan error paging/window identik.
+- Done when: semua test yang ada hijau; `grep -rn 'filepath.Join(t.TempDir(), "goga.db")' internal/*/*_test.go` hanya mengembalikan definisi fixture (`OpenTestDB` di `platform.go` dan `tempDBPath` di `platform_test.go` — package platform sendiri tidak bisa memakai `OpenTestDB` karena fixture itu dibangun di atas `Open`); pesan error paging/window identik.
 - Proof: `go test ./... -count=1 && ./scripts/verify.sh`
 - Touches: `pkg/paging/`, `internal/usagelog/usagelog.go`, `internal/platform/platform.go`, `internal/registry/models.go`, `internal/registry/routing.go`, `internal/access/virtual_keys.go`, `internal/console/helpers.go`, test fixtures
 - Depends on: CP-R12-2. Size: L.
@@ -1636,7 +1636,7 @@ Urutan sengaja: unit termurah dan paling aman dulu (p95, envelope, weighted), he
 
 - Does: (1) Audit ulang dead code ringan: `go vet ./...` + `grep -row` referensi eksak untuk deklarasi non-test, dan `codebase-memory` `search_graph(max_degree=0, exclude_entry_points=true)` + `check_index_coverage` bila MCP terhubung; catat hasilnya di komentar #13 dan tutup sebagai "no defect found" (P6). (2) Sinkronkan `docs/architecture/building-blocks.md` (helper baru: `pkg/weighted`, `pkg/paging`, `pkg/periods`, `platform.OpenTestDB`), `docs/architecture/fitness.md` (gate `source-truth-check`), dan `docs/architecture/data.md` (sumber tunggal reset period + batching discovery) bila ada klaim yang berubah. (3) Centang seluruh `tasks/todo.md` v12 dan tutup issue #10, #11, #12, #14, #15 di GitHub (hanya setelah CP-R12-4 hijau).
 - Done when: audit ulang tercatat; docs tidak lagi menyebut pola lama; semua issue #10–#15 tertutup dengan referensi commit.
-- Proof: `go vet ./... && grep -rn 'pickWeighted\|mustJSON' internal/ pkg/ | wc -l` (nol duplikat) && `make verify && ./scripts/verify.sh`
+- Proof: `go vet ./... && grep -rn 'pickWeighted\|mustJSON' internal/ pkg/ | wc -l` (16: satu wrapper `pickWeighted` di `registry/probe.go` di atas `pkg/weighted`, dipakai 3 pemanggil; satu `mustJSON` di `proxy/handler.go` untuk payload non-envelope — bukan duplikat, lihat R12-3/R12-2) && `make verify && ./scripts/verify.sh`
 - Touches: `docs/architecture/building-blocks.md`, `docs/architecture/fitness.md`, `docs/architecture/data.md`, `tasks/todo.md`
 - Depends on: R12-12. Size: S.
 

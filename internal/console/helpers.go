@@ -12,27 +12,35 @@ import (
 
 	"goga/internal/registry"
 	"goga/pkg/openaiapi"
+	"goga/pkg/paging"
 )
 
-// parsePageQuery reads page and page_size with defaults 1 and 10. An invalid
-// page yields page=0 and an error message; an invalid page_size yields
-// size=0 and an error message. The handler maps a non-empty message to 422
-// validation_failed.
+// parsePageQuery reads page and page_size with defaults 1 and 10, validated
+// by pkg/paging (R12-10). An invalid page yields page=0 and an error message;
+// an invalid page_size yields size=0 and an error message. The handler maps a
+// non-empty message to 422 validation_failed. Messages are kept in Indonesian
+// for the console UI; paging.Normalize's English errors are translated here.
 func parsePageQuery(c fiber.Ctx) (page, pageSize int, msg string) {
 	page, pageSize = 1, 10
 	if raw := c.Query("page"); raw != "" {
 		n, err := strconv.Atoi(raw)
-		if err != nil || n < 1 {
+		if err != nil {
 			return 0, 0, "page harus >= 1"
 		}
 		page = n
 	}
 	if raw := c.Query("page_size"); raw != "" {
 		n, err := strconv.Atoi(raw)
-		if err != nil || n < 1 || n > 100 {
+		if err != nil {
 			return 0, 0, "page_size harus 1-100"
 		}
 		pageSize = n
+	}
+	if _, _, err := paging.Normalize(page, pageSize, 100); err != nil {
+		if page < 1 {
+			return 0, 0, "page harus >= 1"
+		}
+		return 0, 0, "page_size harus 1-100"
 	}
 	return page, pageSize, ""
 }

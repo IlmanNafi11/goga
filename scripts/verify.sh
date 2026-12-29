@@ -34,6 +34,14 @@ stage lint "data-check.sh"
 ./scripts/data-check.sh || failed lint
 stage lint "source-truth-check.sh"
 ./scripts/source-truth-check.sh || failed lint
+stage lint "ui-parity-check.sh"
+# Needs the design tokens.json outside this repo; skip visibly when absent
+# (same precondition pattern as ui-layout below), never silently pass.
+if [ -f /data/home/projects/design/goga/docs/design/tokens.json ]; then
+  ./scripts/ui-parity-check.sh || failed lint
+else
+  printf 'SKIP ui-parity: design tokens.json unavailable\n'
+fi
 
 # 4. UI unit + browser layout gates. Preconditions are visible: when bun or
 # Chromium is absent the stage reports SKIP instead of silently passing.

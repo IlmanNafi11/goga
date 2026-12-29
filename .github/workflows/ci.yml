@@ -18,3 +18,11 @@ jobs:
         run: ./scripts/contract-check.sh
       - name: Schema constraints, purge, rollback rehearsal (D1-D3)
         run: ./scripts/data-check.sh
+      - name: RESET_PERIODS labels (ui-parity subset, CI-safe)
+        # Full ui-parity-check.sh needs design tokens.json outside this repo;
+        # this guards the R12-11 regression (labels moved to resetPeriods.ts)
+        # without it. The full check runs in scripts/verify.sh when present.
+        run: |
+          grep -q 'Every 5 minutes' internal/console/ui/src/lib/resetPeriods.ts
+          grep -q 'Every 6 hours' internal/console/ui/src/lib/resetPeriods.ts
+          grep -q 'from "@/lib/resetPeriods"' internal/console/ui/src/lib/format.ts
