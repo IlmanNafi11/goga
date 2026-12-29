@@ -200,7 +200,7 @@ Checklist dari `plan.md §Routing v11`. Unit maju hanya bila proof command exit 
 
 ## v12 — Penutupan seluruh issue terbuka code review 2026-12-29 (#10, #11, #12, #13, #14, #15) (2026-12-29) ([plan.md §Routing v12](plan.md))
 
-- [ ] R12-0 — Baseline + test karakterisasi guardrail (envelope fallback, urutan error hop, p95) (S, none)
+^- [x] R12-0 — Baseline + test karakterisasi guardrail (envelope fallback, urutan error hop, p95) (S, none)
 - [ ] R12-1 — Lewati p95 untuk window sebelumnya (#11) (S, R12-0)
 - [ ] R12-2 — `openaiapi.MarshalEnvelope` + satukan fallback envelope (#10) (S, R12-0)
 - [ ] R12-3 — Helper weighted round-robin bersama `pkg/weighted` (#10) (M, R12-0)

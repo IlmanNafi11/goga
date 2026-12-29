@@ -22,6 +22,7 @@ import (
 	"goga/internal/platform"
 	"goga/internal/registry"
 	"goga/internal/usagelog"
+	"goga/pkg/openaiapi"
 )
 
 // --- fakes: only what cannot run here (upstream provider) ----------------
@@ -695,5 +696,16 @@ func TestFailoverWeightsKeptAcrossHopSubsets(t *testing.T) {
 	}
 	if hits[0] != 100 || hits[1] != 200 {
 		t.Fatalf("hits = %d/%d, want 100/200 (weight 10:20)", hits[0], hits[1])
+	}
+}
+
+// R12-0 characterization: mustJSON marshals envelopes exactly as the
+// internal_error fallback literal in handler.go (empty request id); R12-2
+// moves both behind openaiapi.MarshalEnvelope without changing bytes.
+func TestMustJSONEnvelopeBytes(t *testing.T) {
+	got := mustJSON(openaiapi.NewError("", openaiapi.CodeInternalError, "internal"))
+	want := `{"error":{"message":"internal","type":"server_error","code":"internal_error","param":null,"request_id":""}}`
+	if string(got) != want {
+		t.Fatalf("mustJSON envelope = %s, want %s", got, want)
 	}
 }

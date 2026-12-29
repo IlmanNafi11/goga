@@ -161,6 +161,46 @@ func lenHops(t *testing.T, s *Store, ruleID int64) int {
 	return n
 }
 
+// R12-0 characterization: hop validation errors surface in declaration
+// order — target before fallbacks, and fallbacks in slice order — even when
+// several hops are invalid. R12-5 batches the lookups but must keep this order.
+func TestRoutingRuleValidationTargetBeforeFallbacks(t *testing.T) {
+	s, p1, p2, ctxFn := newRoutingStore(t)
+	ctx := ctxFn()
+
+	bothBad := RoutingRuleInput{
+		Identifier: "order-both-bad",
+		Target:     RoutingHopInput{ProviderID: 99999, Model: "gpt-4o"},
+		Fallbacks:  []RoutingHopInput{{ProviderID: 88888, Model: "gpt-4o"}},
+	}
+	if _, err := s.CreateRule(ctx, bothBad); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("both bad providers = %v, want ErrNotFound (target checked first)", err)
+	}
+
+	// Target model missing (422) must win over a fallback provider missing (404).
+	targetModelBad := RoutingRuleInput{
+		Identifier: "order-target-model",
+		Target:     RoutingHopInput{ProviderID: p1.ID, Model: "no-such-model"},
+		Fallbacks:  []RoutingHopInput{{ProviderID: 99999, Model: "gpt-4o"}},
+	}
+	if _, err := s.CreateRule(ctx, targetModelBad); !errors.Is(err, ErrValidation) {
+		t.Fatalf("target model bad + fallback provider bad = %v, want ErrValidation", err)
+	}
+
+	// First fallback error wins over the second.
+	twoBadFb := RoutingRuleInput{
+		Identifier: "order-two-fallbacks",
+		Target:     RoutingHopInput{ProviderID: p1.ID, Model: "gpt-4o"},
+		Fallbacks: []RoutingHopInput{
+			{ProviderID: p2.ID, Model: "no-such-model"},
+			{ProviderID: 99999, Model: "gpt-4o"},
+		},
+	}
+	if _, err := s.CreateRule(ctx, twoBadFb); !errors.Is(err, ErrValidation) {
+		t.Fatalf("two bad fallbacks = %v, want ErrValidation (first fallback first)", err)
+	}
+}
+
 // Validation: identifier format, uniqueness (case-insensitive), provider
 // existence (404 ErrNotFound), model existence per provider (422), incomplete
 // hops, and >9 fallbacks.
