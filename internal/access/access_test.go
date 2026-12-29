@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -17,11 +16,7 @@ import (
 
 func newStore(t *testing.T) *Store {
 	t.Helper()
-	db, err := platform.Open(platform.Config{Path: filepath.Join(t.TempDir(), "goga.db")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := platform.OpenTestDB(t)
 	return New(db)
 }
 
@@ -198,10 +193,7 @@ func TestIssueForUnknownUser(t *testing.T) {
 
 // SQLite failure is a store outage (503), not an invalid key (401).
 func TestValidateStoreUnavailable(t *testing.T) {
-	db, err := platform.Open(platform.Config{Path: filepath.Join(t.TempDir(), "goga.db")})
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := platform.OpenTestDB(t)
 	s := New(db)
 	db.Close()
 	// Well-formed key so the lookup (not the format check) hits the dead DB.

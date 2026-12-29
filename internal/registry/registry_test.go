@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -21,11 +20,7 @@ var testKey = bytes.Repeat([]byte{7}, 32)
 
 func newStore(t *testing.T) *Store {
 	t.Helper()
-	db, err := platform.Open(platform.Config{Path: filepath.Join(t.TempDir(), "goga.db")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := platform.OpenTestDB(t)
 	s, err := New(db, testKey)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -216,10 +211,7 @@ func TestValidation(t *testing.T) {
 }
 
 func TestNewRejectsBadKey(t *testing.T) {
-	db, err := platform.Open(platform.Config{Path: filepath.Join(t.TempDir(), "goga.db")})
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := platform.OpenTestDB(t)
 	defer db.Close()
 	if _, err := New(db, []byte("short")); !errors.Is(err, ErrBadMasterKey) {
 		t.Fatalf("short key: %v, want ErrBadMasterKey", err)

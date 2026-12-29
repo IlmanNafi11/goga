@@ -38,6 +38,20 @@ func TestErrorEnvelopeShape(t *testing.T) {
 	}
 }
 
+// R12-0 characterization: the marshal-failure fallback used by the proxy and
+// console must stay byte-identical to marshalling the internal_error envelope
+// with an empty request id (R12-2 moves it behind MarshalEnvelope).
+func TestErrorEnvelopeFallbackBytes(t *testing.T) {
+	b, err := json.Marshal(NewError("", CodeInternalError, "internal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"error":{"message":"internal","type":"server_error","code":"internal_error","param":null,"request_id":""}}`
+	if string(b) != want {
+		t.Fatalf("fallback envelope = %s, want %s", b, want)
+	}
+}
+
 // Every machine code in contracts.md must map to the documented HTTP status.
 func TestCodeStatusClosedList(t *testing.T) {
 	want := map[Code]int{

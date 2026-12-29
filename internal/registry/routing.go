@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"goga/internal/platform"
+	"goga/pkg/paging"
 )
 
 // ErrRuleNotFound is returned when a routing rule id does not exist
@@ -96,35 +97,11 @@ type RoutingRule struct {
 	Hops       []RouteHop
 }
 
-// validateHopInput normalises nothing (models keep their exact case) and checks
-// that the provider exists and the model is registered under it.
-func (s *Store) validateHopInput(ctx context.Context, hop RoutingHopInput, role string) (RoutingHopInput, error) {
-	if hop.ProviderID <= 0 {
-		return RoutingHopInput{}, fmt.Errorf("%w: %s provider is required", ErrValidation, role)
-	}
-	model := strings.TrimSpace(hop.Model)
-	if model == "" {
-		return RoutingHopInput{}, fmt.Errorf("%w: %s model is required", ErrValidation, role)
-	}
-	if len([]rune(model)) > modelNameMax {
-		return RoutingHopInput{}, fmt.Errorf("%w: %s model must be at most %d characters", ErrValidation, role, modelNameMax)
-	}
-	if err := s.providerExists(ctx, hop.ProviderID); err != nil {
-		return RoutingHopInput{}, err
-	}
-	var n int
-	if err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM provider_models WHERE provider_id = ? AND model = ? COLLATE NOCASE`,
-		hop.ProviderID, model).Scan(&n); err != nil {
-		return RoutingHopInput{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-	}
-	if n == 0 {
-		return RoutingHopInput{}, fmt.Errorf("%w: Model not found for this provider.", ErrValidation)
-	}
-	return RoutingHopInput{ProviderID: hop.ProviderID, Model: model}, nil
-}
-
-// validateRuleInput validates identifier + every hop in order (target first).
+// validateRuleInput validates identifier + every hop in order (target
+// first). Provider existence and model registration are preloaded in two
+// batch queries (R12-5), but error precedence is evaluated hop by hop in
+// Go exactly as before: provider id, then model shape, then provider
+// existence, then model registration — target before fallbacks in order.
 func (s *Store) validateRuleInput(ctx context.Context, in RoutingRuleInput) (RoutingRuleInput, error) {
 	identifier := strings.TrimSpace(in.Identifier)
 	if err := ValidateIdentifier(identifier); err != nil {
@@ -133,19 +110,157 @@ func (s *Store) validateRuleInput(ctx context.Context, in RoutingRuleInput) (Rou
 	if len(in.Fallbacks) > maxFallbacks {
 		return RoutingRuleInput{}, fmt.Errorf("%w: A rule allows at most %d fallbacks.", ErrValidation, maxFallbacks)
 	}
-	target, err := s.validateHopInput(ctx, in.Target, "target")
+	hops := make([]RoutingHopInput, 0, len(in.Fallbacks)+1)
+	hops = append(hops, in.Target)
+	hops = append(hops, in.Fallbacks...)
+
+	// Batch preload: existing providers and registered (provider, model)
+	// pairs. Only hops with a parseable model contribute to the pair set;
+	// shape errors are still reported in hop order below.
+	ids := make([]int64, 0, len(hops))
+	seen := make(map[int64]bool, len(hops))
+	for _, hop := range hops {
+		if hop.ProviderID > 0 && !seen[hop.ProviderID] {
+			seen[hop.ProviderID] = true
+			ids = append(ids, hop.ProviderID)
+		}
+	}
+	exists, err := s.existingProviderIDs(ctx, ids)
 	if err != nil {
 		return RoutingRuleInput{}, err
 	}
-	out := RoutingRuleInput{Identifier: identifier, Target: target, Fallbacks: make([]RoutingHopInput, 0, len(in.Fallbacks))}
-	for i, fb := range in.Fallbacks {
-		hop, err := s.validateHopInput(ctx, fb, fmt.Sprintf("fallback %d", i+1))
-		if err != nil {
-			return RoutingRuleInput{}, err
+	pairs := make([]modelPair, 0, len(hops))
+	pairSeen := make(map[modelPair]bool, len(hops))
+	for _, hop := range hops {
+		if hop.ProviderID <= 0 {
+			continue
 		}
-		out.Fallbacks = append(out.Fallbacks, hop)
+		model, err := normalizeModelName(hop.Model)
+		if err != nil {
+			continue
+		}
+		key := modelPair{hop.ProviderID, model}
+		if !pairSeen[key] {
+			pairSeen[key] = true
+			pairs = append(pairs, key)
+		}
+	}
+	registered, err := s.registeredModelPairs(ctx, pairs)
+	if err != nil {
+		return RoutingRuleInput{}, err
+	}
+
+	out := RoutingRuleInput{Identifier: identifier, Fallbacks: make([]RoutingHopInput, 0, len(in.Fallbacks))}
+	for i, hop := range hops {
+		role := hopRole(i)
+		if hop.ProviderID <= 0 {
+			return RoutingRuleInput{}, fmt.Errorf("%w: %s provider is required", ErrValidation, role)
+		}
+		model, err := normalizeModelName(hop.Model)
+		if err != nil {
+			return RoutingRuleInput{}, fmt.Errorf("%w: %s %v", ErrValidation, role, err)
+		}
+		if !exists[hop.ProviderID] {
+			return RoutingRuleInput{}, ErrNotFound
+		}
+		if !registered[modelPair{hop.ProviderID, model}] && !registeredCaseInsensitive(registered, hop.ProviderID, model) {
+			return RoutingRuleInput{}, fmt.Errorf("%w: Model not found for this provider.", ErrValidation)
+		}
+		normHop := RoutingHopInput{ProviderID: hop.ProviderID, Model: model}
+		if i == 0 {
+			out.Target = normHop
+		} else {
+			out.Fallbacks = append(out.Fallbacks, normHop)
+		}
 	}
 	return out, nil
+}
+
+func hopRole(i int) string {
+	if i == 0 {
+		return "target"
+	}
+	return fmt.Sprintf("fallback %d", i)
+}
+
+// existingProviderIDs loads the subset of ids present in providers in one
+// query (R12-5). Empty input short-circuits with no query.
+func (s *Store) existingProviderIDs(ctx context.Context, ids []int64) (map[int64]bool, error) {
+	out := make(map[int64]bool, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	placeholders := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM providers WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		out[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return out, nil
+}
+
+// modelPair is one (provider_id, model) lookup key for batch validation.
+type modelPair struct {
+	providerID int64
+	model      string
+}
+
+// registeredModelPairs loads the subset of (provider_id, model) pairs that
+// exist in provider_models in one query (R12-5). Matching is case
+// insensitive on the model (COLLATE NOCASE), preserved by the caller via
+// registeredCaseInsensitive when the exact-case pair is absent.
+func (s *Store) registeredModelPairs(ctx context.Context, pairs []modelPair) (map[modelPair]bool, error) {
+	out := make(map[modelPair]bool, len(pairs))
+	if len(pairs) == 0 {
+		return out, nil
+	}
+	placeholders := make([]string, len(pairs))
+	args := make([]any, 0, 2*len(pairs))
+	for i, pr := range pairs {
+		placeholders[i] = "(?, ?)"
+		args = append(args, pr.providerID, pr.model)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT provider_id, model FROM provider_models WHERE (provider_id, model) IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var pid int64
+		var m string
+		if err := rows.Scan(&pid, &m); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		out[modelPair{pid, m}] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return out, nil
+}
+
+func registeredCaseInsensitive(registered map[modelPair]bool, providerID int64, model string) bool {
+	for k := range registered {
+		if k.providerID == providerID && strings.EqualFold(k.model, model) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Store) ruleExists(ctx context.Context, id int64) error {
@@ -162,17 +277,14 @@ func (s *Store) ruleExists(ctx context.Context, id int64) error {
 // ListRules is O19: paginated routing rules ORDER BY id ASC, each with its
 // target hop and ordered fallbacks.
 func (s *Store) ListRules(ctx context.Context, page, pageSize int) (RoutingRulesPage, error) {
-	if page < 1 {
-		return RoutingRulesPage{}, fmt.Errorf("%w: page must be >= 1", ErrValidation)
-	}
-	if pageSize < 1 || pageSize > 100 {
-		return RoutingRulesPage{}, fmt.Errorf("%w: page_size must be 1-100", ErrValidation)
+	if _, _, err := paging.Normalize(page, pageSize, 100); err != nil {
+		return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrValidation, err)
 	}
 	var total int64
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM routing_rules`).Scan(&total); err != nil {
 		return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	offset := (page - 1) * pageSize
+	offset := paging.Offset(page, pageSize)
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, identifier, created_at, updated_at FROM routing_rules ORDER BY id LIMIT ? OFFSET ?`, pageSize, offset)
 	if err != nil {
@@ -404,6 +516,23 @@ func (s *Store) DeleteRule(ctx context.Context, id int64) error {
 // plus the shared cache generation (any provider, model or rule write bumps
 // it). It never returns an error: on reload failure it keeps the last valid
 // snapshot and records the error.
+// RuleIdentifiers resolves a batch of rule ids to identifiers from the
+// in-memory routing snapshot in one pass (R12-9). Unknown ids are omitted.
+func (s *Store) RuleIdentifiers(ids []int64) map[int64]string {
+	rules, _ := s.RoutingSnapshot()
+	out := make(map[int64]string, len(ids))
+	want := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	for _, rule := range rules {
+		if want[rule.ID] {
+			out[rule.ID] = rule.Identifier
+		}
+	}
+	return out
+}
+
 func (s *Store) RoutingSnapshot() ([]RoutingRule, uint64) {
 	s.mu.RLock()
 	fresh, gen, snap := !s.routingDirty, s.generation, s.routingSnapshot

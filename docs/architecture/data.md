@@ -94,6 +94,16 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 - **Eventual, stated lag ≤ 250 ms** untuk `request_log`: antrean batch flush tiap 250 ms; konsekuensi user-visible: log permintaan yang baru selesai bisa belum terlihat di console maksimal 250 ms; crash dapat kehilangan baris log beberapa ratus ms terakhir (diterima di quality-attributes rank 2; response client tidak pernah ikut hilang).
 - Lag punya bound dan reconciler: flush timer + fallback insert sinkron saat antrean penuh; tidak ada jalur "eventual tanpa batas".
 
+## Reset period — satu sumber (R12-11)
+
+Daftar 9 kode reset-period (`1m` … `30d`) hanya didefinisikan di `pkg/periods`.
+`access.ValidPeriods` diturunkan darinya; `internal/console/ui/src/lib/resetPeriods.ts`
+dan `docs/architecture/schema.sql` (salinan byte-identik `internal/platform/schema.sql`)
+dihasilkan oleh `cmd/gen-reset-periods`. Bentuk CHECK SQL tidak berubah; kebenaran
+silang dijaga `scripts/source-truth-check.sh` di `verify.sh`. Discovery model
+(R12-8) menulis/menghapus dalam satu multi-row INSERT / satu DELETE `IN` per
+sinkronisasi, bukan per baris.
+
 ## ADR-12: no schema change
 
 Provider model discovery (O34) reads provider `/models` and writes only existing `provider_models` rows in one transaction: insert new ids with NULL manual columns, delete stale ids, leave rows present on both sides untouched. Schema v7 is unchanged; no migration or rollback step is added.

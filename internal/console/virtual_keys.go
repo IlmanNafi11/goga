@@ -215,25 +215,37 @@ type virtualKeyLookup struct {
 
 func (k *Console) newVirtualKeyLookup(c fiber.Ctx) virtualKeyLookup {
 	ctx := c.Context()
-	providers, err := k.deps.Registry.ListProviders(ctx)
-	if err != nil {
-		providers = nil
-	}
-	providerNames := make(map[int64]string, len(providers))
-	for _, p := range providers {
-		providerNames[p.ID] = p.Name
-	}
+	// R12-9: provider names are resolved by id from the model refs (one
+	// batched query), not by listing every provider and its connections.
 	refs := k.deps.Registry.ProviderModelRefs()
 	refByID := make(map[int64]registry.ModelRef, len(refs))
+	providerIDs := make([]int64, 0, len(refs))
+	seen := make(map[int64]bool, len(refs))
 	for _, r := range refs {
 		refByID[r.ID] = r
+		if !seen[r.ProviderID] {
+			seen[r.ProviderID] = true
+			providerIDs = append(providerIDs, r.ProviderID)
+		}
 	}
+	providerNames := map[int64]string{}
+	if len(providerIDs) > 0 {
+		if names, err := k.deps.Registry.ProviderNames(ctx, providerIDs); err == nil {
+			providerNames = names
+		}
+	}
+	return virtualKeyLookup{providerNames: providerNames, refByID: refByID, ruleNames: k.ruleIdentifierNames()}
+}
+
+// ruleIdentifierNames resolves rule identifiers from the in-memory routing
+// snapshot once per request (R12-9), instead of rescanning it per key.
+func (k *Console) ruleIdentifierNames() map[int64]string {
 	rules, _ := k.deps.Registry.RoutingSnapshot()
-	ruleNames := make(map[int64]string, len(rules))
+	names := make(map[int64]string, len(rules))
 	for _, r := range rules {
-		ruleNames[r.ID] = r.Identifier
+		names[r.ID] = r.Identifier
 	}
-	return virtualKeyLookup{providerNames: providerNames, refByID: refByID, ruleNames: ruleNames}
+	return names
 }
 
 // buildVirtualKeyView joins Access grants with Registry provider/model/rule

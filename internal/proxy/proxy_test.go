@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +21,7 @@ import (
 	"goga/internal/platform"
 	"goga/internal/registry"
 	"goga/internal/usagelog"
+	"goga/pkg/openaiapi"
 )
 
 // --- fakes: only what cannot run here (upstream provider) ----------------
@@ -76,11 +76,7 @@ func newEnv(t *testing.T, opts ...Option) *testEnv {
 // that need the async writer to hold a batch longer than the default.
 func newEnvWithLogConfig(t *testing.T, logCfg usagelog.Config, opts ...Option) *testEnv {
 	t.Helper()
-	db, err := platform.Open(platform.Config{Path: filepath.Join(t.TempDir(), "goga.db")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := platform.OpenTestDB(t)
 
 	acc := access.New(db)
 	u, err := acc.CreateUser(context.Background(), "dev@example.com", "Dev")
@@ -136,15 +132,21 @@ func (e *testEnv) addProvider(baseURL string, keys ...string) {
 	}
 }
 
-func (e *testEnv) do(method, path, body, auth string) *http.Response {
-	e.t.Helper()
+// newRequest builds one JSON request with the shared test headers;
+// do and doFrom run it through the app with the shared test config.
+func (e *testEnv) newRequest(method, path, body, auth string) *http.Request {
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	if auth != "" {
 		req.Header.Set("Authorization", auth)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "test-client/1.0")
-	resp, err := e.app.Test(req, fiber.TestConfig{Timeout: 5 * time.Second})
+	return req
+}
+
+func (e *testEnv) do(method, path, body, auth string) *http.Response {
+	e.t.Helper()
+	resp, err := e.app.Test(e.newRequest(method, path, body, auth), fiberTestConfig())
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -695,5 +697,16 @@ func TestFailoverWeightsKeptAcrossHopSubsets(t *testing.T) {
 	}
 	if hits[0] != 100 || hits[1] != 200 {
 		t.Fatalf("hits = %d/%d, want 100/200 (weight 10:20)", hits[0], hits[1])
+	}
+}
+
+// R12-0 characterization: mustJSON marshals envelopes exactly as the
+// internal_error fallback literal in handler.go (empty request id); R12-2
+// moves both behind openaiapi.MarshalEnvelope without changing bytes.
+func TestMustJSONEnvelopeBytes(t *testing.T) {
+	got := mustJSON(openaiapi.NewError("", openaiapi.CodeInternalError, "internal"))
+	want := `{"error":{"message":"internal","type":"server_error","code":"internal_error","param":null,"request_id":""}}`
+	if string(got) != want {
+		t.Fatalf("mustJSON envelope = %s, want %s", got, want)
 	}
 }
