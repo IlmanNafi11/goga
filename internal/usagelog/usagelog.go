@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"goga/internal/platform"
@@ -136,13 +137,14 @@ const (
 
 // Store is the Usage Log service.
 type Store struct {
-	db     *platform.DB
-	cfg    Config
-	queue  chan LogEvent
-	nudge  chan struct{} // wake the writer when a full batch is queued
-	done   chan struct{}
-	closed sync.Once
-	wg     sync.WaitGroup
+	db      *platform.DB
+	cfg     Config
+	queue   chan LogEvent
+	nudge   chan struct{} // wake the writer when a full batch is queued
+	done    chan struct{}
+	closed  sync.Once
+	wg      sync.WaitGroup
+	dropped atomic.Int64 // events lost because the queue was full
 }
 
 // New builds the Usage Log and starts its flush and purge workers.
@@ -176,9 +178,12 @@ func (s *Store) Close() {
 	s.wg.Wait()
 }
 
-// Submit is O4: enqueue, never blocking the request path. On a full queue it
-// falls back to one synchronous insert. It returns non-nil only when the row
-// could not be persisted at all; callers still finish the client response.
+// Dropped is the number of events lost to a full queue since start.
+func (s *Store) Dropped() int64 { return s.dropped.Load() }
+
+// Submit is O4: enqueue, never blocking the request path. A full queue drops
+// the event (counted in Dropped): the log is rank 2 and must never put a
+// SQLite insert on the request path. Only an invalid event is an error.
 func (s *Store) Submit(e LogEvent) error {
 	if e.RequestID == "" {
 		return fmt.Errorf("%w: request_id is required", ErrValidation)
@@ -192,11 +197,8 @@ func (s *Store) Submit(e LogEvent) error {
 			default:
 			}
 		}
-		return nil
 	default:
-	}
-	if err := s.insertBatch(context.Background(), []LogEvent{e}); err != nil {
-		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		s.dropped.Add(1)
 	}
 	return nil
 }
@@ -206,9 +208,11 @@ func (s *Store) Flush() {
 	for {
 		batch := s.takeBatch(s.cfg.BatchSize)
 		if len(batch) == 0 {
+			releaseBatch(batch)
 			return
 		}
 		_ = s.insertBatch(context.Background(), batch)
+		releaseBatch(batch)
 	}
 }
 
@@ -244,8 +248,21 @@ func (s *Store) purgeLoop() {
 }
 
 // takeBatch drains up to max events already in the queue (non-blocking).
+// batchPool reuses the flush buffer: a batch is otherwise allocated on every
+// flush (#22: 232 KB per 256-row batch).
+var batchPool = sync.Pool{New: func() any {
+	b := make([]LogEvent, 0, DefaultBatchSize)
+	return &b
+}}
+
+// takeBatch drains up to max events already in the queue (non-blocking). The
+// caller owns the returned slice until releaseBatch.
 func (s *Store) takeBatch(max int) []LogEvent {
-	batch := make([]LogEvent, 0, max)
+	batch := *batchPool.Get().(*[]LogEvent)
+	batch = batch[:0]
+	if cap(batch) < max {
+		batch = make([]LogEvent, 0, max)
+	}
 	for len(batch) < max {
 		select {
 		case e := <-s.queue:
@@ -255,6 +272,14 @@ func (s *Store) takeBatch(max int) []LogEvent {
 		}
 	}
 	return batch
+}
+
+// releaseBatch returns a drained batch to the pool, clearing the events so no
+// request data stays reachable through the buffer.
+func releaseBatch(batch []LogEvent) {
+	clear(batch)
+	batch = batch[:0]
+	batchPool.Put(&batch)
 }
 
 // insertBatch writes events in one transaction. INSERT OR IGNORE makes it

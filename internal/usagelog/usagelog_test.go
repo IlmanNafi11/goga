@@ -3,7 +3,6 @@ package usagelog
 import (
 	"context"
 	"errors"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -161,19 +160,22 @@ func TestSubmitNeverFailsCallerOnStoreError(t *testing.T) {
 	s.Close()
 }
 
-// Queue full -> synchronous insert fallback, still exactly one row.
-func TestQueueFullFallsBackToSync(t *testing.T) {
+// Queue full -> the event is dropped and counted, never inserted synchronously
+// from Submit (#22): the log must not run SQLite on the request path.
+func TestQueueFullDropsInsteadOfSyncInsert(t *testing.T) {
 	s := newStore(t, func(c *Config) { c.FlushInterval = time.Hour; c.QueueSize = 1; c.BatchSize = 1000 })
 	defer s.Close()
-	var stored atomic.Int64
 	for i := range 5 {
 		if err := s.Submit(s.event("req_Q"+string(rune('A'+i)), 200, "")); err != nil {
-			stored.Add(1)
+			t.Fatalf("Submit %d = %v, want nil", i, err)
 		}
 	}
 	s.Flush()
-	if n := countRows(t, s); n < 5 {
-		t.Fatalf("rows = %d, want all 5 persisted (queue + sync fallback)", n)
+	if n := countRows(t, s); n != 1 {
+		t.Fatalf("rows = %d, want 1 (queued); the other 4 were dropped", n)
+	}
+	if got := s.Dropped(); got != 4 {
+		t.Fatalf("Dropped = %d, want 4", got)
 	}
 }
 
@@ -483,3 +485,4 @@ func TestSummaryWindowP95SplitAndCount(t *testing.T) {
 		t.Fatalf("count from after to: %v, want ErrValidation", err)
 	}
 }
+
