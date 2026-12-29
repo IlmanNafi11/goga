@@ -57,10 +57,6 @@ func classifyDiscoveryStatus(status int) (string, string) {
 	}
 }
 
-// discoverAfterCommit is a test hook: it runs immediately after a successful
-// commit, before the result is assembled.
-var discoverAfterCommit func()
-
 func modelTotal(ctx context.Context, s *Store, providerID int64) (int, error) {
 	var n int64
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM provider_models WHERE provider_id = ?`, providerID).Scan(&n)
@@ -210,9 +206,6 @@ func (s *Store) DiscoverModels(ctx context.Context, providerID int64) (ModelDisc
 	newTotal := len(current) + added - removed
 	if err := tx.Commit(); err != nil {
 		return ModelDiscovery{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-	}
-	if discoverAfterCommit != nil {
-		discoverAfterCommit()
 	}
 	s.Invalidate()
 	return ModelDiscovery{

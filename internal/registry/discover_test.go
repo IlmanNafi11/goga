@@ -290,26 +290,51 @@ func TestDiscoverModelsKeepsReferencesToRemovedModel(t *testing.T) {
 	}
 }
 
-// Review PR #9: a caller context expiring immediately after tx.Commit() must
-// not turn an already committed sync into an error.
+// Review PR #9 follow-up: a caller context cancelled at the moment the
+// committed state is published must not turn a committed sync into an error.
+// The cancellation comes from an external goroutine observing the store's
+// generation, not from a hook inside DiscoverModels.
 func TestDiscoverModelsCallerCancelAfterCommit(t *testing.T) {
 	base, _ := stubModels(t, []string{"gpt-4o", "new-a"}, 200)
 	s := discoverProvider(t, base)
 	pid := providerID(t, s)
 	addModelDirect(t, s, pid, "gpt-4o", nil, nil)
 
+	s.mu.RLock()
+	generationBefore := s.generation
+	s.mu.RUnlock()
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	previous := discoverAfterCommit
-	discoverAfterCommit = cancel
-	t.Cleanup(func() { discoverAfterCommit = previous })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			s.mu.RLock()
+			gen := s.generation
+			s.mu.RUnlock()
+			if gen != generationBefore {
+				cancel()
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+		}
+	}()
 
 	res, err := s.DiscoverModels(ctx, pid)
+	<-done
 	if err != nil {
 		t.Fatalf("DiscoverModels after caller cancel: %v", err)
 	}
 	if !res.OK || res.Added != 1 || res.Total != 2 {
 		t.Fatalf("result = %+v", res)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("caller context was not cancelled at publish time")
 	}
 	var n int
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM provider_models WHERE provider_id = ?`, pid).Scan(&n); err != nil {
