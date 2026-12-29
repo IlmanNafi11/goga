@@ -209,7 +209,7 @@ Checklist dari `plan.md §Routing v11`. Unit maju hanya bila proof command exit 
 ^- [x] R12-5 — Batch validasi hop routing dengan `IN` (#11) (M, R12-4)
 ^- [x] R12-6 — Preload `probeHop` sebelum loop, probe tetap berurutan (#11) (M, R12-5)
 ^- [x] R12-7 — Batch `saveConnections` (`SELECT id` + `DELETE ... IN`) (#11) (M, R12-6)
-- [ ] R12-8 — Batch discovery multi-row + map case-folded (#11) (M, R12-7)
+^- [x] R12-8 — Batch discovery multi-row + map case-folded (#11) (M, R12-7)
 - [ ] R12-9 — Name-map `id→name` enrichment log (#11) (M, R12-8)
 - [ ] **CP-R12-2** — `make verify && ./scripts/verify.sh && go test -race ./...` (setelah R12-9)
 ^- [x] R12-10 — `pkg/paging` + `windowWhere` + `hasColumn`/`addColumnsIfMissing` + `platform.OpenTestDB` + builder HTTP tes (#10) (L, CP-R12-2)

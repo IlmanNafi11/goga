@@ -157,19 +157,20 @@ func (s *Store) DiscoverModels(ctx context.Context, providerID int64) (ModelDisc
 	}
 	defer tx.Rollback()
 
-	existing := make(map[string]struct{}, len(ids))
+	// One case-folded set of the provider's current rows (R12-8): keys are
+	// lower-cased model names, values keep the stored casing for deletes.
+	currentByFold := make(map[string]string)
 	rows, err := tx.QueryContext(ctx, `SELECT model FROM provider_models WHERE provider_id = ?`, providerID)
 	if err != nil {
 		return ModelDiscovery{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	current := make([]string, 0)
 	for rows.Next() {
 		var model string
 		if err := rows.Scan(&model); err != nil {
 			rows.Close()
 			return ModelDiscovery{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
-		current = append(current, model)
+		currentByFold[strings.ToLower(model)] = model
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -178,32 +179,52 @@ func (s *Store) DiscoverModels(ctx context.Context, providerID int64) (ModelDisc
 	rows.Close()
 
 	ts := platform.FormatTS(time.Now())
-	added := 0
+	// One multi-row INSERT for every fetched model not already present.
+	var toAdd []string
+	keep := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		if _, ok := existingInSlice(current, id); ok {
-			existing[strings.ToLower(id)] = struct{}{}
-			continue
+		fold := strings.ToLower(id)
+		keep[fold] = true
+		if _, ok := currentByFold[fold]; !ok {
+			toAdd = append(toAdd, id)
+		}
+	}
+	added := len(toAdd)
+	if len(toAdd) > 0 {
+		placeholders := make([]string, len(toAdd))
+		args := make([]any, 0, 3*len(toAdd))
+		for i, id := range toAdd {
+			placeholders[i] = "(?,?,NULL,NULL,NULL,NULL,NULL,?,?)"
+			args = append(args, providerID, id, ts, ts)
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO provider_models
 				(provider_id, model, context_tokens, input_cost_usd, output_cost_usd, cache_read_usd, cache_write_usd, created_at, updated_at)
-			VALUES (?,?,NULL,NULL,NULL,NULL,NULL,?,?)`, providerID, id, ts, ts); err != nil {
+			VALUES `+strings.Join(placeholders, ","), args...); err != nil {
 			return ModelDiscovery{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
-		existing[strings.ToLower(id)] = struct{}{}
-		added++
 	}
-	removed := 0
-	for _, model := range current {
-		if _, keep := existing[strings.ToLower(model)]; keep {
-			continue
+	// One DELETE ... IN for every stored row whose folded name was not fetched.
+	var toRemove []string
+	for fold, stored := range currentByFold {
+		if !keep[fold] {
+			toRemove = append(toRemove, stored)
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM provider_models WHERE provider_id = ? AND model = ?`, providerID, model); err != nil {
+	}
+	removed := len(toRemove)
+	if len(toRemove) > 0 {
+		placeholders := make([]string, len(toRemove))
+		args := make([]any, 0, len(toRemove)+1)
+		args = append(args, providerID)
+		for i, model := range toRemove {
+			placeholders[i] = "?"
+			args = append(args, model)
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM provider_models WHERE provider_id = ? AND model IN (`+strings.Join(placeholders, ",")+`)`, args...); err != nil {
 			return ModelDiscovery{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
-		removed++
 	}
-	newTotal := len(current) + added - removed
+	newTotal := len(currentByFold) + added - removed
 	if err := tx.Commit(); err != nil {
 		return ModelDiscovery{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
@@ -213,13 +234,4 @@ func (s *Store) DiscoverModels(ctx context.Context, providerID int64) (ModelDisc
 		Removed: removed, Existing: len(ids) - added, Skipped: skipped,
 		Total: newTotal, ErrorCode: "", Message: "OK",
 	}, nil
-}
-
-func existingInSlice(list []string, want string) (string, bool) {
-	for _, got := range list {
-		if strings.EqualFold(got, want) {
-			return got, true
-		}
-	}
-	return "", false
 }
