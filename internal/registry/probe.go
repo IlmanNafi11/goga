@@ -17,6 +17,8 @@ import (
 	"net/http/httptrace"
 	"strings"
 	"time"
+
+	"goga/pkg/weighted"
 )
 
 // defaultProbeTimeout is the O18 server-side timeout for the provider call.
@@ -143,9 +145,8 @@ func (s *Store) probeConnections(ctx context.Context, providerID int64) ([]Conne
 }
 
 // pickWeighted chooses one connection proportionally to weight using the
-// same smooth weighted round-robin idea as the proxy's failover.order, with
-// its own state so the probe never touches the proxy's selection state.
-// Weight <= 0 counts as 1.
+// shared smooth weighted round-robin helper, with its own state so the probe
+// never touches the proxy's selection state. Weight <= 0 counts as 1.
 func (s *Store) pickWeighted(conns []Connection, live []Connection) Connection {
 	if len(conns) == 1 {
 		return conns[0]
@@ -155,32 +156,20 @@ func (s *Store) pickWeighted(conns []Connection, live []Connection) Connection {
 	if s.probeWeights == nil {
 		s.probeWeights = make(map[int64]int)
 	}
-	if len(s.probeWeights) > 0 {
-		livemap := make(map[int64]struct{}, len(live))
-		for _, c := range live {
-			livemap[c.ID] = struct{}{}
-		}
-		for id := range s.probeWeights {
-			if _, ok := livemap[id]; !ok {
-				delete(s.probeWeights, id)
-			}
-		}
+	livemap := make(map[int64]bool, len(live))
+	for _, c := range live {
+		livemap[c.ID] = true
 	}
-	bestIdx, best := 0, 0
-	total := 0
+	ids := make([]int64, len(conns))
+	weights := make([]int, len(conns))
 	for i, c := range conns {
-		w := c.Weight
-		if w <= 0 {
-			w = 1
-		}
-		s.probeWeights[c.ID] += w
-		total += w
-		if i == 0 || s.probeWeights[c.ID] > best {
-			bestIdx, best = i, s.probeWeights[c.ID]
-		}
+		ids[i], weights[i] = c.ID, c.Weight
 	}
-	s.probeWeights[conns[bestIdx].ID] -= total
-	return conns[bestIdx]
+	idx := weighted.PickIndex(ids, weights, livemap, s.probeWeights, nil)
+	if idx < 0 {
+		return conns[0]
+	}
+	return conns[idx]
 }
 
 // probeOnce performs the single upstream attempt. Never retries.

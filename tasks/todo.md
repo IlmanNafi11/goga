@@ -203,7 +203,7 @@ Checklist dari `plan.md §Routing v11`. Unit maju hanya bila proof command exit 
 ^- [x] R12-0 — Baseline + test karakterisasi guardrail (envelope fallback, urutan error hop, p95) (S, none)
 ^- [x] R12-1 — Lewati p95 untuk window sebelumnya (#11) (S, R12-0)
 ^- [x] R12-2 — `openaiapi.MarshalEnvelope` + satukan fallback envelope (#10) (S, R12-0)
-- [ ] R12-3 — Helper weighted round-robin bersama `pkg/weighted` (#10) (M, R12-0)
+^- [x] R12-3 — Helper weighted round-robin bersama `pkg/weighted` (#10) (M, R12-0)
 - [ ] R12-4 — Helper validasi model bersama `normalizeModelName`/`modelRegistered` (#10) (M, R12-0)
 - [ ] **CP-R12-1** — `make verify && ./scripts/verify.sh && go test -race ./...` (setelah R12-1–R12-4)
 - [ ] R12-5 — Batch validasi hop routing dengan `IN` (#11) (M, R12-4)
