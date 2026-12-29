@@ -7,9 +7,8 @@ package registry
 
 import (
 	"context"
-	"errors"
-
-	"goga/internal/platform"
+	"fmt"
+	"strings"
 )
 
 // RuleProbeHop is one hop's outcome inside an O24 response.
@@ -59,6 +58,27 @@ func (s *Store) ProbeRule(ctx context.Context, ruleID int64) (RuleProbeResult, e
 	hops = append(hops, view.Target)
 	hops = append(hops, view.Fallbacks...)
 
+	// Preload provider names, registered models, connections and the live
+	// set once (R12-6); hops still probe sequentially in order, and a
+	// provider/model error on an early hop keeps short-circuiting the loop.
+	providers, err := s.probeProviderNames(ctx, hops)
+	if err != nil {
+		return RuleProbeResult{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	registered, err := s.registeredModelPairs(ctx, probeModelPairs(hops))
+	if err != nil {
+		return RuleProbeResult{}, err
+	}
+	connsByProvider, err := s.probeConnectionsByProvider(ctx, hops)
+	if err != nil {
+		return RuleProbeResult{}, err
+	}
+	live, err := s.probeLiveConnections(ctx)
+	if err != nil {
+		return RuleProbeResult{}, err
+	}
+	state := probeHopState{providers: providers, registered: registered, conns: connsByProvider, live: live}
+
 	out := RuleProbeResult{
 		RuleID:     view.ID,
 		Identifier: view.Identifier,
@@ -69,7 +89,7 @@ func (s *Store) ProbeRule(ctx context.Context, ruleID int64) (RuleProbeResult, e
 		if i == 0 {
 			role = "target"
 		}
-		res := s.probeHop(ctx, i, role, hop)
+		res := s.probeHopWithState(ctx, i, role, hop, state)
 		out.Hops = append(out.Hops, res)
 		if res.OK {
 			out.OK = true
@@ -86,60 +106,146 @@ func (s *Store) ProbeRule(ctx context.Context, ruleID int64) (RuleProbeResult, e
 	return out, nil
 }
 
-// probeHop probes one hop. A missing provider, a model no longer registered
-// for that provider, or a provider with no enabled connection is a failed hop
-// with http_status 0 and no upstream call.
-func (s *Store) probeHop(ctx context.Context, index int, role string, hop RoutingHopView) RuleProbeHop {
+// probeHopState is the once-per-probe preload (R12-6): provider names,
+// registered model pairs, enabled connections per provider, and the live
+// set. Hops still run sequentially in order.
+type probeHopState struct {
+	providers  map[int64]string
+	registered map[modelPair]bool
+	conns      map[int64][]Connection
+	live       []Connection
+}
+
+func probeModelPairs(hops []RoutingHopView) []modelPair {
+	pairs := make([]modelPair, 0, len(hops))
+	seen := make(map[modelPair]bool, len(hops))
+	for _, hop := range hops {
+		key := modelPair{hop.ProviderID, hop.Model}
+		if !seen[key] {
+			seen[key] = true
+			pairs = append(pairs, key)
+		}
+	}
+	return pairs
+}
+
+func (s *Store) probeProviderNames(ctx context.Context, hops []RoutingHopView) (map[int64]string, error) {
+	ids := make([]int64, 0, len(hops))
+	seen := make(map[int64]bool, len(hops))
+	for _, hop := range hops {
+		if !seen[hop.ProviderID] {
+			seen[hop.ProviderID] = true
+			ids = append(ids, hop.ProviderID)
+		}
+	}
+	out := make(map[int64]string, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	placeholders := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name FROM providers WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return nil, err
+		}
+		out[id] = name
+	}
+	return out, rows.Err()
+}
+
+// probeConnectionsByProvider loads enabled connections for all distinct
+// providers in one query, decrypting secrets per row as before.
+func (s *Store) probeConnectionsByProvider(ctx context.Context, hops []RoutingHopView) (map[int64][]Connection, error) {
+	ids := make([]int64, 0, len(hops))
+	seen := make(map[int64]bool, len(hops))
+	for _, hop := range hops {
+		if !seen[hop.ProviderID] {
+			seen[hop.ProviderID] = true
+			ids = append(ids, hop.ProviderID)
+		}
+	}
+	out := make(map[int64][]Connection, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	placeholders := make([]string, len(ids))
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT c.id, c.provider_id, p.base_url, c.secret_enc, c.enabled, c.weight
+		FROM connections c JOIN providers p ON p.id = c.provider_id
+		WHERE p.id IN (`+strings.Join(placeholders, ",")+`) AND p.enabled = 1 AND c.enabled = 1
+		ORDER BY c.id`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var c Connection
+		var sealed []byte
+		var enabled int
+		if err := rows.Scan(&c.ID, &c.ProviderID, &c.BaseURL, &sealed, &enabled, &c.Weight); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		plain, err := s.aead.open(sealed, aad(c.ID, c.ProviderID))
+		if err != nil {
+			return nil, err
+		}
+		c.Secret = string(plain)
+		c.Enabled = enabled == 1
+		out[c.ProviderID] = append(out[c.ProviderID], c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return out, nil
+}
+
+// probeHopWithState runs one hop against the preloaded state. Errors
+// preserve the old probeHop codes/messages and short-circuit the probe
+// loop in the caller.
+func (s *Store) probeHopWithState(ctx context.Context, index int, role string, hop RoutingHopView, st probeHopState) RuleProbeHop {
 	base := RuleProbeHop{
 		Hop: index, Role: role,
 		ProviderID: hop.ProviderID, ProviderName: hop.ProviderName, Model: hop.Model,
 	}
-	// Provider still exists?
-	var providerName string
-	err := s.db.QueryRowContext(ctx, `SELECT name FROM providers WHERE id = ?`, hop.ProviderID).Scan(&providerName)
-	if errors.Is(err, platform.ErrNoRows) {
+	providerName, ok := st.providers[hop.ProviderID]
+	if !ok {
 		base.ErrorCode = "provider_not_found"
 		base.Message = "Provider not found."
 		return base
 	}
-	if err != nil {
-		base.ErrorCode = "provider_unavailable"
-		base.Message = "Could not read provider."
-		return base
-	}
 	base.ProviderName = providerName
 
-	// Model still registered for that provider?
-	ok, err := s.modelRegistered(ctx, hop.ProviderID, hop.Model)
-	if err != nil {
-		base.ErrorCode = "provider_unavailable"
-		base.Message = "Could not read model."
-		return base
-	}
-	if !ok {
+	// Model still registered for that provider? Case-insensitive match,
+	// as the old per-hop COLLATE NOCASE lookup.
+	if !st.registered[modelPair{hop.ProviderID, hop.Model}] && !registeredCaseInsensitive(st.registered, hop.ProviderID, hop.Model) {
 		base.ErrorCode = "not_found"
 		base.Message = "Model not found at this provider."
 		return base
 	}
 
-	conns, err := s.probeConnections(ctx, hop.ProviderID)
-	if err != nil {
-		base.ErrorCode = "provider_unavailable"
-		base.Message = "Could not read connections."
-		return base
-	}
+	conns := st.conns[hop.ProviderID]
 	if len(conns) == 0 {
 		base.ErrorCode = "no_provider_configured"
 		base.Message = "No enabled connection on this provider."
 		return base
 	}
-	live, err := s.probeLiveConnections(ctx)
-	if err != nil {
-		base.ErrorCode = "provider_unavailable"
-		base.Message = "Could not read connections."
-		return base
-	}
-	picked := s.pickWeighted(conns, live)
+	picked := s.pickWeighted(conns, st.live)
 	pr := s.probeOnce(ctx, hop.Model, picked)
 	base.OK = pr.OK
 	base.TTFTMS = pr.TTFTMS
