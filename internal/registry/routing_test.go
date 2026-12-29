@@ -164,6 +164,23 @@ func lenHops(t *testing.T, s *Store, ruleID int64) int {
 // R12-0 characterization: hop validation errors surface in declaration
 // order — target before fallbacks, and fallbacks in slice order — even when
 // several hops are invalid. R12-5 batches the lookups but must keep this order.
+// R12-5: model lookup stays case-insensitive after batching (the IN query
+// uses binary collation, so the case fold happens in Go).
+func TestRoutingRuleValidationModelCaseInsensitive(t *testing.T) {
+	s, p1, p2, ctxFn := newRoutingStore(t)
+	ctx := ctxFn()
+	in := sampleRuleInput(p1, p2)
+	in.Identifier = "case-insensitive-model"
+	in.Target = RoutingHopInput{ProviderID: p1.ID, Model: "GPT-4O"}
+	created, err := s.CreateRule(ctx, in)
+	if err != nil {
+		t.Fatalf("CreateRule with upper-case model: %v", err)
+	}
+	if created.Target.Model != "GPT-4O" {
+		t.Fatalf("target model = %q, want case preserved", created.Target.Model)
+	}
+}
+
 func TestRoutingRuleValidationTargetBeforeFallbacks(t *testing.T) {
 	s, p1, p2, ctxFn := newRoutingStore(t)
 	ctx := ctxFn()

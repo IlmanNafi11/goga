@@ -206,7 +206,7 @@ Checklist dari `plan.md §Routing v11`. Unit maju hanya bila proof command exit 
 ^- [x] R12-3 — Helper weighted round-robin bersama `pkg/weighted` (#10) (M, R12-0)
 ^- [x] R12-4 — Helper validasi model bersama `normalizeModelName`/`modelRegistered` (#10) (M, R12-0)
 ^- [x] **CP-R12-1** — `make verify && ./scripts/verify.sh && go test -race ./...` (setelah R12-1–R12-4)
-- [ ] R12-5 — Batch validasi hop routing dengan `IN` (#11) (M, R12-4)
+^- [x] R12-5 — Batch validasi hop routing dengan `IN` (#11) (M, R12-4)
 - [ ] R12-6 — Preload `probeHop` sebelum loop, probe tetap berurutan (#11) (M, R12-5)
 - [ ] R12-7 — Batch `saveConnections` (`SELECT id` + `DELETE ... IN`) (#11) (M, R12-6)
 - [ ] R12-8 — Batch discovery multi-row + map case-folded (#11) (M, R12-7)
