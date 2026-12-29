@@ -7,6 +7,7 @@ package openaiapi
 import (
 	crand "crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"time"
 )
 
@@ -91,6 +92,20 @@ type Err struct {
 // Envelope is the single error shape for every HTTP error in the system.
 type Envelope struct {
 	Err Err `json:"error"`
+}
+
+// internalErrorFallback is the byte-identical envelope returned when an
+// envelope cannot be marshalled (R12-2: single source for both callers).
+const internalErrorFallback = `{"error":{"message":"internal","type":"server_error","code":"internal_error","param":null,"request_id":""}}`
+
+// MarshalEnvelope serializes env, falling back to the internal_error
+// envelope (empty request id) if marshalling ever fails.
+func MarshalEnvelope(env *Envelope) []byte {
+	b, err := json.Marshal(env)
+	if err != nil {
+		return []byte(internalErrorFallback)
+	}
+	return b
 }
 
 // NewError builds the envelope for one machine code.
