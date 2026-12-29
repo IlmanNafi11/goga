@@ -471,6 +471,13 @@ func (s *Store) Query(ctx context.Context, f QueryFilter) (Page, error) {
 // SummaryWindow is Summary over the half-open window [from, to): started_at
 // >= from and, when to is non-zero, started_at < to. A zero bound is open.
 func (s *Store) SummaryWindow(ctx context.Context, from, to time.Time) (Summary, error) {
+	return s.SummaryWindowWithP95(ctx, from, to, true)
+}
+
+// SummaryWindowWithP95 is SummaryWindow with the p95 latency scan optional;
+// callers that only need aggregates (e.g. the previous-window comparison)
+// pass false to skip the extra query and leave P95LatencyMS at 0.
+func (s *Store) SummaryWindowWithP95(ctx context.Context, from, to time.Time, withP95 bool) (Summary, error) {
 	if !from.IsZero() && !to.IsZero() && from.After(to) {
 		return Summary{}, fmt.Errorf("%w: from is after to", ErrValidation)
 	}
@@ -497,7 +504,7 @@ func (s *Store) SummaryWindow(ctx context.Context, from, to time.Time) (Summary,
 	if avg != nil {
 		out.AvgLatencyMS = int64(*avg + 0.5)
 	}
-	if out.TotalRequests > 0 {
+	if withP95 && out.TotalRequests > 0 {
 		// Nearest-rank p95: index ceil(0.95*n)-1 in latency_ms order.
 		rank := (95*out.TotalRequests + 99) / 100 // 1-based rank
 		if rank < 1 {

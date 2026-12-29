@@ -461,6 +461,14 @@ func TestSummaryWindowP95SplitAndCount(t *testing.T) {
 	if sum.P95LatencyMS != 1000 {
 		t.Fatalf("p95 = %d, want 1000", sum.P95LatencyMS)
 	}
+	// R12-1: withP95=false must return identical aggregates with P95LatencyMS 0.
+	noP95, err := s.SummaryWindowWithP95(ctx, now.Add(-24*time.Hour), now, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noP95 != (func() Summary { s2 := sum; s2.P95LatencyMS = 0; return s2 }()) {
+		t.Fatalf("no-p95 summary = %+v, want %+v", noP95, sum)
+	}
 	// Summary (open-ended) includes the old row too: 11 values -> rank ceil(10.45) = 11 -> 99999.
 	all, err := s.SummaryWindow(ctx, now.Add(-48*time.Hour), time.Time{})
 	if err != nil {

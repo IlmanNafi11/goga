@@ -399,7 +399,8 @@ func (k *Console) handleDashboard(c fiber.Ctx) error {
 	if err != nil {
 		return k.failUsage(c, err)
 	}
-	prev, err := k.deps.UsageLog.SummaryWindow(c.Context(), now.Add(-48*time.Hour), now.Add(-24*time.Hour))
+	// Previous window only feeds the comparison aggregates; skip its p95 scan.
+	prev, err := k.deps.UsageLog.SummaryWindowWithP95(c.Context(), now.Add(-48*time.Hour), now.Add(-24*time.Hour), false)
 	if err != nil {
 		return k.failUsage(c, err)
 	}
