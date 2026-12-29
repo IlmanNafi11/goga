@@ -1,7 +1,8 @@
 import * as React from "react"
 import { Ellipsis, KeyRound, Pencil, Plus, Trash2 } from "lucide-react"
 import { toast } from "sonner"
-import { api, ApiError } from "@/lib/api"
+import { api } from "@/lib/api"
+import { useAdminList } from "@/hooks/useAdminList"
 import { formatExpiry, formatLimitsSummary, formatScopeSummary, formatTime, maskedKey } from "@/lib/format"
 import type { VirtualKeyView, VirtualKeysPage } from "@/lib/types"
 import { cn } from "@/lib/utils"
@@ -49,65 +50,27 @@ function scopeTitle(v: VirtualKeyView): string {
 }
 
 export function VirtualKeys() {
-  const [keys, setKeys] = React.useState<VirtualKeyView[]>([])
-  const [total, setTotal] = React.useState(0)
-  const [page, setPage] = React.useState(1)
-  const [pageSize, setPageSize] = React.useState(PAGE_SIZE)
-  const [loading, setLoading] = React.useState(true)
-  const [error, setError] = React.useState(false)
-
-  const [dialogOpen, setDialogOpen] = React.useState(false)
-  const [editing, setEditing] = React.useState<VirtualKeyView | null>(null)
-  const [deleteTarget, setDeleteTarget] = React.useState<VirtualKeyView | null>(null)
-  const [deleting, setDeleting] = React.useState(false)
-  const [deleteError, setDeleteError] = React.useState("")
-
-  const load = React.useCallback(async (wantPage: number, wantSize: number) => {
-    setLoading(true)
-    setError(false)
-    try {
+  const fetchKeys = React.useCallback(
+    async (wantPage: number, wantSize: number) => {
       const out = await api<VirtualKeysPage>(
         `/virtual-keys?page=${wantPage}&page_size=${wantSize}`,
       )
-      const list = out.virtual_keys ?? []
-      if (list.length === 0 && out.total > 0 && wantPage > 1) {
-        const lastPage = Math.max(1, Math.ceil(out.total / wantSize))
-        if (lastPage !== wantPage) {
-          await load(lastPage, wantSize)
-          return
-        }
-      }
-      setKeys(list)
-      setTotal(out.total ?? 0)
-      setPage(out.page ?? wantPage)
-    } catch {
-      setError(true)
-      setKeys([])
-    } finally {
-      setLoading(false)
-    }
+      return { items: out.virtual_keys ?? [], page: out }
+    },
+    [],
+  )
+  const deleteKeyById = React.useCallback(async (id: number) => {
+    await api(`/virtual-keys/${id}`, { method: "DELETE" })
   }, [])
-
-  React.useEffect(() => {
-    void load(page, pageSize)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pageSize])
-
-  const deleteKey = async (key: VirtualKeyView) => {
-    if (deleting) return
-    setDeleting(true)
-    setDeleteError("")
-    try {
-      await api(`/virtual-keys/${key.id}`, { method: "DELETE" })
-      setDeleteTarget(null)
-      toast.success("Virtual key deleted")
-      await load(page, pageSize)
-    } catch (e) {
-      setDeleteError(e instanceof ApiError ? e.message : "Could not delete virtual key")
-    } finally {
-      setDeleting(false)
-    }
-  }
+  const {
+    items: keys, total, page, setPage, pageSize, setPageSize,
+    loading, error, load,
+    deleteTarget, setDeleteTarget, deleting, deleteError, setDeleteError, confirmDelete,
+    handleDeleteOpenChange,
+  } = useAdminList<VirtualKeyView, VirtualKeysPage>(fetchKeys, deleteKeyById,
+    { deleted: "Virtual key deleted", deleteFailed: "Could not delete virtual key" }, PAGE_SIZE)
+  const [dialogOpen, setDialogOpen] = React.useState(false)
+  const [editing, setEditing] = React.useState<VirtualKeyView | null>(null)
 
   const openCreate = () => {
     setEditing(null)
@@ -377,7 +340,7 @@ export function VirtualKeys() {
         }}
       />
 
-      <AlertDialog open={deleteTarget !== null} onOpenChange={(o) => !o && setDeleteTarget(null)}>
+      <AlertDialog open={deleteTarget !== null} onOpenChange={handleDeleteOpenChange}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete virtual key {deleteTarget?.name}?</AlertDialogTitle>
@@ -393,7 +356,7 @@ export function VirtualKeys() {
               onClick={(ev) => {
                 if (!deleteTarget) return
                 ev.preventDefault()
-                void deleteKey(deleteTarget)
+                void confirmDelete(deleteTarget)
               }}
             >
               Delete key
