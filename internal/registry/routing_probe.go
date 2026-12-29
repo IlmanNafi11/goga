@@ -110,15 +110,13 @@ func (s *Store) probeHop(ctx context.Context, index int, role string, hop Routin
 	base.ProviderName = providerName
 
 	// Model still registered for that provider?
-	var n int
-	if err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM provider_models WHERE provider_id = ? AND model = ? COLLATE NOCASE`,
-		hop.ProviderID, hop.Model).Scan(&n); err != nil {
+	ok, err := s.modelRegistered(ctx, hop.ProviderID, hop.Model)
+	if err != nil {
 		base.ErrorCode = "provider_unavailable"
 		base.Message = "Could not read model."
 		return base
 	}
-	if n == 0 {
+	if !ok {
 		base.ErrorCode = "not_found"
 		base.Message = "Model not found at this provider."
 		return base

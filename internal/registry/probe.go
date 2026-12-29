@@ -45,23 +45,18 @@ type ProbeResult struct {
 // result. Unknown provider -> ErrNotFound, unknown model -> ErrModelNotFound;
 // every operational outcome is a ProbeResult with a nil error.
 func (s *Store) ProbeModel(ctx context.Context, providerID int64, model string) (ProbeResult, error) {
-	model = strings.TrimSpace(model)
-	if model == "" {
-		return ProbeResult{}, fmt.Errorf("%w: model is required", ErrValidation)
-	}
-	if len([]rune(model)) > modelNameMax {
-		return ProbeResult{}, fmt.Errorf("%w: model must be at most %d characters", ErrValidation, modelNameMax)
+	model, err := normalizeModelName(model)
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("%w: %v", ErrValidation, err)
 	}
 	if err := s.providerExists(ctx, providerID); err != nil {
 		return ProbeResult{}, err
 	}
-	var n int
-	if err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM provider_models WHERE provider_id = ? AND model = ? COLLATE NOCASE`,
-		providerID, model).Scan(&n); err != nil {
-		return ProbeResult{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	ok, err := s.modelRegistered(ctx, providerID, model)
+	if err != nil {
+		return ProbeResult{}, err
 	}
-	if n == 0 {
+	if !ok {
 		return ProbeResult{}, ErrModelNotFound
 	}
 

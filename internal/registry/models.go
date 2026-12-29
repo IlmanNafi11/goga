@@ -141,14 +141,37 @@ func parseCostPtr(p *string) (*int64, error) {
 	return &v, nil
 }
 
-// validateModelInput normalises the model name and validates every field.
-func validateModelInput(in ModelInput) (string, error) {
-	name := strings.TrimSpace(in.Model)
+// normalizeModelName trims a model name and checks the shared bounds
+// (non-empty, at most modelNameMax runes). Callers keep their own error
+// mapping (prefix, role) around this helper.
+func normalizeModelName(model string) (string, error) {
+	name := strings.TrimSpace(model)
 	if name == "" {
-		return "", fmt.Errorf("%w: model is required", ErrValidation)
+		return "", fmt.Errorf("model is required")
 	}
 	if len([]rune(name)) > modelNameMax {
-		return "", fmt.Errorf("%w: model must be at most %d characters", ErrValidation, modelNameMax)
+		return "", fmt.Errorf("model must be at most %d characters", modelNameMax)
+	}
+	return name, nil
+}
+
+// modelRegistered reports whether model (case-insensitive) is registered
+// under providerID. DB failures surface as ErrStoreUnavailable.
+func (s *Store) modelRegistered(ctx context.Context, providerID int64, model string) (bool, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM provider_models WHERE provider_id = ? AND model = ? COLLATE NOCASE`,
+		providerID, model).Scan(&n); err != nil {
+		return false, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return n > 0, nil
+}
+
+// validateModelInput normalises the model name and validates every field.
+func validateModelInput(in ModelInput) (string, error) {
+	name, err := normalizeModelName(in.Model)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrValidation, err)
 	}
 	if in.ContextTokens != nil && *in.ContextTokens <= 0 {
 		return "", fmt.Errorf("%w: context_tokens must be > 0", ErrValidation)

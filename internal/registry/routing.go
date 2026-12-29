@@ -102,23 +102,18 @@ func (s *Store) validateHopInput(ctx context.Context, hop RoutingHopInput, role 
 	if hop.ProviderID <= 0 {
 		return RoutingHopInput{}, fmt.Errorf("%w: %s provider is required", ErrValidation, role)
 	}
-	model := strings.TrimSpace(hop.Model)
-	if model == "" {
-		return RoutingHopInput{}, fmt.Errorf("%w: %s model is required", ErrValidation, role)
-	}
-	if len([]rune(model)) > modelNameMax {
-		return RoutingHopInput{}, fmt.Errorf("%w: %s model must be at most %d characters", ErrValidation, role, modelNameMax)
+	model, err := normalizeModelName(hop.Model)
+	if err != nil {
+		return RoutingHopInput{}, fmt.Errorf("%w: %s %v", ErrValidation, role, err)
 	}
 	if err := s.providerExists(ctx, hop.ProviderID); err != nil {
 		return RoutingHopInput{}, err
 	}
-	var n int
-	if err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM provider_models WHERE provider_id = ? AND model = ? COLLATE NOCASE`,
-		hop.ProviderID, model).Scan(&n); err != nil {
-		return RoutingHopInput{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	ok, err := s.modelRegistered(ctx, hop.ProviderID, model)
+	if err != nil {
+		return RoutingHopInput{}, err
 	}
-	if n == 0 {
+	if !ok {
 		return RoutingHopInput{}, fmt.Errorf("%w: Model not found for this provider.", ErrValidation)
 	}
 	return RoutingHopInput{ProviderID: hop.ProviderID, Model: model}, nil
