@@ -258,22 +258,170 @@ func (p *Proxy) candidates(st *requestState, conns []registry.Connection, rules 
 }
 
 // rewriteModel replaces only the model field in the JSON request body sent to
-// the upstream hop, preserving every other field.
+// the upstream hop, preserving every other field byte for byte. The body is
+// not decoded and re-encoded: the top-level "model" value span is located by
+// scanning and spliced, so cost is O(body) with one allocation (#19: the
+// decode+marshal path took 11.6 ms and 14 MB for a 4 MB prompt).
 func rewriteModel(body []byte, model string) []byte {
-	var v map[string]json.RawMessage
-	if err := json.Unmarshal(body, &v); err != nil {
+	start, end, ok := modelValueSpan(body)
+	if !ok {
 		return body
 	}
 	encoded, err := json.Marshal(model)
 	if err != nil {
 		return body
 	}
-	v["model"] = encoded
-	out, err := json.Marshal(v)
-	if err != nil {
-		return body
+	out := make([]byte, 0, len(body)-(end-start)+len(encoded))
+	out = append(out, body[:start]...)
+	out = append(out, encoded...)
+	return append(out, body[end:]...)
+}
+
+// modelValueSpan returns the byte span of the value of the top-level "model"
+// key in a JSON object. ok is false when the body is not a well-formed object
+// with a top-level model key; callers then forward the body as-is. The whole
+// object is scanned, so a malformed tail is never rewritten.
+func modelValueSpan(body []byte) (start, end int, ok bool) {
+	i := skipJSONSpace(body, 0)
+	if i >= len(body) || body[i] != '{' {
+		return 0, 0, false
 	}
-	return out
+	i++
+	found := false
+	for {
+		i = skipJSONSpace(body, i)
+		if i >= len(body) {
+			return 0, 0, false
+		}
+		if body[i] == '}' {
+			if !found {
+				return 0, 0, false
+			}
+			return start, end, true
+		}
+		keyStart := i
+		keyEnd, ok := skipJSONString(body, i)
+		if !ok {
+			return 0, 0, false
+		}
+		i = skipJSONSpace(body, keyEnd)
+		if i >= len(body) || body[i] != ':' {
+			return 0, 0, false
+		}
+		i = skipJSONSpace(body, i+1)
+		valStart := i
+		valEnd, ok := skipJSONValue(body, i)
+		if !ok {
+			return 0, 0, false
+		}
+		if isModelKey(body[keyStart:keyEnd]) {
+			start, end, found = valStart, valEnd, true
+		}
+		i = skipJSONSpace(body, valEnd)
+		if i >= len(body) {
+			return 0, 0, false
+		}
+		switch body[i] {
+		case ',':
+			i = skipJSONSpace(body, i+1)
+			if i >= len(body) || body[i] == '}' {
+				return 0, 0, false // trailing comma
+			}
+		case '}':
+			if !found {
+				return 0, 0, false
+			}
+			return start, end, true
+		default:
+			return 0, 0, false
+		}
+	}
+}
+
+// isModelKey reports whether a raw JSON string token is the key "model".
+func isModelKey(raw []byte) bool {
+	if string(raw) == `"model"` {
+		return true
+	}
+	if bytes.IndexByte(raw, '\\') < 0 {
+		return false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return false
+	}
+	return s == "model"
+}
+
+func skipJSONSpace(b []byte, i int) int {
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+		i++
+	}
+	return i
+}
+
+// skipJSONString returns the index just past the string starting at i, or
+// ok=false when the string is unterminated or contains a raw control byte.
+func skipJSONString(b []byte, i int) (int, bool) {
+	if i >= len(b) || b[i] != '"' {
+		return 0, false
+	}
+	i++
+	for i < len(b) {
+		switch c := b[i]; {
+		case c == '\\':
+			i += 2
+			continue
+		case c == '"':
+			return i + 1, true
+		case c < 0x20:
+			return 0, false
+		}
+		i++
+	}
+	return 0, false
+}
+
+// skipJSONValue returns the index just past the JSON value starting at i.
+func skipJSONValue(b []byte, i int) (int, bool) {
+	if i >= len(b) {
+		return 0, false
+	}
+	switch b[i] {
+	case '"':
+		return skipJSONString(b, i)
+	case '{', '[':
+		depth := 0
+		for i < len(b) {
+			switch b[i] {
+			case '"':
+				end, ok := skipJSONString(b, i)
+				if !ok {
+					return 0, false
+				}
+				i = end
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1, true
+				}
+			}
+			i++
+		}
+		return 0, false
+	default:
+		start := i
+		for i < len(b) && b[i] != ',' && b[i] != '}' && b[i] != ']' && b[i] != ' ' && b[i] != '\t' && b[i] != '\n' && b[i] != '\r' {
+			i++
+		}
+		if i == start {
+			return 0, false
+		}
+		return i, true
+	}
 }
 
 // ModelsHandler serves GET /v1/models (O25): the OpenAI-compatible list of
