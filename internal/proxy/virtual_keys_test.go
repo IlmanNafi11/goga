@@ -54,10 +54,7 @@ func (e *testEnv) createVK(in access.VirtualKeyInput) string {
 // remote-addr shim, since app.Test's in-memory connection reports 0.0.0.0).
 func (e *testEnv) doFrom(ip, method, path, body, key string) *http.Response {
 	e.t.Helper()
-	req := httptest.NewRequest(method, path, strings.NewReader(body))
-	req.Header.Set("Authorization", "Bearer "+key)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "test-client/1.0")
+	req := e.newRequest(method, path, body, "Bearer "+key)
 	req.Header.Set("X-Test-Remote-IP", ip)
 	resp, err := e.app.Test(req, fiberTestConfig())
 	if err != nil {

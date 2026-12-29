@@ -3,7 +3,6 @@ package usagelog
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,11 +12,7 @@ import (
 
 func newStore(t *testing.T, tune func(*Config)) *fixture {
 	t.Helper()
-	db, err := platform.Open(platform.Config{Path: filepath.Join(t.TempDir(), "goga.db")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := platform.OpenTestDB(t)
 	seed, err := db.Exec(`INSERT INTO users(email, created_at, updated_at) VALUES('a@example.com','2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`)
 	if err != nil {
 		t.Fatal(err)

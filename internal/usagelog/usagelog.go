@@ -353,8 +353,8 @@ func (s *Store) Query(ctx context.Context, f QueryFilter) (Page, error) {
 	if f.Limit < 1 || f.Limit > 200 {
 		return Page{}, fmt.Errorf("%w: limit must be 1-200", ErrValidation)
 	}
-	if !f.From.IsZero() && !f.To.IsZero() && f.From.After(f.To) {
-		return Page{}, fmt.Errorf("%w: from is after to", ErrValidation)
+	if _, _, err := windowWhere(f.From, f.To, true); err != nil {
+		return Page{}, err
 	}
 
 	var where []string
@@ -385,13 +385,9 @@ func (s *Store) Query(ctx context.Context, f QueryFilter) (Page, error) {
 		where = append(where, "error_code = ?")
 		args = append(args, f.ErrorCode)
 	}
-	if !f.From.IsZero() {
-		where = append(where, "started_at >= ?")
-		args = append(args, platform.FormatTS(f.From))
-	}
-	if !f.To.IsZero() {
-		where = append(where, "started_at <= ?")
-		args = append(args, platform.FormatTS(f.To))
+	if w, wargs, err := windowWhere(f.From, f.To, true); err == nil && w != "" {
+		where = append(where, w)
+		args = append(args, wargs...)
 	}
 	if f.Cursor != "" {
 		ts, id, err := decodeCursor(f.Cursor)
@@ -474,22 +470,45 @@ func (s *Store) SummaryWindow(ctx context.Context, from, to time.Time) (Summary,
 	return s.SummaryWindowWithP95(ctx, from, to, true)
 }
 
+// windowWhere builds the shared started_at predicate for a half-open or
+// closed window: started_at >= from and started_at < to (or <= to when
+// toInclusive). Zero bounds are open. It validates from <= to, returning
+// ErrValidation ("from is after to") like every caller before R12-10.
+func windowWhere(from, to time.Time, toInclusive bool) (string, []any, error) {
+	if !from.IsZero() && !to.IsZero() && from.After(to) {
+		return "", nil, fmt.Errorf("%w: from is after to", ErrValidation)
+	}
+	where := ""
+	var args []any
+	if !from.IsZero() {
+		where += "started_at >= ?"
+		args = append(args, platform.FormatTS(from))
+	}
+	if !to.IsZero() {
+		if where != "" {
+			where += " AND "
+		}
+		if toInclusive {
+			where += "started_at <= ?"
+		} else {
+			where += "started_at < ?"
+		}
+		args = append(args, platform.FormatTS(to))
+	}
+	return where, args, nil
+}
+
 // SummaryWindowWithP95 is SummaryWindow with the p95 latency scan optional;
 // callers that only need aggregates (e.g. the previous-window comparison)
 // pass false to skip the extra query and leave P95LatencyMS at 0.
 func (s *Store) SummaryWindowWithP95(ctx context.Context, from, to time.Time, withP95 bool) (Summary, error) {
-	if !from.IsZero() && !to.IsZero() && from.After(to) {
-		return Summary{}, fmt.Errorf("%w: from is after to", ErrValidation)
+	where, args, err := windowWhere(from, to, false)
+	if err != nil {
+		return Summary{}, err
 	}
 	var out Summary
 	var avg *float64
-	where := "started_at >= ?"
-	args := []any{platform.FormatTS(from)}
-	if !to.IsZero() {
-		where += " AND started_at < ?"
-		args = append(args, platform.FormatTS(to))
-	}
-	err := s.db.QueryRowContext(ctx, `
+	err = s.db.QueryRowContext(ctx, `
 		SELECT COUNT(*),
 		       COALESCE(SUM(CASE WHEN status = 200 AND error_code = '' THEN 1 ELSE 0 END), 0),
 		       AVG(latency_ms),
@@ -525,18 +544,12 @@ func (s *Store) SummaryWindowWithP95(ctx context.Context, from, to time.Time, wi
 // Count is O32: the number of request_log rows in the half-open window
 // [from, to). Zero bounds are open.
 func (s *Store) Count(ctx context.Context, from, to time.Time) (int64, error) {
-	if !from.IsZero() && !to.IsZero() && from.After(to) {
-		return 0, fmt.Errorf("%w: from is after to", ErrValidation)
+	where, args, err := windowWhere(from, to, false)
+	if err != nil {
+		return 0, err
 	}
-	where := "1=1"
-	var args []any
-	if !from.IsZero() {
-		where += " AND started_at >= ?"
-		args = append(args, platform.FormatTS(from))
-	}
-	if !to.IsZero() {
-		where += " AND started_at < ?"
-		args = append(args, platform.FormatTS(to))
+	if where == "" {
+		where = "1=1"
 	}
 	var n int64
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM request_log WHERE `+where, args...).Scan(&n); err != nil {

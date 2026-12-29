@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"goga/internal/platform"
+	"goga/pkg/paging"
 )
 
 // ErrRuleNotFound is returned when a routing rule id does not exist
@@ -276,17 +277,14 @@ func (s *Store) ruleExists(ctx context.Context, id int64) error {
 // ListRules is O19: paginated routing rules ORDER BY id ASC, each with its
 // target hop and ordered fallbacks.
 func (s *Store) ListRules(ctx context.Context, page, pageSize int) (RoutingRulesPage, error) {
-	if page < 1 {
-		return RoutingRulesPage{}, fmt.Errorf("%w: page must be >= 1", ErrValidation)
-	}
-	if pageSize < 1 || pageSize > 100 {
-		return RoutingRulesPage{}, fmt.Errorf("%w: page_size must be 1-100", ErrValidation)
+	if _, _, err := paging.Normalize(page, pageSize, 100); err != nil {
+		return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrValidation, err)
 	}
 	var total int64
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM routing_rules`).Scan(&total); err != nil {
 		return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	offset := (page - 1) * pageSize
+	offset := paging.Offset(page, pageSize)
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, identifier, created_at, updated_at FROM routing_rules ORDER BY id LIMIT ? OFFSET ?`, pageSize, offset)
 	if err != nil {

@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -77,11 +76,7 @@ func newEnv(t *testing.T, opts ...Option) *testEnv {
 // that need the async writer to hold a batch longer than the default.
 func newEnvWithLogConfig(t *testing.T, logCfg usagelog.Config, opts ...Option) *testEnv {
 	t.Helper()
-	db, err := platform.Open(platform.Config{Path: filepath.Join(t.TempDir(), "goga.db")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := platform.OpenTestDB(t)
 
 	acc := access.New(db)
 	u, err := acc.CreateUser(context.Background(), "dev@example.com", "Dev")
@@ -137,15 +132,21 @@ func (e *testEnv) addProvider(baseURL string, keys ...string) {
 	}
 }
 
-func (e *testEnv) do(method, path, body, auth string) *http.Response {
-	e.t.Helper()
+// newRequest builds one JSON request with the shared test headers;
+// do and doFrom run it through the app with the shared test config.
+func (e *testEnv) newRequest(method, path, body, auth string) *http.Request {
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	if auth != "" {
 		req.Header.Set("Authorization", auth)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "test-client/1.0")
-	resp, err := e.app.Test(req, fiber.TestConfig{Timeout: 5 * time.Second})
+	return req
+}
+
+func (e *testEnv) do(method, path, body, auth string) *http.Response {
+	e.t.Helper()
+	resp, err := e.app.Test(e.newRequest(method, path, body, auth), fiberTestConfig())
 	if err != nil {
 		e.t.Fatal(err)
 	}

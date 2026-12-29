@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"testing"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -98,6 +99,18 @@ type DB struct {
 func (d *DB) Close() error {
 	_, _ = d.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	return d.DB.Close()
+}
+
+// OpenTestDB opens a fresh temporary database for one test and closes it on
+// cleanup (R12-10). It is the single test fixture for every package.
+func OpenTestDB(t *testing.T) *DB {
+	t.Helper()
+	db, err := Open(Config{Path: filepath.Join(t.TempDir(), "goga.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
 }
 
 // Path returns the database file path.
@@ -231,6 +244,38 @@ func (d *DB) recordVersion(version int, name string) error {
 // migrateV1toV2 rebuilds `users` without auth0_sub and reshapes `admins`
 // (data.md migration v1→v2). FKs are dropped for the swap and re-armed after,
 // so the old rows keep pointing at the new tables.
+// hasColumn reports whether table has a column named name.
+func (d *DB) hasColumn(table, name string) (bool, error) {
+	var n int
+	if err := d.QueryRow(
+		`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, table, name,
+	).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+// addColumnsIfMissing adds each (name, sql) pair to table when the column
+// is absent; a no-op for columns that already exist (idempotent migrations).
+func (d *DB) addColumnsIfMissing(table string, cols []struct {
+	name string
+	sql  string
+}) error {
+	for _, col := range cols {
+		has, err := d.hasColumn(table, col.name)
+		if err != nil {
+			return err
+		}
+		if has {
+			continue
+		}
+		if _, err := d.Exec(col.sql); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (d *DB) migrateV1toV2() error {
 	steps := []string{
 		`PRAGMA foreign_keys=OFF`,
@@ -281,13 +326,9 @@ func (d *DB) migrateV2toV3() error {
 	// A crash between the table swap and the schema_migrations insert leaves
 	// a v3-shaped admins table with version 3 unrecorded; re-running is a
 	// no-op once google_sub exists.
-	var hasGoogleSub int
-	if err := d.QueryRow(
-		`SELECT COUNT(*) FROM pragma_table_info('admins') WHERE name = 'google_sub'`,
-	).Scan(&hasGoogleSub); err != nil {
+	if has, err := d.hasColumn("admins", "google_sub"); err != nil {
 		return err
-	}
-	if hasGoogleSub > 0 {
+	} else if has {
 		return nil
 	}
 	steps := []string{
@@ -321,18 +362,11 @@ func (d *DB) migrateV2toV3() error {
 // 1..100) and provider_models is created. Idempotent: both steps are
 // no-ops when the column/table already exist.
 func (d *DB) migrateV3toV4() error {
-	var hasWeight int
-	if err := d.QueryRow(
-		`SELECT COUNT(*) FROM pragma_table_info('connections') WHERE name = 'weight'`,
-	).Scan(&hasWeight); err != nil {
+	if err := d.addColumnsIfMissing("connections", []struct {
+		name string
+		sql  string
+	}{{"weight", `ALTER TABLE connections ADD COLUMN weight INTEGER NOT NULL DEFAULT 10 CHECK (weight BETWEEN 1 AND 100)`}}); err != nil {
 		return err
-	}
-	if hasWeight == 0 {
-		if _, err := d.Exec(
-			`ALTER TABLE connections ADD COLUMN weight INTEGER NOT NULL DEFAULT 10 CHECK (weight BETWEEN 1 AND 100)`,
-		); err != nil {
-			return err
-		}
 	}
 	if _, err := d.Exec(`
 CREATE TABLE IF NOT EXISTS provider_models (
@@ -378,21 +412,14 @@ CREATE TABLE IF NOT EXISTS routing_rule_hops (
 )`); err != nil {
 		return err
 	}
-	for _, col := range []struct{ name, typ string }{
-		{"routing_rule_id", "INTEGER"},
-		{"resolved_model", "TEXT"},
-	} {
-		var has int
-		if err := d.QueryRow(
-			`SELECT COUNT(*) FROM pragma_table_info('request_log') WHERE name = ?`, col.name,
-		).Scan(&has); err != nil {
-			return err
-		}
-		if has == 0 {
-			if _, err := d.Exec(`ALTER TABLE request_log ADD COLUMN ` + col.name + ` ` + col.typ); err != nil {
-				return err
-			}
-		}
+	if err := d.addColumnsIfMissing("request_log", []struct {
+		name string
+		sql  string
+	}{
+		{"routing_rule_id", `ALTER TABLE request_log ADD COLUMN routing_rule_id INTEGER`},
+		{"resolved_model", `ALTER TABLE request_log ADD COLUMN resolved_model TEXT`},
+	}); err != nil {
+		return err
 	}
 	return nil
 }
@@ -419,13 +446,9 @@ CREATE TABLE IF NOT EXISTS api_key_routing_rules (
 )`); err != nil {
 		return err
 	}
-	var hasAllowed int
-	if err := d.QueryRow(
-		`SELECT COUNT(*) FROM pragma_table_info('api_keys') WHERE name = 'allowed_ips_json'`,
-	).Scan(&hasAllowed); err != nil {
+	if has, err := d.hasColumn("api_keys", "allowed_ips_json"); err != nil {
 		return err
-	}
-	if hasAllowed > 0 {
+	} else if has {
 		return nil
 	}
 	steps := []string{
@@ -477,28 +500,13 @@ CREATE TABLE IF NOT EXISTS api_key_routing_rules (
 // answered). Additive expand only; old rows read NULL. Idempotent: a table
 // already shaped v7 is left untouched.
 func (d *DB) migrateV6toV7() error {
-	cols := []struct {
+	return d.addColumnsIfMissing("request_log", []struct {
 		name string
 		sql  string
 	}{
 		{"client_ip", `ALTER TABLE request_log ADD COLUMN client_ip TEXT`},
 		{"ttft_ms", `ALTER TABLE request_log ADD COLUMN ttft_ms INTEGER CHECK (ttft_ms IS NULL OR ttft_ms >= 0)`},
-	}
-	for _, col := range cols {
-		var n int
-		if err := d.QueryRow(
-			`SELECT COUNT(*) FROM pragma_table_info('request_log') WHERE name = ?`, col.name,
-		).Scan(&n); err != nil {
-			return err
-		}
-		if n > 0 {
-			continue
-		}
-		if _, err := d.Exec(col.sql); err != nil {
-			return err
-		}
-	}
-	return nil
+	})
 }
 
 func (d *DB) versionApplied(v int) (bool, error) {
