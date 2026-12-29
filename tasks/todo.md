@@ -211,7 +211,7 @@ Checklist dari `plan.md §Routing v11`. Unit maju hanya bila proof command exit 
 ^- [x] R12-7 — Batch `saveConnections` (`SELECT id` + `DELETE ... IN`) (#11) (M, R12-6)
 ^- [x] R12-8 — Batch discovery multi-row + map case-folded (#11) (M, R12-7)
 ^- [x] R12-9 — Name-map `id→name` enrichment log (#11) (M, R12-8)
-- [ ] **CP-R12-2** — `make verify && ./scripts/verify.sh && go test -race ./...` (setelah R12-9)
+^- [x] **CP-R12-2** — `make verify && ./scripts/verify.sh && go test -race ./...` (setelah R12-9)
 ^- [x] R12-10 — `pkg/paging` + `windowWhere` + `hasColumn`/`addColumnsIfMissing` + `platform.OpenTestDB` + builder HTTP tes (#10) (L, CP-R12-2)
 ^- [x] R12-11 — Sumber tunggal reset period `pkg/periods` + generator TS/schema + `source-truth-check.sh` (#10) (M, R12-10)
 ^- [x] R12-12 — Clear timer copy `SecretBlock`/`DetailSheet` + `useAdminList` (#12, #10) (M, R12-11)
