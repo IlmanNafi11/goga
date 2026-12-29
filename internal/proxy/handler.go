@@ -39,17 +39,11 @@ const (
 	defaultIdleTimeout    = 120 * time.Second
 )
 
-// Option configures a Proxy; the zero-value defaults are the contract values.
-type Option func(*Proxy)
-
-// WithConnectTimeout overrides the provider connect/response-header timeout.
-func WithConnectTimeout(d time.Duration) Option {
-	return func(p *Proxy) { p.connectTimeout = d }
-}
-
-// WithIdleTimeout overrides the streaming idle timeout.
-func WithIdleTimeout(d time.Duration) Option {
-	return func(p *Proxy) { p.idleTimeout = d }
+// Timeouts configures the per-attempt bounds; a zero or negative duration
+// keeps the contract default (connect/response-header 10 s, stream idle 120 s).
+type Timeouts struct {
+	Connect time.Duration
+	Idle    time.Duration
 }
 
 // Proxy is the gateway handler with its selection state.
@@ -65,12 +59,19 @@ type Proxy struct {
 	idleTimeout    time.Duration
 }
 
-// New wires the proxy over the three core boundaries.
-func New(a *access.Store, r *registry.Store, l *usagelog.Store, opts ...Option) *Proxy {
+// New wires the proxy over the three core boundaries. timeouts is optional and
+// taken by value; omitting it or passing zero fields uses the contract
+// defaults.
+func New(a *access.Store, r *registry.Store, l *usagelog.Store, timeouts ...Timeouts) *Proxy {
 	p := &Proxy{access: a, registry: r, log: l, fo: newFailover(0), limiter: newRateLimiter(),
 		connectTimeout: defaultConnectTimeout, idleTimeout: defaultIdleTimeout}
-	for _, o := range opts {
-		o(p)
+	if len(timeouts) > 0 {
+		if timeouts[0].Connect > 0 {
+			p.connectTimeout = timeouts[0].Connect
+		}
+		if timeouts[0].Idle > 0 {
+			p.idleTimeout = timeouts[0].Idle
+		}
 	}
 	p.client = &http.Client{
 		Transport: &http.Transport{

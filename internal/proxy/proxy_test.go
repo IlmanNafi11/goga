@@ -67,14 +67,14 @@ type testEnv struct {
 	rawKey string
 }
 
-func newEnv(t *testing.T, opts ...Option) *testEnv {
+func newEnv(t *testing.T, timeouts ...Timeouts) *testEnv {
 	t.Helper()
-	return newEnvWithLogConfig(t, usagelog.Config{FlushInterval: 20 * time.Millisecond}, opts...)
+	return newEnvWithLogConfig(t, usagelog.Config{FlushInterval: 20 * time.Millisecond}, timeouts...)
 }
 
 // newEnvWithLogConfig is newEnv with an explicit Usage Log config, for tests
 // that need the async writer to hold a batch longer than the default.
-func newEnvWithLogConfig(t *testing.T, logCfg usagelog.Config, opts ...Option) *testEnv {
+func newEnvWithLogConfig(t *testing.T, logCfg usagelog.Config, timeouts ...Timeouts) *testEnv {
 	t.Helper()
 	db := platform.OpenTestDB(t)
 
@@ -96,7 +96,7 @@ func newEnvWithLogConfig(t *testing.T, logCfg usagelog.Config, opts ...Option) *
 	t.Cleanup(ul.Close)
 
 	env := &testEnv{t: t, db: db, access: acc, registry: reg, usagelog: ul, userID: u.ID, rawKey: issued.APIKey}
-	env.proxy = New(acc, reg, ul, opts...)
+	env.proxy = New(acc, reg, ul, timeouts...)
 	env.app = fiber.New()
 	// The in-memory test connection always reports peer 0.0.0.0; tests that
 	// exercise the allowed-IPs policy pass the intended socket peer via this
@@ -445,7 +445,7 @@ func TestFailoverOnConnectError(t *testing.T) {
 	goodSrv := httptest.NewServer(good)
 	defer goodSrv.Close()
 
-	e := newEnv(t, WithConnectTimeout(500*time.Millisecond))
+	e := newEnv(t, Timeouts{Connect: 500 * time.Millisecond})
 	e.addProvider(localURL(deadURL)+"/v1", "sk-dead-123456789")
 	e.addProvider(localURL(goodSrv.URL)+"/v1", "sk-good-123456789")
 
