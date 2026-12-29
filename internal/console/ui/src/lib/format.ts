@@ -131,17 +131,9 @@ export function formatProbeLatency(ms: number): string {
 }
 
 /** Reset-period codes (contracts O26-O29) in display order. */
-export const RESET_PERIODS: { code: string; label: string; short: string }[] = [
-  { code: "1m", label: "Every minute", short: "min" },
-  { code: "5m", label: "Every 5 minutes", short: "5 min" },
-  { code: "15m", label: "Every 15 minutes", short: "15 min" },
-  { code: "30m", label: "Every 30 minutes", short: "30 min" },
-  { code: "1h", label: "Hourly", short: "hr" },
-  { code: "6h", label: "Every 6 hours", short: "6 hr" },
-  { code: "1d", label: "Daily", short: "day" },
-  { code: "7d", label: "Weekly", short: "wk" },
-  { code: "30d", label: "Monthly", short: "mo" },
-]
+import { RESET_PERIODS } from "@/lib/resetPeriods"
+
+export { RESET_PERIODS, type ResetPeriod } from "@/lib/resetPeriods"
 
 function resetPeriodShort(code: string | null | undefined): string {
   if (!code) return ""

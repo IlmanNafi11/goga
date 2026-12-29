@@ -18,13 +18,18 @@ import (
 
 	"goga/internal/platform"
 	"goga/pkg/paging"
+	"goga/pkg/periods"
 )
 
-// ValidPeriods are the nine reset-period codes (schema CHECK + contracts O26-O29).
-var ValidPeriods = map[string]bool{
-	"1m": true, "5m": true, "15m": true, "30m": true, "1h": true,
-	"6h": true, "1d": true, "7d": true, "30d": true,
-}
+// ValidPeriods is derived from pkg/periods, the single source of truth for
+// the nine reset-period codes (schema CHECK + contracts O26-O29).
+var ValidPeriods = func() map[string]bool {
+	out := make(map[string]bool, len(periods.All))
+	for _, p := range periods.All {
+		out[p.Code] = true
+	}
+	return out
+}()
 
 const (
 	virtualKeyNameMax            = 64

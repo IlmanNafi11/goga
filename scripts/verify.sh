@@ -32,6 +32,8 @@ stage lint "contract-check.sh"
 ./scripts/contract-check.sh || failed lint
 stage lint "data-check.sh"
 ./scripts/data-check.sh || failed lint
+stage lint "source-truth-check.sh"
+./scripts/source-truth-check.sh || failed lint
 
 # 4. UI unit + browser layout gates. Preconditions are visible: when bun or
 # Chromium is absent the stage reports SKIP instead of silently passing.
