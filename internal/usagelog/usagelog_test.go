@@ -3,7 +3,6 @@ package usagelog
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,11 +12,7 @@ import (
 
 func newStore(t *testing.T, tune func(*Config)) *fixture {
 	t.Helper()
-	db, err := platform.Open(platform.Config{Path: filepath.Join(t.TempDir(), "goga.db")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := platform.OpenTestDB(t)
 	seed, err := db.Exec(`INSERT INTO users(email, created_at, updated_at) VALUES('a@example.com','2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`)
 	if err != nil {
 		t.Fatal(err)
@@ -460,6 +455,14 @@ func TestSummaryWindowP95SplitAndCount(t *testing.T) {
 	// Nearest-rank p95 over 10 values = rank ceil(9.5) = 10 -> 1000.
 	if sum.P95LatencyMS != 1000 {
 		t.Fatalf("p95 = %d, want 1000", sum.P95LatencyMS)
+	}
+	// R12-1: withP95=false must return identical aggregates with P95LatencyMS 0.
+	noP95, err := s.SummaryWindowWithP95(ctx, now.Add(-24*time.Hour), now, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noP95 != (func() Summary { s2 := sum; s2.P95LatencyMS = 0; return s2 }()) {
+		t.Fatalf("no-p95 summary = %+v, want %+v", noP95, sum)
 	}
 	// Summary (open-ended) includes the old row too: 11 values -> rank ceil(10.45) = 11 -> 99999.
 	all, err := s.SummaryWindow(ctx, now.Add(-48*time.Hour), time.Time{})

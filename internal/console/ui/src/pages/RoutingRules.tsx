@@ -2,10 +2,12 @@ import * as React from "react"
 import { Ellipsis, Pencil, Play, Plus, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 import { api, ApiError, isAbort } from "@/lib/api"
+import { useAdminList } from "@/hooks/useAdminList"
 import type { RoutingRuleView, RoutingRulesPage, RuleProbeResult } from "@/lib/types"
 import { formatTime } from "@/lib/format"
 import { probeReason, ruleProbeToastCopy, useProbe } from "@/lib/probe"
 import { Button } from "@/components/ui/button"
+import { PageContainer } from "@/components/layout/page-container"
 import { InlineError } from "@/components/ui/inline-error"
 import { PAGE_SIZE } from "@/lib/constants"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -61,51 +63,28 @@ function HopLine({ hop, label }: { hop: RoutingRuleView["target"]; label?: strin
  * backed by O20/O22 (plus O18 single-hop probe).
  */
 export function RoutingRules() {
-  const [rules, setRules] = React.useState<RoutingRuleView[]>([])
-  const [total, setTotal] = React.useState(0)
-  const [page, setPage] = React.useState(1)
-  const [pageSize, setPageSize] = React.useState(PAGE_SIZE)
-  const [loading, setLoading] = React.useState(true)
-  const [error, setError] = React.useState(false)
-
-  const [dialogOpen, setDialogOpen] = React.useState(false)
-  const [editing, setEditing] = React.useState<RoutingRuleView | null>(null)
-  const [deleteTarget, setDeleteTarget] = React.useState<RoutingRuleView | null>(null)
-  const [deleting, setDeleting] = React.useState(false)
-  const [deleteError, setDeleteError] = React.useState("")
-  const { probing, runProbe: runProbeRequest } = useProbe()
-
-  const load = React.useCallback(async (wantPage: number, wantSize: number) => {
-    setLoading(true)
-    setError(false)
-    try {
+  const fetchRules = React.useCallback(
+    async (wantPage: number, wantSize: number) => {
       const out = await api<RoutingRulesPage>(
         `/routing-rules?page=${wantPage}&page_size=${wantSize}`,
       )
-      const list = out.rules ?? []
-      // If the current page became empty after a delete, step back one page.
-      if (list.length === 0 && out.total > 0 && wantPage > 1) {
-        const lastPage = Math.max(1, Math.ceil(out.total / wantSize))
-        if (lastPage !== wantPage) {
-          await load(lastPage, wantSize)
-          return
-        }
-      }
-      setRules(list)
-      setTotal(out.total ?? 0)
-      setPage(out.page ?? wantPage)
-    } catch {
-      setError(true)
-      setRules([])
-    } finally {
-      setLoading(false)
-    }
+      return { items: out.rules ?? [], page: out }
+    },
+    [],
+  )
+  const deleteRuleById = React.useCallback(async (id: number) => {
+    await api(`/routing-rules/${id}`, { method: "DELETE" })
   }, [])
-
-  React.useEffect(() => {
-    void load(page, pageSize)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [page, pageSize])
+  const {
+    items: rules, total, page, setPage, pageSize, setPageSize,
+    loading, error, load,
+    deleteTarget, setDeleteTarget, deleting, deleteError, setDeleteError, confirmDelete,
+    handleDeleteOpenChange,
+  } = useAdminList<RoutingRuleView, RoutingRulesPage>(fetchRules, deleteRuleById,
+    { deleted: "Rule deleted", deleteFailed: "Could not delete routing rule" }, PAGE_SIZE)
+  const [dialogOpen, setDialogOpen] = React.useState(false)
+  const [editing, setEditing] = React.useState<RoutingRuleView | null>(null)
+  const { probing, runProbe: runProbeRequest } = useProbe()
 
   const runProbe = (rule: RoutingRuleView) => {
     // 30 s per hop (1 target + fallbacks).
@@ -140,22 +119,6 @@ export function RoutingRules() {
     })
   }
 
-  const deleteRule = async (rule: RoutingRuleView) => {
-    if (deleting) return
-    setDeleting(true)
-    setDeleteError("")
-    try {
-      await api(`/routing-rules/${rule.id}`, { method: "DELETE" })
-      setDeleteTarget(null)
-      toast.success("Rule deleted")
-      await load(page, pageSize)
-    } catch (e) {
-      setDeleteError(e instanceof ApiError ? e.message : "Could not delete routing rule")
-    } finally {
-      setDeleting(false)
-    }
-  }
-
   const openCreate = () => {
     setEditing(null)
     setDialogOpen(true)
@@ -168,6 +131,7 @@ export function RoutingRules() {
   const caption = `${total} ${total === 1 ? "rule" : "rules"} · clients call the rule identifier instead of a model id`
 
   return (
+    <PageContainer>
     <div className="flex flex-col gap-5">
       {/* Phone top bar (specs/routing-rules.md) */}
       <header className="flex flex-col gap-2 md:hidden">
@@ -449,7 +413,7 @@ export function RoutingRules() {
         }}
       />
 
-      <AlertDialog open={deleteTarget !== null} onOpenChange={(o) => !o && !deleting && setDeleteTarget(null)}>
+      <AlertDialog open={deleteTarget !== null} onOpenChange={handleDeleteOpenChange}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete rule {deleteTarget?.identifier}?</AlertDialogTitle>
@@ -469,7 +433,7 @@ export function RoutingRules() {
               disabled={deleting}
               onClick={(ev) => {
                 ev.preventDefault()
-                if (deleteTarget) void deleteRule(deleteTarget)
+                if (deleteTarget) void confirmDelete(deleteTarget)
               }}
             >
               {deleting ? "Deleting…" : "Delete rule"}
@@ -478,5 +442,6 @@ export function RoutingRules() {
         </AlertDialogContent>
       </AlertDialog>
     </div>
+    </PageContainer>
   )
 }

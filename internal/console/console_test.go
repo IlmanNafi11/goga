@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -50,11 +49,7 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	db, err := platform.Open(platform.Config{Path: filepath.Join(t.TempDir(), "goga.db")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	db := platform.OpenTestDB(t)
 	acc := access.New(db)
 	reg, err := registry.New(db, make([]byte, 32))
 	if err != nil {
@@ -739,6 +734,85 @@ func TestProviderProbeAPI(t *testing.T) {
 	}
 	if e.logCount(t) != before {
 		t.Fatalf("failed probe wrote a request_log row")
+	}
+}
+
+// O34 (ADR-12): POST /admin/api/providers/{id}/models/refresh returns the
+// registry discovery result as HTTP 200, including ok:false upstream failures.
+func TestProviderModelRefresh(t *testing.T) {
+	status := 200
+	models := `{"object":"list","data":[{"id":"gpt-4o"},{"id":"gpt-4o-mini"}]}`
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" || r.Method != http.MethodGet {
+			t.Errorf("upstream = %s %s", r.Method, r.URL.Path)
+		}
+		w.WriteHeader(status)
+		if status == 200 {
+			io.WriteString(w, models)
+		}
+	}))
+	defer up.Close()
+	base := strings.Replace(up.URL, "127.0.0.1", "localhost", 1) + "/v1"
+
+	e := newEnv(t)
+	resp, v := e.do(http.MethodPut, "/admin/api/providers/0",
+		`{"name":"refresh","base_url":"`+base+`","connections":[{"api_key":"sk-refresh-secret-123456","enabled":true}]}`, "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("create provider = %d %v", resp.StatusCode, v)
+	}
+	pid := toJS(v["id"])
+	path := "/admin/api/providers/" + pid + "/models/refresh"
+
+	// Invalid requests use the common envelope.
+	resp, v = e.do(http.MethodPost, "/admin/api/providers/abc/models/refresh", "", "ok")
+	if resp.StatusCode != 422 || errorCode(t, v) != "validation_failed" {
+		t.Fatalf("non-numeric provider = %d %v", resp.StatusCode, v)
+	}
+	resp, v = e.do(http.MethodPost, "/admin/api/providers/9999/models/refresh", "", "ok")
+	if resp.StatusCode != 404 || errorCode(t, v) != "provider_not_found" {
+		t.Fatalf("unknown provider = %d %v", resp.StatusCode, v)
+	}
+	resp, v = e.do(http.MethodPost, path, "", "")
+	if resp.StatusCode != 401 || errorCode(t, v) != "unauthorized_admin" {
+		t.Fatalf("no session = %d %v", resp.StatusCode, v)
+	}
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete} {
+		resp, v = e.do(method, path, "", "ok")
+		if resp.StatusCode != 404 || errorCode(t, v) != "not_found" {
+			t.Fatalf("%s refresh = %d %v", method, resp.StatusCode, v)
+		}
+	}
+
+	// Seed a manual model, then refresh: new ids added, stale id removed.
+	resp, v = e.do(http.MethodPost, "/admin/api/providers/"+pid+"/models",
+		`{"model":"glm-5.3-flash","context_tokens":128000,"input_cost":2.5}`, "ok")
+	if resp.StatusCode != 201 {
+		t.Fatalf("seed model = %d %v", resp.StatusCode, v)
+	}
+	before := e.logCount(t)
+	resp, v = e.do(http.MethodPost, path, "", "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("refresh = %d %v", resp.StatusCode, v)
+	}
+	if v["ok"] != true || v["added"] != float64(2) || v["removed"] != float64(1) || v["fetched"] != float64(2) || v["total"] != float64(2) || v["error_code"] != "" {
+		t.Fatalf("refresh body = %v", v)
+	}
+	resp, v = e.do(http.MethodGet, "/admin/api/providers/"+pid+"/models?page=1&page_size=10", "", "ok")
+	if v["total"] != float64(2) {
+		t.Fatalf("models after refresh = %v", v)
+	}
+	if e.logCount(t) != before {
+		t.Fatalf("refresh wrote a request_log row")
+	}
+
+	// Upstream 401 is 200 ok:false with the closed code, DB unchanged.
+	status = 401
+	resp, v = e.do(http.MethodPost, path, "", "ok")
+	if resp.StatusCode != 200 || v["ok"] != false || v["error_code"] != "invalid_api_key" || v["removed"] != float64(0) {
+		t.Fatalf("upstream 401 refresh = %d %v", resp.StatusCode, v)
+	}
+	if strings.Contains(toJS(v["message"]), "sk-refresh-secret") {
+		t.Fatalf("refresh leaked secret: %v", v["message"])
 	}
 }
 

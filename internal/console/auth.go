@@ -49,11 +49,7 @@ func failCode(c fiber.Ctx, status int, code openaiapi.Code, message string) erro
 	}
 	c.Status(status)
 	c.Set("Content-Type", "application/json")
-	b, err := json.Marshal(openaiapi.NewError(reqID, code, message))
-	if err != nil {
-		return c.SendString(`{"error":{"message":"internal","type":"server_error","code":"internal_error","param":null,"request_id":""}}`)
-	}
-	return c.Send(b)
+	return c.Send(openaiapi.MarshalEnvelope(openaiapi.NewError(reqID, code, message)))
 }
 
 // Default Google endpoints (ADR-7).

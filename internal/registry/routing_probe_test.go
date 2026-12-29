@@ -209,6 +209,39 @@ func TestProbeRuleUnknownAndNoLog(t *testing.T) {
 	}
 }
 
+// ProbeRule (O24): a DB failure during preload must not abort the whole
+// request — each hop reports provider_unavailable and ProbeRule returns
+// no error (pre-R12-6 semantics, preserved by the per-hop fallback).
+func TestProbeRulePreloadFailureFallsBackPerHop(t *testing.T) {
+	_, targetSrv := newProbeRecorder(t, 200)
+	s, p1, _ := newProbeRoutingStore(t, targetSrv, targetSrv)
+	ctx := context.Background()
+	rule, err := s.CreateRule(ctx, RoutingRuleInput{
+		Identifier: "rule-db-down",
+		Target:     RoutingHopInput{ProviderID: p1.ID, Model: "gpt-4o"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Break only the preload's model lookup: GetRule (routing tables) still
+	// works, but registeredModelPairs fails, so ProbeRule must fall back to
+	// per-hop lookups, where modelRegistered now fails per hop.
+	if _, err := s.db.Exec(`DROP TABLE provider_models`); err != nil {
+		t.Fatalf("DROP TABLE provider_models: %v", err)
+	}
+
+	res, err := s.ProbeRule(ctx, rule.ID)
+	if err != nil {
+		t.Fatalf("ProbeRule with broken store = %v, want no error (per-hop provider_unavailable)", err)
+	}
+	if res.OK || res.Answered != nil || len(res.Hops) != 1 {
+		t.Fatalf("result = %+v, want ok=false, answered=nil, 1 hop", res)
+	}
+	if res.Hops[0].ErrorCode != "provider_unavailable" || res.Hops[0].HTTPStatus != 0 {
+		t.Fatalf("hop = %+v, want provider_unavailable with http_status 0", res.Hops[0])
+	}
+}
+
 // probeRecorder stubs a provider, recording model ids and calls.
 type probeRecorder struct {
 	ch     chan string

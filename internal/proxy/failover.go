@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"goga/internal/registry"
+	"goga/pkg/weighted"
 )
 
 // maxAttempts is the contract bound (O1): total upstream tries, pre-first-byte.
@@ -46,16 +47,9 @@ func (f *failover) order(conns []registry.Connection, live []registry.Connection
 	}
 
 	f.mu.Lock()
-	if len(f.weights) > 0 {
-		livemap := make(map[int64]struct{}, len(live))
-		for _, c := range live {
-			livemap[c.ID] = struct{}{}
-		}
-		for id := range f.weights {
-			if _, ok := livemap[id]; !ok {
-				delete(f.weights, id)
-			}
-		}
+	livemap := make(map[int64]bool, len(live))
+	for _, c := range live {
+		livemap[c.ID] = true
 	}
 	now := f.now()
 	until := make(map[int64]time.Time, len(f.cooldown))
@@ -66,28 +60,16 @@ func (f *failover) order(conns []registry.Connection, live []registry.Connection
 			delete(f.cooldown, id)
 		}
 	}
-
-	first := -1
-	best := 0
-	total := 0
+	ids := make([]int64, n)
+	weights := make([]int, n)
 	for i, c := range conns {
-		w := c.Weight
-		if w <= 0 {
-			w = 1
-		}
-		f.weights[c.ID] += w
-		total += w
-		if _, cooling := until[c.ID]; cooling {
-			continue // cooled-down connections go last, but keep their weight state
-		}
-		if first == -1 || f.weights[c.ID] > best {
-			first = i
-			best = f.weights[c.ID]
-		}
+		ids[i], weights[i] = c.ID, c.Weight
 	}
-	if first >= 0 {
-		f.weights[conns[first].ID] -= total
-	} else {
+	first := weighted.PickIndex(ids, weights, livemap, f.weights, func(id int64) bool {
+		_, cooling := until[id]
+		return cooling
+	})
+	if first < 0 {
 		// Every connection is cooling: keep them all as a last resort in input
 		// order and preserve rotation.
 		first = 0

@@ -14,6 +14,7 @@ import {
   requestType,
 } from "@/lib/format"
 import { cn } from "@/lib/utils"
+import { PageContainer } from "@/components/layout/page-container"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -304,6 +305,7 @@ export function Dashboard() {
       : "—"
 
   return (
+    <PageContainer>
     <div className="flex flex-col gap-4 md:gap-6">
       {/* Phone top bar (Straye 390) */}
       <header className="flex items-center justify-between gap-3 md:hidden">
@@ -465,5 +467,6 @@ export function Dashboard() {
         )}
       </TableCard>
     </div>
+    </PageContainer>
   )
 }

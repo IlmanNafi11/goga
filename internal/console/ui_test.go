@@ -104,6 +104,8 @@ func TestUIPageServed(t *testing.T) {
 		"Sign in to Goga", "Continue with Google", "/admin/api/auth/google",
 		"Total requests", "Success rate", "Avg latency", "Total tokens", "Recent requests",
 		"Add new provider", "Refresh models", "Add model", "Probe",
+		"Fetching…", "Fetched ", "Removed ", "Models already up to date.",
+		"Could not fetch models from the provider.", "/models/refresh",
 		"Weight must be a whole number from 1 to 100.",
 		"Probe passed — ", "Probe failed — ", "Waiting for the first token (max 30 s)",
 		"Delete key ", "Delete model ",

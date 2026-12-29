@@ -7,7 +7,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { RESET_PERIODS } from "@/lib/format"
+import { RESET_PERIODS } from "@/lib/resetPeriods"
 import { cn } from "@/lib/utils"
 
 export interface RateLimitRowProps {

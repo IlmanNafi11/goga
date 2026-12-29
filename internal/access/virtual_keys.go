@@ -17,13 +17,19 @@ import (
 	"time"
 
 	"goga/internal/platform"
+	"goga/pkg/paging"
+	"goga/pkg/periods"
 )
 
-// ValidPeriods are the nine reset-period codes (schema CHECK + contracts O26-O29).
-var ValidPeriods = map[string]bool{
-	"1m": true, "5m": true, "15m": true, "30m": true, "1h": true,
-	"6h": true, "1d": true, "7d": true, "30d": true,
-}
+// ValidPeriods is derived from pkg/periods, the single source of truth for
+// the nine reset-period codes (schema CHECK + contracts O26-O29).
+var ValidPeriods = func() map[string]bool {
+	out := make(map[string]bool, len(periods.All))
+	for _, p := range periods.All {
+		out[p.Code] = true
+	}
+	return out
+}()
 
 const (
 	virtualKeyNameMax            = 64
@@ -241,17 +247,14 @@ func (s *Store) CreateVirtualKey(ctx context.Context, in VirtualKeyInput) (Issue
 
 // ListVirtualKeys is O26: paginated keys ordered by id ASC with their grants.
 func (s *Store) ListVirtualKeys(ctx context.Context, page, pageSize int) (VirtualKeysPage, error) {
-	if page < 1 {
-		return VirtualKeysPage{}, fmt.Errorf("%w: page must be >= 1", ErrValidation)
-	}
-	if pageSize < 1 || pageSize > 100 {
-		return VirtualKeysPage{}, fmt.Errorf("%w: page_size must be 1-100", ErrValidation)
+	if _, _, err := paging.Normalize(page, pageSize, 100); err != nil {
+		return VirtualKeysPage{}, fmt.Errorf("%w: %v", ErrValidation, err)
 	}
 	var total int64
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM api_keys`).Scan(&total); err != nil {
 		return VirtualKeysPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	offset := (page - 1) * pageSize
+	offset := paging.Offset(page, pageSize)
 	rows, err := s.db.QueryContext(ctx, `SELECT `+virtualKeyCols+` FROM api_keys ORDER BY id LIMIT ? OFFSET ?`, pageSize, offset)
 	if err != nil {
 		return VirtualKeysPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
@@ -774,7 +777,7 @@ func (s *Store) grantIDs(ctx context.Context, table, col string, keyID int64) ([
 }
 
 func grantMap(ctx context.Context, db *platform.DB, table, col string, page, pageSize int) (map[int64][]int64, error) {
-	offset := (page - 1) * pageSize
+	offset := paging.Offset(page, pageSize)
 	rows, err := db.QueryContext(ctx, `SELECT g.api_key_id, g.`+col+`
 		FROM `+table+` g
 		JOIN (SELECT id FROM api_keys ORDER BY id LIMIT ? OFFSET ?) k ON k.id = g.api_key_id

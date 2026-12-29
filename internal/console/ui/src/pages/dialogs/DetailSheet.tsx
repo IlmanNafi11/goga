@@ -29,13 +29,18 @@ function rowKey(r: LogRow): string {
 
 export function DetailSheet({ row, onClose }: { row: LogRow | null; onClose: () => void }) {
   const [copied, setCopied] = React.useState(false)
+  const copyTimer = React.useRef<number | null>(null)
   React.useEffect(() => setCopied(false), [row])
+  React.useEffect(() => () => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+  }, [])
   const copyId = async () => {
     if (!row) return
     try {
       await navigator.clipboard.writeText(row.request_id)
       setCopied(true)
-      setTimeout(() => setCopied(false), 2000)
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+      copyTimer.current = window.setTimeout(() => setCopied(false), 2000)
     } catch {
       /* clipboard unavailable */
     }

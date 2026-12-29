@@ -9,6 +9,7 @@ CSS="$ROOT/internal/console/ui/src/styles/globals.css"
 ROOT_JSX="$ROOT/internal/console/ui/src/pages/Providers.tsx"
 ROOT_SECTION_KEYS_JSX="$ROOT/internal/console/ui/src/pages/sections/ProviderKeysSection.tsx"
 ROOT_SECTION_MODELS_JSX="$ROOT/internal/console/ui/src/pages/sections/ProviderModelsSection.tsx"
+ROOT_SECTION_SUBNAV_JSX="$ROOT/internal/console/ui/src/pages/sections/ProviderSubNav.tsx"
 fail=0
 bad() { printf 'FAIL: %s\n' "$*"; fail=1; }
 ok() { printf 'PASS: %s\n' "$*"; }
@@ -17,6 +18,7 @@ ok() { printf 'PASS: %s\n' "$*"; }
 [ -f "$ROOT_JSX" ] || { printf 'FAIL: missing %s\n' "$ROOT_JSX"; exit 1; }
 [ -f "$ROOT_SECTION_KEYS_JSX" ] || { printf 'FAIL: missing %s\n' "$ROOT_SECTION_KEYS_JSX"; exit 1; }
 [ -f "$ROOT_SECTION_MODELS_JSX" ] || { printf 'FAIL: missing %s\n' "$ROOT_SECTION_MODELS_JSX"; exit 1; }
+[ -f "$ROOT_SECTION_SUBNAV_JSX" ] || { printf 'FAIL: missing %s\n' "$ROOT_SECTION_SUBNAV_JSX"; exit 1; }
 [ -f "$TOKENS" ] || { printf 'FAIL: missing %s\n' "$TOKENS"; exit 1; }
 
 python3 - "$TOKENS" "$CSS" <<'PY' || fail=1
@@ -80,7 +82,17 @@ PY
 # Straye Providers artboard (recorded 2026-12-26 from get_jsx/get_computed_styles).
 for want in 'OpenAI-compatible endpoints' 'traffic split by weight · disabled keys are skipped' \
             'Add new provider' 'Refresh models' 'Add model' 'Probe' 'Cache read' 'Cache write'; do
-  grep -q "$want" "$ROOT_JSX" "$ROOT_SECTION_KEYS_JSX" "$ROOT_SECTION_MODELS_JSX" && ok "Providers page has '$want'" || bad "Providers page missing '$want'"
+  grep -q "$want" "$ROOT_JSX" "$ROOT_SECTION_KEYS_JSX" "$ROOT_SECTION_MODELS_JSX" "$ROOT_SECTION_SUBNAV_JSX" && ok "Providers page has '$want'" || bad "Providers page missing '$want'"
+done
+
+# R11-7: Refresh models must be wired, not a disabled placeholder.
+grep -q 'onClick={refreshModels}' "$ROOT_SECTION_MODELS_JSX" && ok 'Refresh models has a handler' || bad 'Refresh models has no handler'
+grep -q '/models/refresh' "$ROOT_JSX" "$ROOT_SECTION_MODELS_JSX" && ok 'Refresh models calls O34' || bad 'Refresh models does not call O34'
+# O34 contract: the UI aborts a hung refresh after 30 s.
+grep -q 'refreshRequest<ModelRefreshResult>' "$ROOT_JSX" && ok 'Refresh models uses the 30s abort wrapper' || bad 'Refresh models has no 30s abort'
+grep -q 'REFRESH_TIMEOUT_MS = 30_000' "$ROOT/internal/console/ui/src/lib/timeout.ts" && ok 'Refresh timeout is 30s' || bad 'Refresh timeout constant missing'
+for want in 'Fetching…' 'Models already up to date.' 'Could not fetch models from the provider.' 'The provider returned no models. Add one manually.'; do
+  grep -q "$want" "$ROOT_JSX" "$ROOT_SECTION_MODELS_JSX" && ok "Refresh copy has '$want'" || bad "Refresh copy missing '$want'"
 done
 
 # Straye parity: the Routing rules screen carries the list + dialog labels
@@ -101,11 +113,13 @@ VIRTUAL_DIALOG_JSX="$ROOT/internal/console/ui/src/pages/dialogs/VirtualKeyDialog
 VIRTUAL_SECRET_JSX="$ROOT/internal/console/ui/src/pages/dialogs/SecretBlock.tsx"
 VIRTUAL_RATE_JSX="$ROOT/internal/console/ui/src/components/ui/rate-limit-row.tsx"
 VIRTUAL_FORMAT_TS="$ROOT/internal/console/ui/src/lib/format.ts"
+VIRTUAL_RESET_TS="$ROOT/internal/console/ui/src/lib/resetPeriods.ts"
 [ -f "$VIRTUAL_JSX" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_JSX"; exit 1; }
 [ -f "$VIRTUAL_DIALOG_JSX" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_DIALOG_JSX"; exit 1; }
 [ -f "$VIRTUAL_SECRET_JSX" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_SECRET_JSX"; exit 1; }
 [ -f "$VIRTUAL_RATE_JSX" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_RATE_JSX"; exit 1; }
 [ -f "$VIRTUAL_FORMAT_TS" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_FORMAT_TS"; exit 1; }
+[ -f "$VIRTUAL_RESET_TS" ] || { printf 'FAIL: missing %s\n' "$VIRTUAL_RESET_TS"; exit 1; }
 for want in 'Create virtual key' 'Virtual key created' \
             'Store this key now. It will not be shown again.' \
             'Maximum tokens' 'Maximum requests' 'Maximum IPs' 'Allowed IPs'; do
@@ -114,8 +128,10 @@ done
 for want in 'Reset period'; do
   grep -q "$want" "$VIRTUAL_RATE_JSX" && ok "RateLimitRow has '$want'" || bad "RateLimitRow missing '$want'"
 done
+# RESET_PERIODS lives in resetPeriods.ts (generated from pkg/periods, R12-11);
+# format.ts only re-exports it. Grep the generated file, not the re-export.
 for want in 'Every 5 minutes' 'Every 6 hours'; do
-  grep -q "$want" "$VIRTUAL_FORMAT_TS" && ok "RESET_PERIODS has '$want'" || bad "RESET_PERIODS missing '$want'"
+  grep -q "$want" "$VIRTUAL_RESET_TS" && ok "RESET_PERIODS has '$want'" || bad "RESET_PERIODS missing '$want'"
 done
 
 # Straye parity: the Dashboard screen carries the Straye Dashboard artboard

@@ -31,7 +31,7 @@ Kode v2 yang dihapus bersama password flow: `invalid_credentials`, `password_req
 | O2 `Access.ValidateAPIKey` | Gateway Proxy | Access | Tidak ada (internal, satu caller) | `arch-check.sh` R3: hanya `internal/proxy`/`internal/console` yang boleh import Access |
 | O3 `Registry.Snapshot` | Gateway Proxy | Provider Registry | Admin Console (via CRUD, bukan Snapshot) | sama — R3 |
 | O4 `UsageLog.Submit` | Gateway Proxy | Usage Log | Tidak ada (internal, satu caller) | sama — R3 |
-| O5–O24, O26–O33 `/admin/api/*` | Admin Console (UI) | Access / Provider Registry / Usage Log | Tidak ada (single binary, tidak ada API publik admin) | R3 + binding hanya di `internal/console` |
+| O5–O24, O26–O34 `/admin/api/*` | Admin Console (UI) | Access / Provider Registry / Usage Log | Tidak ada (single binary, tidak ada API publik admin) | R3 + binding hanya di `internal/console` |
 | O25 `GET /v1/models` | Client coding eksternal (opencode, claude code, codex) | Gateway Proxy | Unknown (client publik) — sama dengan O1 | `request_log` menyimpan user-agent; discovery = query distinct user-agent sebelum perubahan breaking apa pun |
 
 Belum ada konsumen produksi (greenfield, repo kosong). `request_log` retensi 1 hari membatasi discovery window; untuk perubahan breaking `/v1` yang dipertanyakan, discovery dilakukan dengan query log sebelum perubahan, dan default-nya perubahan breaking ditolak — tambah operasi baru alih-alih mengubah yang lama.
@@ -787,6 +787,58 @@ Pemetaan alasan error yang ditampilkan UI (spec `specs/providers.md` Probe behav
 | Timeout | 0 | `provider_unavailable` | `No response within 30s` |
 | Tanpa connection enabled | 0 | `no_provider_configured` | `No enabled connection on this provider` |
 
+### O34 — `POST /admin/api/providers/{id}/models/refresh` (Admin Console → Provider Registry)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Operator menyelaraskan model list provider dengan `/models` upstream: id baru ditambahkan, id yang tidak lagi dikembalikan dihapus, baris yang tetap ada tidak diubah (context/biaya manual dipertahankan). Satu ADR-12; bukan auto-detect, bukan background prober |
+| **Input** | Path `id` (int64 provider), sesi admin; tanpa body. Satu connection enabled dipilih berbobot memakai state terpisah dari proxy |
+| **Output** | 200 `{"ok": bool, "provider_id": int64, "fetched": int, "added": int, "removed": int, "existing": int, "skipped": int, "total": int, "error_code": string, "message": string}`. `fetched` = jumlah id unik valid dari provider; `added` = id baru; `removed` = baris provider yang id-nya tidak lagi dikembalikan; `existing` = baris yang ada di kedua sisi (nilainya tidak diubah); `skipped` = id kosong/ > 200 karakter yang diabaikan; `total` = jumlah baris `provider_models` provider setelah sinkronisasi (atau jumlah sebelum saat gagal). Sukses: `ok:true`, `error_code:""`, `message:"OK"` |
+| **Failures** | Amplop biasa untuk request tidak valid: `unauthorized_admin` 401; `forbidden_admin` 403; `invalid_request` 400; `validation_failed` 422 (id provider bukan angka); `provider_not_found` 404; `internal_error` 500. Kegagalan operasional upstream (401/404/429/5xx/timeout/JSON invalid/tanpa connection) → HTTP 200 `ok:false` dengan `error_code` tertutup: `invalid_api_key`, `not_found`, `rate_limited`, `provider_unavailable`, `no_provider_configured`; `message` ringkas, tanpa secret/body mentah, DB tidak berubah |
+| **Idempotency** | Sinkronisasi penuh bersifat idempoten untuk isi: refresh kedua menghasilkan `added:0`, `removed:0`, `existing = fetched`. Setiap panggilan tetap satu GET upstream; tanpa retry otomatis, tanpa `request_log` |
+| **Timeout & retry** | Timeout server 10 s, body upstream dibatasi 2 MiB, maks 1000 id unik; tanpa retry; UI membatalkan request setelah 30 s |
+| **Volume** | ≤ 1 rps per provider, satu klik operator; payload respons ≤ 4 KB |
+
+Contoh request:
+
+```json
+{"provider_id": 1}
+```
+
+Contoh response (200, sukses):
+
+```json
+{
+  "ok": true,
+  "provider_id": 1,
+  "fetched": 42,
+  "added": 2,
+  "removed": 1,
+  "existing": 40,
+  "skipped": 0,
+  "total": 42,
+  "error_code": "",
+  "message": "OK"
+}
+```
+
+Contoh response (200, upstream menolak key):
+
+```json
+{
+  "ok": false,
+  "provider_id": 1,
+  "fetched": 0,
+  "added": 0,
+  "removed": 0,
+  "existing": 0,
+  "skipped": 0,
+  "total": 41,
+  "error_code": "invalid_api_key",
+  "message": "API key rejected."
+}
+```
+
 ### O19 — `GET /admin/api/routing-rules` (Admin Console → Provider Registry)
 
 | Field | Isi |
@@ -1491,6 +1543,8 @@ Contoh response (200):
   - **ADR-8 (2026-12-26)**: menambah field opsional `weight` (1..100, default 10) pada connection di O7 dan pada output `ConnectionView`, menambah `Weight` pada O3 snapshot, dan menambah ops baru O14–O18 (`GET/POST /admin/api/providers/{id}/models`, `PUT/DELETE /admin/api/providers/{id}/models/{model_id}`, `POST /admin/api/providers/{id}/probe`). Klasifikasi: **non-breaking** (field opsional tambahan; caller lama mengabaikan `weight`; tanpa kode error baru; tanpa mengubah urutan/default field lama). Tidak ada consumer yang berhenti bekerja — sesuai [ADR-4](decisions/ADR-4-additive-contract-evolution.md).
   - **ADR-9 (2026-12-27)**: menambah ops baru O19–O24 (`GET/POST /admin/api/routing-rules`, `GET/PUT/DELETE /admin/api/routing-rules/{id}`, `POST /admin/api/routing-rules/{id}/probe`), menambah O25 `GET /v1/models`, menambah field nullable `routing_rule_id` + `resolved_model` pada baris O8/O12 (additive), dan memperluas O1 agar `model` yang cocok dengan rule identifier di-resolve ke hop rule. Klasifikasi: **non-breaking** untuk O1/O8/O12 (field tambahan nullable, perilaku model mentah tidak berubah; `/v1/models` sebelumnya 404 `unsupported_endpoint`, sekarang operasi baru tanpa mengubah bentuk error). Tidak ada kode error baru (memakai `conflict`, `not_found`, `provider_not_found`, `validation_failed`, `invalid_request`, `unauthorized_admin`, `forbidden_admin`).
   - **ADR-10 (2026-12-27)**: menambah ops baru O26–O30 (`GET/POST /admin/api/virtual-keys`, `GET/PUT/DELETE /admin/api/virtual-keys/{id}`) dan memperbarui O1 (penegakan allowed IP, rate limit, scope virtual key; `X-Forwarded-For` diabaikan), O2 (`VirtualKeyPolicy`), O25 (`/v1/models` terfilter scope per key), dan O5 (tetap, `expires_at` wajib, key tanpa scope = legacy unrestricted — dokumentasi sebagai O31). Kode error baru: `model_not_allowed` (403), `ip_not_allowed` (403); `rate_limited` dipakai ulang. Klasifikasi: **breaking** untuk daftar kode error (dua kode baru; caller yang switch ekshaustif melihat branch baru) dan untuk O25/O1 pada key ber-scope (key tanpa grant tetap melihat semua seperti sebelumnya — perilaku legacy dipertahankan), diizinkan karena belum ada consumer produksi (`/v1` hanya client OpenAI-compatible yang tidak switch kode Goga; admin API hanya UI bawaan) — sesuai [ADR-4](decisions/ADR-4-additive-contract-evolution.md) dan [ADR-10](decisions/ADR-10-virtual-keys.md). O26–O30 sendiri additive (operasi baru).
+
+  - **ADR-12 (2026-12-28)**: menambah operasi baru O34 `POST /admin/api/providers/{id}/models/refresh` — sinkronisasi penuh id model (`added`, `removed`, `existing` tanpa menimpa context/biaya manual), satu connection enabled berbobot, timeout 10 s, body ≤ 2 MiB, ≤ 1000 id, kegagalan upstream 200 `ok:false` memakai kode tertutup O18. Klasifikasi: **non-breaking** (operasi baru, tanpa kode error baru, tanpa perubahan skema; caller lama mengabaikan operasi ini) — sesuai [ADR-4](decisions/ADR-4-additive-contract-evolution.md).
 
 ## Check
 

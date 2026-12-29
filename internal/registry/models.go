@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"goga/internal/platform"
+	"goga/pkg/paging"
 )
 
 // ErrModelNotFound is returned when a model id does not exist under the
@@ -141,14 +142,37 @@ func parseCostPtr(p *string) (*int64, error) {
 	return &v, nil
 }
 
-// validateModelInput normalises the model name and validates every field.
-func validateModelInput(in ModelInput) (string, error) {
-	name := strings.TrimSpace(in.Model)
+// normalizeModelName trims a model name and checks the shared bounds
+// (non-empty, at most modelNameMax runes). Callers keep their own error
+// mapping (prefix, role) around this helper.
+func normalizeModelName(model string) (string, error) {
+	name := strings.TrimSpace(model)
 	if name == "" {
-		return "", fmt.Errorf("%w: model is required", ErrValidation)
+		return "", fmt.Errorf("model is required")
 	}
 	if len([]rune(name)) > modelNameMax {
-		return "", fmt.Errorf("%w: model must be at most %d characters", ErrValidation, modelNameMax)
+		return "", fmt.Errorf("model must be at most %d characters", modelNameMax)
+	}
+	return name, nil
+}
+
+// modelRegistered reports whether model (case-insensitive) is registered
+// under providerID. DB failures surface as ErrStoreUnavailable.
+func (s *Store) modelRegistered(ctx context.Context, providerID int64, model string) (bool, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM provider_models WHERE provider_id = ? AND model = ? COLLATE NOCASE`,
+		providerID, model).Scan(&n); err != nil {
+		return false, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return n > 0, nil
+}
+
+// validateModelInput normalises the model name and validates every field.
+func validateModelInput(in ModelInput) (string, error) {
+	name, err := normalizeModelName(in.Model)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrValidation, err)
 	}
 	if in.ContextTokens != nil && *in.ContextTokens <= 0 {
 		return "", fmt.Errorf("%w: context_tokens must be > 0", ErrValidation)
@@ -197,11 +221,8 @@ func scanModel(sc interface{ Scan(...any) error }) (ModelView, error) {
 
 // ListModels is O14: paginated models of one provider, ORDER BY id.
 func (s *Store) ListModels(ctx context.Context, providerID int64, page, pageSize int) (ModelsPage, error) {
-	if page < 1 {
-		return ModelsPage{}, fmt.Errorf("%w: page must be >= 1", ErrValidation)
-	}
-	if pageSize < 1 || pageSize > 100 {
-		return ModelsPage{}, fmt.Errorf("%w: page_size must be 1-100", ErrValidation)
+	if _, _, err := paging.Normalize(page, pageSize, 100); err != nil {
+		return ModelsPage{}, fmt.Errorf("%w: %v", ErrValidation, err)
 	}
 	if err := s.providerExists(ctx, providerID); err != nil {
 		return ModelsPage{}, err
@@ -210,7 +231,7 @@ func (s *Store) ListModels(ctx context.Context, providerID int64, page, pageSize
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM provider_models WHERE provider_id = ?`, providerID).Scan(&total); err != nil {
 		return ModelsPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	offset := (page - 1) * pageSize
+	offset := paging.Offset(page, pageSize)
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT `+modelCols+` FROM provider_models WHERE provider_id = ? ORDER BY id LIMIT ? OFFSET ?`,
 		providerID, pageSize, offset)

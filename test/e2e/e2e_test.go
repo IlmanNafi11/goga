@@ -810,6 +810,119 @@ func TestProviderModelsWeightProbe(t *testing.T) {
 	inst.stop(t)
 }
 
+// Refresh models end to end (ADR-12, R11-8): the real binary calls the stub
+// provider's /models, adds new ids, deletes stale ones, preserves manual
+// values on surviving rows, and serves chat with a surviving model.
+func TestRefreshModels(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "goga.db")
+	google := newGoogleStub(t)
+	inst := start(t, dbPath, google)
+	cookie := inst.adminCookie(t, google)
+
+	listed := []string{"gpt-4o", "gpt-4o-mini"}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"object": "list",
+			"data":  []map[string]string{{"id": listed[0]}, {"id": listed[1]}},
+		})
+	})
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	base := strings.Replace(srv.URL, "127.0.0.1", "localhost", 1) + "/v1"
+
+	do := func(method, path, body string) (int, map[string]any) {
+		t.Helper()
+		req, _ := http.NewRequest(method, inst.url(path), strings.NewReader(body))
+		req.Header.Set("Cookie", cookie)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil { t.Fatal(err) }
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	code, pv := do(http.MethodPut, "/admin/api/providers/0",
+		`{"name":"refresh","base_url":"`+base+`","connections":[{"api_key":"sk-provider-secret-123456","enabled":true}]}`)
+	if code != 200 { t.Fatalf("create provider = %d %v", code, pv) }
+	pid := toID(int64(pv["id"].(float64)))
+	basePath := "/admin/api/providers/" + pid
+
+	code, mv := do(http.MethodPost, basePath+"/models",
+		`{"model":"glm-5.3-flash","context_tokens":128000,"input_cost":2.5}`)
+	if code != 201 { t.Fatalf("seed stale model = %d %v", code, mv) }
+
+	code, res := do(http.MethodPost, basePath+"/models/refresh", "")
+	if code != 200 || res["ok"] != true || res["added"] != float64(2) || res["removed"] != float64(1) {
+		t.Fatalf("refresh = %d %v", code, res)
+	}
+	code, page := do(http.MethodGet, basePath+"/models?page=1&page_size=10", "")
+	if code != 200 || page["total"] != float64(2) { t.Fatalf("models after refresh = %d %v", code, page) }
+	var survivingID string
+	for _, raw := range page["models"].([]any) {
+		m := raw.(map[string]any)
+		if m["model"] == "gpt-4o" {
+			survivingID = toID(int64(m["id"].(float64)))
+			if m["input_cost"] != nil || m["context_tokens"] != nil {
+				t.Fatalf("new model should have NULL manual fields: %v", m)
+			}
+		}
+	}
+	if survivingID == "" { t.Fatalf("surviving model missing: %v", page) }
+
+	// Manual values on a surviving row are not overwritten by another refresh.
+	code, _ = do(http.MethodPut, basePath+"/models/"+fmt.Sprint(survivingID),
+		`{"model":"gpt-4o","context_tokens":200000,"input_cost":3.5}`)
+	if code != 200 { t.Fatalf("set manual values = %d", code) }
+	code, res = do(http.MethodPost, basePath+"/models/refresh", "")
+	if code != 200 || res["added"] != float64(0) || res["removed"] != float64(0) {
+		t.Fatalf("second refresh = %d %v", code, res)
+	}
+	code, page = do(http.MethodGet, basePath+"/models?page=1&page_size=10", "")
+	for _, raw := range page["models"].([]any) {
+		m := raw.(map[string]any)
+		if m["model"] == "gpt-4o" && (m["input_cost"] != float64(3.5) || m["context_tokens"] != float64(200000)) {
+			t.Fatalf("manual values overwritten: %v", m)
+		}
+	}
+
+	// Chat with a surviving model still works through the real proxy.
+	req, _ := http.NewRequest(http.MethodPost, inst.url("/v1/chat/completions"),
+		strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	// Issue a user key for the proxy call.
+	bodyUser, _ := json.Marshal(map[string]any{"email": "refresh-client@example.com", "name": "Refresh client"})
+	reqU, _ := http.NewRequest(http.MethodPost, inst.url("/admin/api/users"), bytes.NewReader(bodyUser))
+	reqU.Header.Set("Cookie", cookie)
+	reqU.Header.Set("Content-Type", "application/json")
+	respU, err := http.DefaultClient.Do(reqU)
+	if err != nil { t.Fatal(err) }
+	var createdUser struct { ID int64 `json:"id"` }
+	_ = json.NewDecoder(respU.Body).Decode(&createdUser)
+	respU.Body.Close()
+	bodyKey, _ := json.Marshal(map[string]any{"expires_at": time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)})
+	reqK, _ := http.NewRequest(http.MethodPost, inst.url("/admin/api/users/"+toID(createdUser.ID)+"/apikeys"), bytes.NewReader(bodyKey))
+	reqK.Header.Set("Cookie", cookie)
+	reqK.Header.Set("Content-Type", "application/json")
+	respK, err := http.DefaultClient.Do(reqK)
+	if err != nil { t.Fatal(err) }
+	var issuedKey struct { APIKey string `json:"api_key"` }
+	_ = json.NewDecoder(respK.Body).Decode(&issuedKey)
+	respK.Body.Close()
+	req.Header.Set("Authorization", "Bearer "+issuedKey.APIKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil { t.Fatal(err) }
+	resp.Body.Close()
+	if resp.StatusCode != 200 { t.Fatalf("chat with surviving model = %d", resp.StatusCode) }
+	inst.stop(t)
+}
+
 // Routing rules end to end (ADR-9, Y8): create a provider with a model and a
 // failing target, a fallback provider that answers, create a rule, list it in
 // /v1/models, call chat with the rule identifier (target 500 -> fallback 200),

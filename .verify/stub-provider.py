@@ -2,7 +2,7 @@
 """OpenAI-compatible stub provider for the verification harness.
 
 Stands in for the external provider (the production boundary the gateway
-talks to). Answers POST /v1/chat/completions with a fixed completion, or an
+talks to). Answers GET /v1/models and POST /v1/chat/completions with a fixed completion, or an
 SSE stream of two chunks and [DONE] when the request sets stream: true.
 Usage: stub-provider.py <port>
 """
@@ -12,6 +12,19 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 
 class Handler(BaseHTTPRequestHandler):
+    models = ["gpt-4o", "gpt-4o-mini"]
+
+    def do_GET(self):
+        if self.path != "/v1/models":
+            self.send_error(404)
+            return
+        body = json.dumps({"object": "list", "data": [{"id": m} for m in self.models]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         n = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(n) or b"{}")

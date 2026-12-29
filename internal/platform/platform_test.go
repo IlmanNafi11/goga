@@ -20,6 +20,25 @@ func open(t *testing.T, path string) *DB {
 	return db
 }
 
+// tempDBPath returns a fresh temporary database path for one test. Tests
+// that open the same file twice (idempotency, backup/restore, migrations)
+// need the path, not a pre-opened handle.
+func tempDBPath(t *testing.T) string {
+	t.Helper()
+	return filepath.Join(t.TempDir(), "goga.db")
+}
+
+// testDB opens a fresh temporary database for one test and closes it on
+// cleanup. This package cannot use OpenTestDB: it is the package under
+// test, and OpenTestDB is built on Open. The other packages use
+// OpenTestDB directly (R12-10).
+func testDB(t *testing.T) *DB {
+	t.Helper()
+	db := open(t, tempDBPath(t))
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
 func count(t *testing.T, db *DB, q string, args ...any) int {
 	t.Helper()
 	var n int
@@ -32,8 +51,7 @@ func count(t *testing.T, db *DB, q string, args ...any) int {
 // Fresh DB gets the full v7 schema (11 domain tables + schema_migrations)
 // and the pragmas the data design depends on.
 func TestOpenAppliesSchemaV3(t *testing.T) {
-	db := open(t, filepath.Join(t.TempDir(), "goga.db"))
-	defer db.Close()
+	db := testDB(t)
 
 	tables := count(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`)
 	if tables != 12 {
@@ -99,8 +117,7 @@ func TestOpenAppliesSchemaV3(t *testing.T) {
 // credential, google_sub NULL) and is idempotent: a second call never
 // overwrites an existing row (ADR-7).
 func TestSeedAdminIdempotent(t *testing.T) {
-	db := open(t, filepath.Join(t.TempDir(), "goga.db"))
-	defer db.Close()
+	db := testDB(t)
 
 	ctx := context.Background()
 	if err := db.SeedAdmin(ctx, "Admin@Example.com"); err != nil {
@@ -123,8 +140,7 @@ func TestSeedAdminIdempotent(t *testing.T) {
 }
 
 func TestPragmasV2(t *testing.T) {
-	db := open(t, filepath.Join(t.TempDir(), "goga.db"))
-	defer db.Close()
+	db := testDB(t)
 	var journal string
 	if err := db.QueryRow(`PRAGMA journal_mode`).Scan(&journal); err != nil || journal != "wal" {
 		t.Errorf("journal_mode = %q (err %v), want wal", journal, err)
@@ -142,8 +158,7 @@ func TestPragmasV2(t *testing.T) {
 // one prepare() happened to run on. Four parallel db.Conn calls force four
 // connections; each must report foreign_keys=1 and busy_timeout=5000.
 func TestPragmasApplyToEveryPoolConnection(t *testing.T) {
-	db := open(t, filepath.Join(t.TempDir(), "goga.db"))
-	defer db.Close()
+	db := testDB(t)
 
 	ctx := context.Background()
 	conns := make([]*sql.Conn, 0, 4)
@@ -180,7 +195,7 @@ func TestPragmasApplyToEveryPoolConnection(t *testing.T) {
 // Opening twice must not error nor duplicate the migration row (schema is
 // CREATE ... IF NOT EXISTS and the version insert is conditional).
 func TestOpenIdempotent(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "goga.db")
+	path := tempDBPath(t)
 	open(t, path).Close()
 
 	db := open(t, path)

@@ -4,18 +4,16 @@ import {
   Pencil,
   Trash2,
   Ellipsis,
-  Search,
   CheckCircle2,
 } from "lucide-react"
 import { toast } from "sonner"
 import { api, ApiError } from "@/lib/api"
-import type { ProviderView, ConnectionView, ModelView, ModelsPage, ProbeResult } from "@/lib/types"
-import { formatProbeLatency, hostOf } from "@/lib/format"
+import { refreshFailureReason, refreshRequest } from "@/lib/timeout"
+import type { ProviderView, ConnectionView, ModelView, ModelsPage, ProbeResult, ModelRefreshResult } from "@/lib/types"
+import { formatProbeLatency } from "@/lib/format"
 import { probeReason, useProbe } from "@/lib/probe"
 import { PAGE_SIZE } from "@/lib/constants"
-import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { Skeleton } from "@/components/ui/skeleton"
 import { EmptyState } from "@/components/ui/empty-state"
@@ -25,6 +23,8 @@ import { KeyDialog } from "@/pages/dialogs/KeyDialog"
 import { ModelDialog } from "@/pages/dialogs/ModelDialog"
 import { ProviderKeysSection } from "@/pages/sections/ProviderKeysSection"
 import { ProviderModelsSection } from "@/pages/sections/ProviderModelsSection"
+import { ProviderSubNav } from "@/pages/sections/ProviderSubNav"
+import { PageContainer } from "@/components/layout/page-container"
 import {
   AlertDialog,
   AlertDialogAction,
@@ -86,6 +86,8 @@ export function Providers() {
   const [modelsPage, setModelsPage] = React.useState(1)
   const [modelsLoading, setModelsLoading] = React.useState(false)
   const [modelsError, setModelsError] = React.useState(false)
+  const [refreshing, setRefreshing] = React.useState(false)
+  const [refreshError, setRefreshError] = React.useState("")
 
   const [modelDialogOpen, setModelDialogOpen] = React.useState(false)
   const [editingModel, setEditingModel] = React.useState<ModelView | null>(null)
@@ -134,6 +136,42 @@ export function Providers() {
       setModelsLoading(false)
     }
   }, [])
+
+  const refreshModels = React.useCallback(async () => {
+    if (selectedId === null || refreshing) return
+    setRefreshing(true)
+    setRefreshError("")
+    try {
+      const outcome = await refreshRequest<ModelRefreshResult>(
+        `/providers/${selectedId}/models/refresh`,
+        { method: "POST" },
+      )
+      if (!outcome.ok) {
+        setRefreshError(refreshFailureReason(outcome.error))
+        return
+      }
+      const res = outcome.value
+      if (!res.ok) {
+        setRefreshError(res.message || "The provider refused the request")
+        return
+      }
+      if (res.total === 0) {
+        toast.info("The provider returned no models. Add one manually.")
+      } else {
+        const parts: string[] = []
+        if (res.added > 0) parts.push(`Fetched ${res.added} models from ${selected?.name ?? "the provider"}.`)
+        if (res.removed > 0) parts.push(`Removed ${res.removed} unavailable models.`)
+        if (parts.length === 0) parts.push("Models already up to date.")
+        const message = parts.join(" ")
+        if (res.removed > 0) toast.info(message)
+        else toast.success(message)
+      }
+      setModelsPage(1)
+      await loadModels(selectedId, 1)
+    } finally {
+      setRefreshing(false)
+    }
+  }, [selectedId, selected, refreshing, loadModels])
 
   React.useEffect(() => {
     setModelsPage(1)
@@ -269,14 +307,6 @@ export function Providers() {
       errorDescription: (reason) => `${reason}. Check the base URL and retry.`,
     })
 
-  const filteredProviders = React.useMemo(() => {
-    const q = filter.trim().toLowerCase()
-    if (!q) return providers
-    return providers.filter(
-      (p) => p.name.toLowerCase().includes(q) || hostOf(p.base_url).toLowerCase().includes(q),
-    )
-  }, [providers, filter])
-
   const openAddProvider = () => {
     setEditing(null)
     setProviderDialogOpen(true)
@@ -291,7 +321,8 @@ export function Providers() {
   }
 
   return (
-    <div className="flex flex-col gap-6">
+    <PageContainer bleed>
+    <div className="flex min-h-full flex-col gap-6 px-4 pb-24 pt-4 md:px-8 md:pb-8 md:pt-6 lg:flex-row lg:gap-0 lg:px-0 lg:pb-0 lg:pt-0">
       {/* Phone top bar: Add provider button top right (specs/providers.md) */}
       <header className="flex flex-wrap items-center justify-between gap-4 lg:hidden">
         <h1 className="text-xl font-semibold leading-7 tracking-[-0.01em] md:text-2xl md:leading-8">
@@ -307,119 +338,21 @@ export function Providers() {
           <Plus className="size-4" aria-hidden="true" />
         </Button>
       </header>
-      <header className="hidden lg:block">
-        <h1 className="text-2xl font-semibold leading-8 tracking-[-0.01em]">Providers</h1>
-      </header>
 
-      <div className="flex flex-col gap-6 lg:flex-row">
-        {/* Sub-nav: left column with pinned Add new provider footer (desktop) */}
-        <nav
-          aria-label="Providers"
-          className="hidden flex-col rounded-[var(--radius-lg)] border border-[var(--color-border)] bg-[var(--color-background)] lg:flex lg:w-[260px] lg:shrink-0 lg:rounded-none lg:border-0 lg:border-r"
-        >
-          <div className="flex items-start justify-between gap-2 px-4 pb-3 pt-5">
-            <div className="flex flex-col gap-1">
-              <div className="flex items-center gap-2">
-                <h2 className="text-[17px] font-semibold leading-6">Providers</h2>
-                <span className="text-[11px] font-medium text-[var(--color-muted-foreground)]">
-                  {providers.length}
-                </span>
-              </div>
-              <p className="text-xs text-[var(--color-muted-foreground)]">OpenAI-compatible endpoints</p>
-            </div>
-          </div>
-          {providers.length > 12 && (
-            <div className="px-3 pb-2">
-              <div className="relative">
-                <Search
-                  className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-[var(--color-muted-foreground)]"
-                  aria-hidden="true"
-                />
-                <Input
-                  aria-label="Filter providers"
-                  placeholder="Filter providers"
-                  value={filter}
-                  onChange={(e) => setFilter(e.target.value)}
-                  className="h-8 pl-8 text-[13px]"
-                />
-              </div>
-            </div>
-          )}
-          {loading ? (
-            <div className="flex flex-col gap-2 px-3 pb-2">
-              {Array.from({ length: 4 }).map((_, i) => (
-                <Skeleton key={i} className="h-14 w-full" />
-              ))}
-            </div>
-          ) : error ? (
-            <div className="flex flex-col items-start gap-2 px-3 pb-3 text-sm">
-              <span className="text-[var(--color-muted-foreground)]">Could not load providers.</span>
-              <Button variant="secondary" size="sm" onClick={() => void load()}>
-                Retry
-              </Button>
-            </div>
-          ) : providers.length === 0 ? (
-            <div className="px-3 pb-3 text-sm">
-              <p className="font-medium">No providers yet.</p>
-              <p className="text-xs text-[var(--color-muted-foreground)]">Add one to start routing.</p>
-            </div>
-          ) : (
-            <ul className="flex max-h-[60vh] flex-col gap-1 overflow-y-auto px-2 lg:max-h-none lg:flex-1">
-              {filteredProviders.map((p) => (
-                <li key={p.id}>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedId(p.id)}
-                    aria-current={p.id === selectedId ? "page" : undefined}
-                    aria-label={`${p.name}, ${p.enabled ? "enabled" : "disabled"}`}
-                    className={cn(
-                      "relative flex h-14 w-full cursor-pointer items-center gap-2.5 rounded-[var(--radius-md)] pl-[9px] pr-3 text-left transition-colors duration-[var(--duration-fast)] hover:bg-[var(--color-muted)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-ring)]",
-                      p.id === selectedId &&
-                        "bg-[var(--color-accent)] text-[var(--color-accent-foreground)] before:absolute before:inset-y-[14px] before:left-0 before:h-7 before:w-[3px] before:rounded-full before:bg-[var(--color-primary)]",
-                    )}
-                  >
-                    <span className="flex size-7 shrink-0 items-center justify-center rounded-[var(--radius-md)] border border-[var(--color-border)] bg-[var(--color-card)]">
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          "size-2 shrink-0 rounded-full",
-                          p.enabled ? "bg-[var(--color-success)]" : "bg-[var(--color-muted-foreground)]",
-                        )}
-                      />
-                    </span>
-                    <span className="flex min-w-0 flex-1 flex-col">
-                      <span
-                        className={cn(
-                          "truncate text-[13px] font-medium",
-                          !p.enabled && "text-[var(--color-muted-foreground)]",
-                        )}
-                      >
-                        {p.name}
-                      </span>
-                      <span className="truncate font-mono text-[11px] text-[var(--color-muted-foreground)]">
-                        {hostOf(p.base_url)}
-                        {!p.enabled && " · Disabled"}
-                      </span>
-                    </span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          <div className="border-t border-[var(--color-border)] bg-[var(--color-background)] p-3">
-            <Button
-              variant="outline"
-              className="w-full border-[var(--color-input)] bg-[var(--color-card)]"
-              onClick={openAddProvider}
-            >
-              <Plus className="size-4" aria-hidden="true" />
-              Add new provider
-            </Button>
-          </div>
-        </nav>
+      <ProviderSubNav
+        providers={providers}
+        selectedId={selectedId}
+        filter={filter}
+        loading={loading}
+        error={error}
+        onSelect={setSelectedId}
+        onFilter={setFilter}
+        onAdd={openAddProvider}
+        onRetry={() => void load()}
+      />
 
         {/* Provider detail */}
-        <section className="min-w-0 flex-1" aria-label="Provider detail">
+        <section className="min-w-0 flex-1 py-4 lg:px-8 lg:py-6" aria-label="Provider detail">
           {/* Phone provider chooser (sub-nav hidden below lg) */}
           <div className="mb-4 flex flex-col gap-1 lg:hidden">
             <Select
@@ -567,6 +500,9 @@ export function Providers() {
                 modelsLoading={modelsLoading}
                 modelsError={modelsError}
                 probing={probing}
+                refreshing={refreshing}
+                refreshError={refreshError}
+                refreshModels={() => void refreshModels()}
                 loadModels={loadModels}
                 runProbe={runProbe}
                 openAddModel={openAddModel}
@@ -669,6 +605,6 @@ export function Providers() {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </div>
+    </PageContainer>
   )
 }

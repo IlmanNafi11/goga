@@ -1284,3 +1284,383 @@ Paralel aman: A35, A36 (file berbeda: platform vs proxy/registry), A37 (UI), A38
 
 - **4.12 laporan audit versi awal vs laporan final:** laporan audit versi awal (sebelum revisi) punya butir berbeda per nomor (mis. 4.12 = pesan error ID/EN campur, 4.5 = `isUnique`, 4.6 = timestamp, 4.10 = card/table/separator, 4.11 = queryWindow). Laporan final yang dirujuk `tasks/plan.md` v8 menomori 4.12 = `queryWindow` dan sudah ditutup A20. Bila owner ingin butir "pesan error Bahasa Indonesia vs Inggris tidak konsisten" juga ditutup, tambahkan unit terpisah (bukan bagian v10 ini) karena menyentuh pesan kontrak & test UI. Catat keputusan owner sebelum A42.
 - **`TooltipProvider`** (P2) dan **tipe `openaiapi` Choice/Completion/Chunk** (P1) sebelumnya diputuskan dipertahankan di v9; v10 memilih menghapusnya agar temuan 6 ditutup nyata. Unit A40/A41 bisa dibatalkan tanpa memengaruhi A35–A39 bila owner memilih mempertahankan.
+
+## Routing v11 (2026-12-28) — Perbaikan temuan issue: layout console (konten center) + Refresh models provider
+
+Restated request: dua temuan issue pada console yang dijalankan di `http://<host>/admin` dan `/admin/providers` harus ditutup tuntas, tanpa menyentuh file desain Straye:
+
+1. **Layout `/admin`**: container konten diatur center (`mx-auto` + `max-w`), sehingga pada desktop 1920 konten tidak memenuhi ruang yang tersisa. Konten harus mengisi ruang yang tersedia, bukan di-center.
+2. **Layout `/admin/providers`**: efek yang sama membuat sub sidebar provider ikut terdorong ke tengah; sub sidebar harus menempel ke tepi sidebar utama dan konten utama mengisi sisanya.
+3. **`Refresh models`**: belum ada dukungan refresh/fetch model list (`/models`) milik provider; tombol di-hardcode `disabled`. Fitur harus berfungsi nyata (bukan mock), dengan backend Go + UI + bukti otomatis.
+
+Primary skill: `se-plan-verifiable-units` untuk urutan unit, `se-test-first` untuk tiap unit (check merah dulu), dan `arch-record-decision` untuk satu-satunya kemampuan baru yang mahal dibalik: operasi admin `POST /admin/api/providers/{id}/models/refresh` (**ADR-12**), karena ADR-8 secara eksplisit menaruh discovery model di luar cakupannya (`docs/architecture/plan.md:106`, asumsi A2 + falsifier).
+
+Konteks pemetaan kode: indeks `codebase-memory` untuk worktree ini (4108 node, 19353 edge) dipakai untuk menelusuri `internal/registry` → `internal/console` → `internal/console/ui/src`. Semua nomor baris di bawah diverifikasi pada HEAD `bc84b10`.
+
+### Bukti temuan (terukur, 2026-12-28)
+
+| # | Temuan | Bukti | Akar masalah |
+|---|---|---|---|
+| I1 | Konten `/admin` di-center, menyisakan ruang mati di kanan | Diukur 1920×927 (Chromium, bundle di `internal/console/static/`): `main#main` `x=440`, `width=1280`, `right=1720`; `aside[aria-label="Primary"]` 0–240. Straye `evidence/dashboard-desktop.jpg` (1440×900): konten mulai `x=273` dan memenuhi sampai `x=1409` | `internal/console/ui/src/layouts/AppShell.tsx:254` `mx-auto w-full max-w-[var(--container-content)]` pada `<main id="main">`; `:208` `mx-auto` pada wrapper flex |
+| I2 | Sub sidebar Providers tidak menempel ke sidebar utama | Diukur 1920×927: `nav[aria-label="Providers"]` `x=472`, `width=260` (harus `x=240`); `section[aria-label="Provider detail"]` `x=756`, `right=1688`. Straye `evidence/providers-desktop.jpg`: sub-nav 240–500, konten 533–1409 | Sub-nav dirender **di dalam** `<main>` yang ber-padding (`Providers.tsx:316-318`, `:314`), jadi tidak mungkin full-height/flush; ditambah `<main>` yang di-center (I1) |
+| I3 | `Refresh models` tidak berfungsi | `internal/console/ui/src/pages/sections/ProviderModelsSection.tsx:59-70` `<Button … disabled>` tanpa `onClick`; `docs/architecture/ui-system.md:87,152,175` menyatakan tombol "remains disabled"; `docs/architecture/contracts.md` tidak punya operasi discovery model (O14–O18 hanya CRUD + probe) | Belum ada operasi admin, method registry, dan wiring UI; ADR-8 menunda dengan falsifier di `docs/architecture/plan.md:106` |
+| I4 | Tidak ada check yang bisa membuktikan layout | `scripts/ui-parity-check.sh` hanya `grep` string; `.verify/drives/f0-page.sh` hanya status/asset; `.verify/README.md:108-109` mencatat "SPA tidak di-drive headless browser" | Harness gap: I1/I2 tidak punya command proof, sehingga regresi layout tidak tertangkap |
+
+### Asumsi dan keputusan yang perlu persetujuan owner sebelum mulai
+
+| # | Asumsi / keputusan | Bila owner menolak |
+|---|---|---|
+| P1 | **Semantik refresh = sinkronisasi penuh (provider sebagai sumber kebenaran), keputusan owner 2026-12-28.** Model id yang belum ada di `provider_models` ditambahkan (`context_tokens`/4 biaya = NULL); model yang sebelumnya ada tetapi **tidak lagi** dikembalikan provider dihapus (`DELETE`, mis. `glm-5.3-flash` yang sudah tidak tersedia); baris yang ada di kedua sisi **tidak diubah** (context/biaya manual dipertahankan — biaya tetap tidak pernah auto-detect). Catatan: ini menggantikan keputusan awal "upsert, tidak pernah menghapus"; edge case `specs/providers.md` "Must not clear existing manually added models" direvisi oleh ADR-12 (file desain tidak diubah; revisi dicatat di `docs/architecture/ui-system.md`) | — (sudah diputuskan owner; perubahan balik berarti ADR-12 baru) |
+| P2 | **Bentuk kegagalan O34 = HTTP 200 `ok:false`** dengan `error_code` dari daftar tertutup yang sudah ada (`invalid_api_key`, `not_found`, `rate_limited`, `provider_unavailable`, `no_provider_configured`), konsisten dengan O18 (probe). Kegagalan request yang tidak valid tetap memakai amplop biasa (401/403/400/422/404/500) | Bila owner ingin amplop 502 untuk kegagalan upstream: ubah kontrak O34 sebelum R11-3 |
+| P3 | **Batas refresh**: satu connection enabled dipilih berbobot (state terpisah dari proxy, seperti probe), timeout 10 s (bukan 30 s: discovery bukan pengukuran), body maksimum 2 MiB, maksimum 1000 id unik per refresh, id > 200 karakter / kosong diabaikan dan dilaporkan sebagai `skipped` | Bila owner ingin angka lain: ubah konstanta di unit R11-2 tanpa ubah kontrak |
+| P4 | **Layout = isi ruang tersisa.** `--container-content` (1280) tidak lagi menjadi `max-width` kolom konten app shell; konten mengisi sisa lebar setelah sidebar (dan sub sidebar). Ini deviasi sadar dari `docs/design/language.md:15` atas instruksi owner, dicatat di `docs/architecture/ui-system.md` (file desain Straye tidak diubah) | Bila owner ingin tetap dibatasi 1280 tetapi rata kiri (bukan center): ganti `w-full` → `w-full max-w-[var(--container-content)]` tanpa `mx-auto` di R11-4 |
+| P5 | **Sub sidebar Providers menjadi kolom penuh** setinggi viewport, menempel ke sidebar utama (`border-r`), dengan header + footer sticky; judul halaman `Providers` pindah ke header sub-nav pada desktop dan h1 konten dihapus (sesuai artboard Straye). Di <1024px perilaku sekarang (chooser Select + tombol `+`) dipertahankan | Bila owner ingin h1 konten dipertahankan: tambahkan kembali h1 di R11-6, layout sub-nav tidak berubah |
+| P6 | **Harness layout baru**: `internal/console/ui/scripts/layout-check.mjs` + `scripts/ui-layout-check.sh` memakai `playwright-core` (devDependency, tidak masuk binary) dan Chromium sistem (`CHROME_PATH`, fallback `/usr/bin/chromium`). Dijalankan di checkpoint dan CI opsional, **bukan** di `make verify` (bun/Chromium tidak dijamin ada di semua mesin) | Bila owner menolak dependency JS baru: hapus R11-0 dan ganti proof I1/I2 dengan pemeriksaan manual bertanggal di `docs/architecture/reviews/` (kehilangan regression guard) |
+
+### Dependency graph
+
+```mermaid
+flowchart TD
+  R0[R11-0 harness layout: check merah]
+  R1[R11-1 ADR-12 + contracts O34 + index] --> CP1[CP-R11-1 docs gate]
+  R1 --> R2[R11-2 registry DiscoverModels full sync]
+  R2 --> R3[R11-3 console POST models/refresh]
+  R3 --> CP2[CP-R11-2 backend gate]
+  R0 --> R4[R11-4 AppShell fill + PageContainer + Dashboard/Logs]
+  R4 --> R5[R11-5 RoutingRules/VirtualKeys/NotFound]
+  R5 --> R6[R11-6 Providers sub-nav flush/full-height]
+  R6 --> CP3[CP-R11-3 layout gate]
+  R3 --> R7[R11-7 UI Refresh models]
+  R6 --> R7
+  R7 --> R8[R11-8 e2e + harness + docs + bundle]
+  CP3 --> R8
+  R8 --> CP4[CP-R11-4 final gate]
+```
+
+Paralel aman: R11-0 (harness) ∥ R11-1 (docs) ∥ R11-2 (registry). Harus berurutan: R11-1 → R11-2 → R11-3 (kontrak sebelum dua sisi); R11-4 → R11-5 → R11-6 (satu shell, satu build bundle per langkah); R11-7 menunggu R11-3 dan R11-6 (butuh endpoint + tata letak final); R11-8 terakhir.
+
+### Checkpoints
+
+| CP | Setelah | Isi |
+|---|---|---|
+| CP-R11-1 | R11-1 | `./scripts/contract-check.sh && ./scripts/arch-check.sh && ./scripts/data-check.sh` (O34 punya 7 field + contoh JSON valid, jumlah operasi naik, tidak ada regresi skema) |
+| CP-R11-2 | R11-3 | `make verify && go test -race ./...` (registry + console hijau, `request_log` tidak bertambah oleh refresh) |
+| CP-R11-3 | R11-6 | `./scripts/ui-layout-check.sh && ./scripts/ui-parity-check.sh && (cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/verify.sh` |
+| CP-R11-4 | R11-8 | final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...` |
+
+### Units
+
+### R11-0: Harness layout — check browser yang bisa gagal (menutup I4)
+
+- Does: menambahkan harness layout deterministik yang menjalankan bundle `internal/console/static` di server stub (respons `/admin/api/me`, `/providers`, `/providers/{id}/models`, `/dashboard`, `/logs`, `/logs/summary`), lalu mengukur `main#main`, `aside[aria-label="Primary"]`, `nav[aria-label="Providers"]`, `section[aria-label="Provider detail"]` pada viewport 1920×927, 1440×900, 1280×900, 1024×768, 768×1024, 390×844, 320×640; menulis `internal/console/ui/scripts/layout-check.mjs` (playwright-core, `CHROME_PATH` atau `/usr/bin/chromium`, `prefers-reduced-motion: reduce`, animasi dimatikan) dan `scripts/ui-layout-check.sh` (mode `--report` = cetak angka & exit 0; mode ketat = exit 1 bila melanggar); menambahkan `playwright-core` sebagai devDependency UI.
+- Done when: `./scripts/ui-layout-check.sh --report` mencetak `main.x=440 main.width=1280 subnav.x=472` pada 1920×927 (reproduksi I1/I2), dan `./scripts/ui-layout-check.sh` **exit 1** dengan pesan pelanggaran `content not filling remaining width` + `provider sub-nav not flush with the primary sidebar`; pada 390×844 tidak ada horizontal overflow (`document.scrollWidth <= innerWidth`) dan sidebar rail 64px pada 768/900.
+- Proof: `(cd internal/console/ui && bun install --frozen-lockfile) && ./scripts/ui-layout-check.sh --report; echo "strict:"; ./scripts/ui-layout-check.sh; test $? -eq 1`
+- Touches: `internal/console/ui/scripts/layout-check.mjs` (baru), `scripts/ui-layout-check.sh` (baru), `internal/console/ui/package.json`, `internal/console/ui/bun.lock`
+- Depends on: none. Size: S.
+
+### R11-1: ADR-12 + kontrak O34 + indeks/fitness (design untuk Refresh models)
+
+- Does: menulis `docs/architecture/decisions/ADR-12-provider-model-discovery.md` (Status/Date/Deciders/Related; Context tanpa solusi; Options ≥2 + Rejected beralasan — termasuk opsi "upsert tanpa menghapus" yang ditolak karena model list harus menampilkan data aktual provider, dan opsi "auto-detect context/biaya" yang ditolak karena bertentangan dengan brief; Decision: op O34, **sinkronisasi penuh**: insert id baru, delete id yang tidak lagi ada di provider, update tidak menyentuh context/biaya manual, satu connection enabled berbobot, timeout 10 s, body ≤ 2 MiB, ≤ 1000 id, `ok:false` 200 dengan kode tertutup; Consequences harder + checks; asumsi P1–P3); menambahkan **O34** `POST /admin/api/providers/{id}/models/refresh` di `docs/architecture/contracts.md` (7 field + contoh request/response JSON valid + baris di tabel Konsumen + klasifikasi **non-breaking** di §Aturan perubahan); menaut ADR-12 di `docs/architecture/architecture.md`; menambah baris coverage ADR-12 di `docs/architecture/fitness.md`.
+- Done when: ADR-12 punya seksi `## Rejected options`; `docs/architecture/contracts.md` punya `### O34` dengan 7 field; `./scripts/contract-check.sh` exit 0 dan melaporkan **34 operasi**; `architecture.md` menaut ADR-12 dan O34; `fitness.md` memuat baris ADR-12.
+- Proof: `./scripts/contract-check.sh && ./scripts/arch-check.sh && ./scripts/data-check.sh && test "$(grep -c '^### O[0-9]' docs/architecture/contracts.md)" -eq 34 && grep -q 'ADR-12' docs/architecture/architecture.md && grep -q '^## Rejected options' docs/architecture/decisions/ADR-12-provider-model-discovery.md && grep -q 'ADR-12' docs/architecture/fitness.md`
+- Touches: `docs/architecture/decisions/ADR-12-provider-model-discovery.md` (baru), `docs/architecture/contracts.md`, `docs/architecture/architecture.md`, `docs/architecture/fitness.md`
+- Depends on: none. Size: M.
+
+### R11-2: Registry — `DiscoverModels` (fetch `/models` + sinkronisasi penuh) (I3, backend)
+
+- Does: menambahkan `internal/registry/discover.go` dengan `func (s *Store) DiscoverModels(ctx context.Context, providerID int64) (ModelDiscovery, error)`: validasi provider ada (`ErrNotFound`), ambil connection enabled berbobot (state sendiri, pola `probeLiveConnections`/`pickWeighted`), `GET <base_url>/models` dengan `Authorization: Bearer <secret>` + `Accept: application/json`, timeout 10 s, `io.LimitReader` 2 MiB, parse `{"data":[{"id":…}]}`, dedupe case-insensitive, buang id kosong/>200 karakter (hitung `Skipped`), batasi 1000 id, lalu **satu transaksi sinkronisasi penuh**: `INSERT` id yang belum ada (context/biaya NULL) **dan** `DELETE` baris provider itu yang id-nya tidak lagi dikembalikan provider (model hilang seperti `glm-5.3-flash`); baris yang ada di kedua sisi tidak disentuh (context/biaya manual utuh); `s.Invalidate()` sekali; kembalikan `ModelDiscovery{OK, ProviderID, Fetched, Added, Removed, Existing, Skipped, Total, ErrorCode, Message}`. Kegagalan upstream dipetakan ke kode tertutup (`invalid_api_key`, `not_found`, `rate_limited`, `provider_unavailable`, `no_provider_configured`) dengan `OK:false` dan **tanpa** membocorkan secret/body mentah.
+- Done when: test baru hijau — sukses menambah 2 model baru + menghapus 1 model yang tidak lagi dikembalikan (`Added=2`, `Removed=1`, `Existing=1`, biaya/context baris yang tersisa utuh); refresh kedua `Added=0 Removed=0`; 401/404/429/5xx/timeout → `OK:false` + kode yang tepat; tanpa connection enabled → `no_provider_configured`; body bukan JSON/`data` hilang → `provider_unavailable` **tanpa** perubahan DB; id > 200 karakter masuk `Skipped`; hapus model yang jadi target routing rule **tidak** menghapus rule (FK sengaja tanpa FK — konsisten ADR-9, assert tersisa 1 rule + hop unresolvable); `DiscoverModels` **tidak** menulis `request_log` (assert jumlah baris); tidak ada secret di `Message`.
+- Proof: `go test ./internal/registry/ -run 'DiscoverModels' -count=1 && go test -race ./internal/registry/ -count=1`
+- Touches: `internal/registry/discover.go` (baru), `internal/registry/discover_test.go` (baru)
+- Depends on: R11-1. Size: M.
+
+### R11-3: Console — `POST /admin/api/providers/{id}/models/refresh` (O34)
+
+- Does: menambahkan cabang `parts[1]=="models" && parts[2]=="refresh"` di `handleProviders` (sebelum `modelIDStr` dianggap id) yang hanya menerima `POST`, memanggil `Registry.DiscoverModels`, dan mengembalikan JSON O34 apa adanya (200, termasuk `ok:false`); id provider tidak valid → 422 `validation_failed`, provider tidak ada → 404 `provider_not_found`, tanpa sesi → 401 `unauthorized_admin`, method lain → 404 `not_found` (konsisten dengan cabang `/probe`).
+- Done when: test console baru hijau — refresh sukses menambah model baru dan menghapus model yang tidak lagi ada (`GET /models` setelah refresh menampilkan list aktual); `ok:false` untuk upstream 401 dengan body 200 dan kode `invalid_api_key`; 404 provider, 422 id non-numerik, 401 tanpa sesi, 404 untuk `PUT`/`GET` pada path refresh; `request_log` tidak bertambah.
+- Proof: `go test ./internal/console/ -run 'ProviderModelRefresh' -count=1 && go test ./internal/console/ -count=1`
+- Touches: `internal/console/handlers.go`, `internal/console/console_test.go`
+- Depends on: R11-2. Size: S.
+
+### R11-4: AppShell — konten mengisi ruang tersisa + `PageContainer` (I1)
+
+- Does: menghapus `mx-auto`/`max-w-[var(--container-content)]` dari `<main id="main">` dan `mx-auto` dari wrapper (`AppShell.tsx:208,254`), memindahkan padding/`pb` milik halaman ke komponen baru `internal/console/ui/src/components/layout/page-container.tsx` (`<PageContainer>` dengan `className`, `bleed` untuk dua kolom penuh), lalu memigrasikan `Dashboard.tsx` dan `Logs.tsx` ke `PageContainer`; membangun ulang bundle.
+- Done when: `./scripts/ui-layout-check.sh` tidak lagi melaporkan `content not filling remaining width` untuk `/admin` dan `/admin/logs` pada 1920×927/1440×900/1280×900 (`main.right ≥ viewport - 32px - 1`, `main.x == aside.right`); `go test ./internal/console/ -run UI` hijau; `./scripts/ui-parity-check.sh` hijau.
+- Proof: `(cd internal/console/ui && bun run build) && ./scripts/ui-layout-check.sh && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/layouts/AppShell.tsx`, `internal/console/ui/src/components/layout/page-container.tsx` (baru), `internal/console/ui/src/pages/Dashboard.tsx`, `internal/console/ui/src/pages/Logs.tsx`, `internal/console/static/` (build)
+- Depends on: R11-0. Size: M.
+
+### R11-5: Halaman list lain ikut `PageContainer` (I1, konsistensi)
+
+- Does: memigrasikan `RoutingRules.tsx`, `VirtualKeys.tsx`, dan `NotFound.tsx` ke `PageContainer` (tanpa mengubah markup/string/perilaku), membangun ulang bundle.
+- Done when: layout-check hijau untuk `/admin/routing-rules` dan `/admin/virtual-keys` pada semua viewport uji; `go test ./internal/console/ -run UI` dan `./scripts/ui-parity-check.sh` hijau; `grep -c 'mx-auto w-full max-w' internal/console/ui/src/pages/*.tsx` = 0.
+- Proof: `(cd internal/console/ui && bun run build) && ./scripts/ui-layout-check.sh && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/pages/RoutingRules.tsx`, `internal/console/ui/src/pages/VirtualKeys.tsx`, `internal/console/ui/src/pages/NotFound.tsx`, `internal/console/static/` (build)
+- Depends on: R11-4. Size: S.
+
+### R11-6: Providers — sub sidebar menempel & setinggi viewport (I2)
+
+- Does: memindahkan sub sidebar dari dalam `<main>` ber-padding ke region dua kolom milik halaman (`<PageContainer bleed>` → `flex` dengan `nav` `h-dvh`/`sticky` `border-r` `w-[260px]` + `section` detail ber-padding `px-8`), mengekstrak sub sidebar menjadi `internal/console/ui/src/pages/sections/ProviderSubNav.tsx` (header `Providers` + count + caption, filter >12, list item 56px dengan frame 28×28 + dot 8px, footer sticky `Add new provider`), menghapus h1 konten pada ≥1024px (judul pindah ke header sub-nav, sesuai `evidence/providers-desktop.jpg`), mempertahankan chooser Select + tombol `+` di <1024px; memperbarui `docs/architecture/ui-system.md` (sub sidebar full-height/flush + catatan deviasi P4/P5); membangun ulang bundle.
+- Done when: layout-check melaporkan `subnav.x == aside.right` (240), `subnav.width == 260`, `subnav.height == viewport height`, `detail.x == subnav.right + 32` dan `main.right ≥ viewport - 32px - 1` pada 1920/1440/1280; tidak ada overflow horizontal pada 320/390/768; `go test ./internal/console/ -run UI` hijau; `./scripts/ui-parity-check.sh` hijau.
+- Proof: `(cd internal/console/ui && bun run build) && ./scripts/ui-layout-check.sh && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/pages/Providers.tsx`, `internal/console/ui/src/pages/sections/ProviderSubNav.tsx` (baru), `docs/architecture/ui-system.md`, `internal/console/static/` (build)
+- Depends on: R11-5. Size: M.
+
+### R11-7: UI — `Refresh models` berfungsi (I3, frontend)
+
+- Does: mengaktifkan tombol `Refresh models` di `ProviderModelsSection.tsx` (state `refreshing`, spinner + label `Fetching…`, `aria-busy`, disabled selama flight), memanggil O34 lewat `Providers.tsx` (handler `refreshModels`), menampilkan hasil sesuai copy `specs/providers.md` (disesuaikan sinkronisasi penuh): sukses `Fetched N models from <provider>.` saat `Added>0`, `Removed N unavailable models.` saat `Removed>0` (satu toast gabungan bila keduanya), `Models already up to date.` bila tidak ada perubahan, info `The provider returned no models. Add one manually.` bila provider kosong; gagal → banner `Could not fetch models from the provider. <reason>.` + `Retry` di atas tabel (memakai `ErrorState`/`InlineError` yang ada); setelah sukses selalu reload O14 dari halaman 1 (list kini menampilkan data aktual, termasuk penghapusan); caption `N models` di header ikut terbarui; menambah tipe `ModelRefreshResult` di `lib/types.ts`; menambah assertion bundle di `ui_test.go` dan `scripts/ui-parity-check.sh`; membangun ulang bundle.
+- Done when: `ui_test.go` memuat string baru (`Fetching…`, `Fetched `, `Removed `, `Models already up to date.`, `Could not fetch models from the provider.`, `/models/refresh`) dan tidak lagi memuat penanda tombol mati; `ui-parity-check.sh` meng-assert tombol refresh punya handler; `go test ./internal/console/ -run UI` hijau.
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI && ./scripts/ui-parity-check.sh && test "$(grep -c 'models/refresh' internal/console/ui/src/pages/sections/ProviderModelsSection.tsx internal/console/ui/src/pages/Providers.tsx | awk -F: '{s+=$2} END{print s}')" -ge 1`
+- Touches: `internal/console/ui/src/pages/sections/ProviderModelsSection.tsx`, `internal/console/ui/src/pages/Providers.tsx`, `internal/console/ui/src/lib/types.ts`, `internal/console/ui_test.go`, `scripts/ui-parity-check.sh`, `internal/console/static/` (build)
+- Depends on: R11-3, R11-6. Size: M.
+
+### R11-8: e2e + harness + docs sinkron + gate final
+
+- Does: menambah e2e (`test/e2e/e2e_test.go`) yang menjalankan binary + stub provider `/models` lalu memastikan refresh menambah model baru, menghapus model yang tidak lagi dikembalikan, dan chat memakai model tersisa; memperluas `.verify/drives/f2-providers.sh` (refresh sukses `added>0 removed>0`, refresh kedua `added=0 removed=0`, upstream 401 → `ok:false` dan DB tidak berubah, biaya/context manual baris tersisa tidak tertimpa) + `.verify/features/f2-providers.md`; menyinkronkan `docs/architecture/ui-system.md` (Refresh models live + sinkronisasi penuh, sub sidebar full-height, deviasi `container.content`, komponen `PageContainer`/`ProviderSubNav`, revisi edge case "Must not clear"), `docs/architecture/building-blocks.md` (Registry exposes `DiscoverModels`), dan `docs/architecture/data.md` (tidak ada perubahan skema — dicatat eksplisit); menandai `docs/architecture/plan.md:106` A2 sebagai terjawab oleh ADR-12; mencentang `tasks/todo.md` v11.
+- Done when: `./scripts/verify.sh` hijau (smoke memuat drive f2 yang diperluas); `go test ./test/e2e/ -run 'RefreshModels'` hijau; `grep -c 'Refresh models' docs/architecture/ui-system.md` tidak lagi mengandung "remains disabled"; `grep -c 'DiscoverModels' docs/architecture/building-blocks.md` ≥ 1.
+- Proof: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...`
+- Touches: `test/e2e/e2e_test.go`, `.verify/drives/f2-providers.sh`, `.verify/features/f2-providers.md`, `docs/architecture/ui-system.md`, `docs/architecture/building-blocks.md`, `docs/architecture/plan.md`
+- Depends on: R11-7. Size: M.
+
+### Risiko dan mitigasi
+
+| Risiko | Mitigasi |
+|---|---|
+| Playwright/Chromium tidak ada di mesin lain → gate palsu | `scripts/ui-layout-check.sh` gagal keras dengan pesan prasyarat; tidak dimasukkan ke `make verify`; dicatat di `fitness.md` sebagai gate manual/CI opsional |
+| Rebuild `internal/console/static/` menghasilkan diff besar & hash asset berubah | Satu unit = satu build; hash baru dibaca dari `index.html` oleh `.verify` (sudah begitu), tidak ada path hardcode |
+| `ui_test.go` string assertion pecah karena string pindah file | Assertion diarahkan ke file yang tepat (`ProviderModelsSection.tsx` vs `Providers.tsx`) dan diverifikasi di R11-7 |
+| Refresh menghapus baris yang menjadi target routing rule / virtual key grant | Delete cascade sengaja tidak ada (ADR-9): rule tetap ada dengan hop unresolvable dan failover berjalan; grant yatim dianggap tidak ada (ADR-10); kedua perilaku di-assert di test R11-2 dan drive R11-8 |
+| Refactor layout menyentuh 6 halaman | Dipecah R11-4/R11-5/R11-6 dengan layout-check sebagai jaring; tiap langkah hijau sendiri |
+| Menyimpang dari `docs/design/*` (file Straye tidak boleh diubah) | Semua deviasi hanya di `docs/architecture/ui-system.md` dengan alasan + instruksi owner |
+
+### Catatan
+- Tidak ada unit yang mengubah file desain di `/data/home/projects/design/goga` (sesuai out-of-scope issue).
+- Tidak ada perubahan skema DB; ADR-12 hanya menambah operasi admin (non-breaking per ADR-4).
+- Plan v10 sudah seluruhnya tercentang sebelum bagian ini ditambahkan; tidak ada unit incomplete yang tertimpa.
+
+## Routing v12 (2026-12-29) — Penutupan seluruh issue terbuka code review 2026-12-29 (#10, #11, #12, #13, #14, #15)
+
+Restated request: enam issue terbuka dari code review 2026-12-29 harus ditutup tuntas secara sistematis — DRY (#10), N+1 query (#11), memory/timer React (#12), audit dead code (#13), perbaikan aman tanpa perubahan UX (#14, gabungan #10–#12), dan catatan sentral (#15) — tanpa mengubah response schema, status code, urutan error, teks UI, atau perilaku pengguna, dengan `./scripts/verify.sh` hijau di setiap unit.
+
+Primary skill: `se-plan-verifiable-units` untuk urutan unit, `se-test-first` untuk tiap unit (karakterisasi dulu, lalu refactor), dan `se-review-change` untuk review diff sebelum unit ditutup. Tidak ada ADR baru: tidak ada kontrak, skema, atau keputusan arsitektur yang berubah — hanya ekstraksi helper, batching query, dan satu sumber kebenaran untuk daftar `reset_period`.
+
+Konteks pemetaan kode: verifikasi ulang pada HEAD `35fdbc8` (worktree ini) dengan `grep -rn`/`grep -row` + pembacaan source langsung + `./scripts/verify.sh` (hijau, `verify: OK (all stages)`, baseline 2026-12-29). Nomor baris di bawah diverifikasi pada HEAD ini; beberapa nomor di issue sudah bergeser sedikit, jadi unit mengacu pada nama fungsi/simbol, bukan baris.
+
+### Bukti temuan (terukur, 2026-12-29, HEAD 35fdbc8)
+
+| # | Temuan | Bukti | Akar masalah |
+|---|---|---|---|
+| I1 | `SummaryWindow` menghitung p95 untuk window yang tidak dipakai | `internal/console/handlers.go:398,402` memanggil `SummaryWindow` dua kali; `internal/usagelog/usagelog.go:471-513` menjalankan aggregate + p95 scan tiap call; `prev.P95LatencyMS` tidak dibaca di `handlers.go:408-422` | Tidak ada opsi untuk menonaktifkan p95 |
+| I2 | Validasi hop routing N+1 | `internal/registry/routing.go:101-147` (`validateHopInput` per hop: `providerExists` + `SELECT COUNT(*) ... provider_models`); 10 hop + `ruleExists` = 21 query | Validasi per hop, bukan batch `IN` |
+| I3 | `probeHop` ~4 query/hop | `internal/registry/routing_probe.go:92-145`: provider, model, `probeConnections`, `probeLiveConnections` per hop | Preload tidak dilakukan sebelum loop |
+| I4 | `saveConnections` per-ID | `internal/registry/registry.go:211-215,304-310`: `SELECT COUNT(*)` + `DELETE` per ID (~4C+2 query) | Full-replace ditulis per baris |
+| I5 | Discovery ~1000 INSERT/DELETE + `existingInSlice` O(M·N) | `internal/registry/discover.go:182-205` + `existingInSlice` di akhir file | Satu statement per baris, lookup linier |
+| I6 | Enrichment log 4 query/halaman | `internal/console/logs.go:29-71` (`ListProviders` 2 query + `RoutingSnapshot` + `VirtualKeyNames`); pola sama di `internal/console/virtual_keys.go:216-236` | Tidak ada name-map `id→name` |
+| I7 | Weighted round-robin dua implementasi | `internal/registry/probe.go:145-176` (`pickWeighted`) vs `internal/proxy/failover.go:42-99` (`order`): prune live, `w<=0→1`, akumulasi, seleksi, pengurangan `total` | Tidak ada helper bersama; state/mutex tetap per-package |
+| I8 | Fallback error envelope byte-identik di dua package | `grep -rn 'internal_error' internal/console/auth.go internal/proxy/handler.go` → literal sama di `auth.go:54` dan `handler.go:599`; `openaiapi.NewError`/`Status` sudah ada di `pkg/openaiapi/errors.go` | Tidak ada `MarshalEnvelope` |
+| I9 | Validasi nama model + query `COUNT(*)` di 4 tempat | `internal/registry/models.go:143-153`, `probe.go:46-61`, `routing.go:103-123`, `routing_probe.go:113-118` | Helper `normalizeModelName`/`modelRegistered` belum ada; mapping error berbeda per caller |
+| I10 | Reset period 4 sumber | `internal/access/virtual_keys.go:22-26` (`ValidPeriods` map), `internal/console/ui/src/lib/format.ts:134-144` (`RESET_PERIODS`), CHECK SQL di `docs/architecture/schema.sql:49,51,53` dan `internal/platform/schema.sql:49,51,53`; `md5sum` kedua schema identik (`08f32e25…`) | Tidak ada generator / hash check |
+| I11 | Paging duplikat, batas sudah drift | `registry/models.go:200-214`, `registry/routing.go:165-176`, `access/virtual_keys.go:244-255,777`, `console/helpers.go:20-36` (1-100) vs `console/handlers.go:460` (limit 1-200) | Validasi + `offset := (page-1)*pageSize` ditulis ulang |
+| I12 | Migrasi "add column if missing" duplikat | `internal/platform/platform.go:384-397` vs `480-499` (+ single check `:284-290,324-333,422-431`) | `hasColumn`/`addColumnsIfMissing` belum ada |
+| I13 | `from is after to` + inclusivity tidak konsisten | `internal/usagelog/usagelog.go:356,474,521` (`<=` vs `<`) | `windowWhere` belum ada |
+| I14 | Fixture DB tes di 4 package / 6 call site | `access_test.go:18-26,201`, `registry_test.go:22-32,219`, `usagelog_test.go:14-37`, `console_test.go:51-77` (semua `platform.Open(platform.Config{Path: filepath.Join(t.TempDir(), "goga.db")})`) | `platform.OpenTestDB(t)` belum ada |
+| I15 | Builder request HTTP tes duplikat | `internal/proxy/proxy_test.go:138-151` (`testEnv.do`) vs `internal/proxy/virtual_keys_test.go:52-66` (pola sama, `fiberTestConfig()` di `:399`) | Helper bersama belum ada |
+| I16 | Dua halaman CRUD admin hampir klon | `ui/src/pages/RoutingRules.tsx:79-109,144-158` vs `ui/src/pages/VirtualKeys.tsx:65-94,96-110`; guard `if (deleting) return` di `RoutingRules.tsx:145` dan `VirtualKeys.tsx:97` (verifikasi konteks tiap handler di unit) | `useAdminList` belum ada; guard `!deleting` harus dipertahankan eksplisit |
+| I17 | Timer copy tanpa cleanup | `ui/src/pages/dialogs/SecretBlock.tsx:20` dan `DetailSheet.tsx:38`: `setTimeout(() => setCopied(false), 2000)` tanpa `clearTimeout` | State update setelah unmount |
+| I18 | Dead code: tidak ditemukan | Audit 2026-12-29 (grep eksak + `go vet`); `codebase-memory` tidak terhubung | Gap metodologi saja, bukan defect |
+
+### Asumsi dan keputusan yang perlu persetujuan owner sebelum mulai
+
+| # | Asumsi / keputusan | Bila owner menolak |
+|---|---|---|
+| P1 | **Tidak ada perubahan perilaku.** Semua unit adalah refactor/query-batch dengan response, status, urutan error, dan teks UI identik. Setiap unit diawali test karakterisasi (atau test yang sudah ada) yang hijau sebelum refactor; unit tidak boleh mengubah kontrak di `docs/architecture/contracts.md` | Bila ada item yang ternyata butuh perubahan perilaku, berhenti di unit itu dan buat ADR/issue baru — jangan mengubah diam-diam |
+| P2 | **Sumber tunggal reset period = `pkg/periods`** (Go, ordered list + set valid). Generator `cmd/gen-reset-periods` (Go, tanpa dependensi) menghasilkan `ui/src/lib/resetPeriods.ts` (menggantikan `RESET_PERIODS` di `format.ts`) dan `docs/architecture/schema.sql` dari `internal/platform/schema.sql`; `scripts/source-truth-check.sh` (dipanggil dari `scripts/verify.sh`) memverifikasi keduanya sinkron. `access.ValidPeriods` diturunkan dari `pkg/periods`, bukan dihapus sebagai API | Bila owner ingin JSON sebagai sumber: ganti `pkg/periods` dengan file JSON + generator yang sama; unit R12-11 tidak berubah bentuk |
+| P3 | **Helper weighted = `pkg/weighted.PickIndex`** (murni, state map diteruskan pemanggil yang memegang mutex): input index/bobot/live-set/skip-predikat, mengembalikan index terpilih; prune live, `w<=0→1`, akumulasi dan pengurangan `total` pindah ke sana. `probe` memakai `skip=nil`; `failover.order` memakai `skip=cooling` lalu tetap mengurutkan hot-then-cooled seperti sekarang. Boundary ini ditulis eksplisit di doc comment | Bila owner ingin helper mengembalikan urutan penuh: `failover.order` tetap mengimplementasikan ordering sendiri (unit R12-3 tidak berubah) |
+| P4 | **Paging: batas dipertahankan per caller.** `pkg/paging.Normalize(page, pageSize, max)` mengembalikan sentinel error (`ErrPageTooLow`, `ErrPageSizeOutOfRange`); tiap caller memformat pesan errornya sendiri (teks Bahasa Indonesia di console, Inggris di registry/access) dan batas `max` tetap 100 untuk paging list, 200 untuk `limit` log. `pkg/paging.Offset(page, pageSize)` menggantikan `(page-1)*pageSize` | Bila owner ingin batas disatukan: ubah `max` per call site di R12-10 dan catat di `docs/architecture/data.md` |
+| P5 | **Probe upstream tetap berurutan** (kontrak O24): `probeHop` hanya preload data (provider/model/connections/live) dengan `IN (...)` sebelum loop; tidak ada paralelisasi fetch upstream | — (kontrak, bukan pilihan) |
+| P6 | **#13 ditutup sebagai "no defect found"** setelah audit ulang ringan di R12-13 (grep eksak + `go vet` + `codebase-memory` bila terhubung). Tidak ada kode yang dihapus di unit ini | Bila audit ulang menemukan dead code nyata: buat unit baru, jangan diam-diam hapus di R12-13 |
+| P7 | **Satu unit = satu commit** (`se-commit-and-branch`), urutan sesuai dependency graph; checkpoint merah menghentikan sequence | — |
+
+### Urutan unit dan dependency graph
+
+```mermaid
+flowchart TD
+  R120[R12-0 baseline + karakterisasi] --> R121[R12-1 p95 window prev]
+  R120 --> R122[R12-2 MarshalEnvelope]
+  R120 --> R123[R12-3 weighted helper]
+  R122 --> CP1[CP-R12-1]
+  R123 --> CP1
+  R121 --> CP1
+  R120 --> R124[R12-4 model validation helpers]
+  R124 --> R125[R12-5 batch validasi hop routing]
+  R125 --> R126[R12-6 preload probeHop]
+  R126 --> R127[R12-7 batch saveConnections]
+  R127 --> R128[R12-8 batch discover]
+  R128 --> R129[R12-9 enrichment name-map]
+  R129 --> CP2[CP-R12-2]
+  R120 --> R1210[R12-10 paging/windowWhere/migrasi/fixture]
+  R1210 --> R1211[R12-11 reset-period source of truth]
+  R1211 --> R1212[R12-12 UI timers + useAdminList]
+  R1212 --> R1213[R12-13 docs + penutupan issue]
+  CP2 --> R1210
+  R1213 --> CP3[CP-R12-4 final gate]
+```
+
+Urutan sengaja: unit termurah dan paling aman dulu (p95, envelope, weighted), helper bersama sebelum batching yang memakainya (model helpers → hop validation → probe preload), lalu batching penyimpanan, enrichment, helper platform, source-of-truth, UI terakhir (karena butuh rebuild bundle), dan penutupan issue di akhir. `make verify` + `./scripts/verify.sh` harus hijau setelah setiap unit.
+
+### R12-0: Baseline + karakterisasi guardrail
+
+- Does: mencatat baseline terukur (sudah diambil 2026-12-29: `./scripts/verify.sh` → `verify: OK (all stages)`, `git status` bersih di HEAD `35fdbc8`); menambah test karakterisasi yang mengunci perilaku yang akan disentuh: (a) fallback envelope `auth.go`/`handler.go` byte-identik dengan `NewError(reqID, CodeInternalError, "internal")` + marshal; (b) urutan error validasi hop (target sebelum fallback) di `registry/routing_test.go`; (c) `TestSummaryWindowP95SplitAndCount` tetap hijau sebagai jangkar p95. Test ini hanya menambah assertion, tidak mengubah kode produksi.
+- Done when: ketiga test karakterisasi hijau; `git diff` hanya menambah test.
+- Proof: `go test ./internal/proxy/ ./internal/console/ ./internal/registry/ ./internal/usagelog/ -run 'Test.*(Envelope|Fallback|RoutingRuleValidation|SummaryWindowP95)' -count=1` (nama test disesuaikan yang ditambahkan) && `./scripts/verify.sh`
+- Touches: `internal/proxy/*_test.go`, `internal/console/*_test.go`, `internal/registry/routing_test.go`, `internal/usagelog/usagelog_test.go`
+- Depends on: none. Size: S.
+
+### R12-1: Lewati p95 untuk window sebelumnya (#11, #14)
+
+- Does: menambah `SummaryWindowWithP95(ctx, from, to, withP95 bool)` (atau opsi) di `internal/usagelog/usagelog.go`; `SummaryWindow` menjadi wrapper `withP95=true`. `internal/console/handlers.go` memanggil dengan `withP95=false` untuk window sebelumnya (`prev`), `true` untuk window saat ini. Payload response tidak berubah (field `p95_latency_ms` berasal dari `sum`, bukan `prev`).
+- Done when: `go test ./internal/usagelog/ -run TestSummaryWindow` hijau; test baru membuktikan `withP95=false` mengembalikan `P95LatencyMS == 0` dengan agregat lain identik; grep menunjukkan satu-satunya pemanggil p95 adalah window saat ini.
+- Proof: `go test ./internal/usagelog/ ./internal/console/ -count=1 && ./scripts/verify.sh`
+- Touches: `internal/usagelog/usagelog.go`, `internal/usagelog/usagelog_test.go`, `internal/console/handlers.go`
+- Depends on: R12-0. Size: S.
+
+### R12-2: `openaiapi.MarshalEnvelope` + satukan fallback (#10, #14)
+
+- Does: menambah `MarshalEnvelope(env *Envelope) []byte` di `pkg/openaiapi/errors.go` (marshal error → fallback literal yang sama persis dengan yang ada sekarang); `internal/console/auth.go` `failCode` dan `internal/proxy/handler.go` `writeErrorBody`/`mustJSON` memakai helper ini; derivasi status tetap via `openaiapi.Status`. Literal fallback tidak lagi ada di dua package.
+- Done when: test karakterisasi R12-0 tetap hijau; `grep -rn 'internal_error' internal/console internal/proxy` tidak lagi mengembalikan literal envelope; `go vet ./...` bersih.
+- Proof: `go test ./pkg/openaiapi/ ./internal/console/ ./internal/proxy/ -count=1 && ./scripts/verify.sh`
+- Touches: `pkg/openaiapi/errors.go`, `pkg/openaiapi/errors_test.go`, `internal/console/auth.go`, `internal/proxy/handler.go`
+- Depends on: R12-0. Size: S.
+
+### R12-3: Helper weighted round-robin bersama (#10)
+
+- Does: menambah `pkg/weighted` (`PickIndex(ids []int64, weights []int, live map[int64]bool, state map[int64]int, skip func(id int64) bool) int`): prune `state` terhadap `live`, `w<=0→1`, akumulasi, seleksi, pengurangan `total`; `skip` (cooling di proxy, `nil` di probe) memfilter sebelum akumulasi. `registry.pickWeighted` dan `proxy.failover.order` memakai helper ini; state/mutex tetap milik masing-masing package. Doc comment menulis eksplisit boundary skip-cooldown.
+- Done when: test unit `pkg/weighted` membuktikan distribusi bobot, prune live, `w<=0→1`, dan skip; test probe (`TestProbeModel*`) dan failover/proxy (`TestRouting*`, `TestProxy*`) hijau tanpa perubahan perilaku.
+- Proof: `go test ./pkg/weighted/ ./internal/registry/ ./internal/proxy/ -count=1 && ./scripts/verify.sh`
+- Touches: `pkg/weighted/weighted.go`, `pkg/weighted/weighted_test.go`, `internal/registry/probe.go`, `internal/proxy/failover.go`
+- Depends on: R12-0. Size: M.
+
+### R12-4: Helper validasi model bersama (#10)
+
+- Does: menambah `normalizeModelName(model string) (string, error)` (trim, kosong, `> modelNameMax`) dan `modelRegistered(ctx, providerID, model) (bool, error)` (`SELECT COUNT(*) ... COLLATE NOCASE`) di `internal/registry/models.go` (atau file bersama yang diimpor `probe.go`/`routing.go`/`routing_probe.go`). Caller mempertahankan mapping errornya sendiri (`ErrModelNotFound` vs `ErrValidation` vs `"not_found"`).
+- Done when: test karakterisasi validasi model hijau; tidak ada duplikasi query `COUNT(*) ... provider_models` di empat tempat lagi; perilaku error per caller tidak berubah (test yang ada hijau).
+- Proof: `go test ./internal/registry/ -count=1 && ./scripts/verify.sh`
+- Touches: `internal/registry/models.go`, `internal/registry/probe.go`, `internal/registry/routing.go`, `internal/registry/routing_probe.go`
+- Depends on: R12-0. Size: M.
+
+### CP-R12-1: Checkpoint DRY inti
+
+- Does: gate setelah R12-1–R12-4.
+- Done when: `make verify && ./scripts/verify.sh && go test -race ./...` hijau; tidak ada diff di `internal/console/static/` (belum ada unit UI).
+- Proof: `make verify && ./scripts/verify.sh && go test -race ./...`
+- Touches: none (gate only).
+- Depends on: R12-1, R12-2, R12-3, R12-4. Size: S.
+
+### R12-5: Batch validasi hop routing (#11, #14)
+
+- Does: mengganti `validateHopInput` per hop di `internal/registry/routing.go:101-147` dengan preload: satu `SELECT id FROM providers WHERE id IN (...)` dan satu query model `IN` (case-folded, via `modelRegistered` batch atau query `IN` + map), lalu evaluasi urutan error target-then-fallback di Go (provider tidak ditemukan → model tidak ditemukan, per hop, sesuai urutan saat ini). `ruleExists` tetap satu query. Worst case 10 hop: 21 query → 3 query.
+- Done when: `TestRoutingRuleValidation` dan `TestRoutingRuleCRUD` hijau, termasuk kasus hop target tidak valid + fallback tidak valid (target dilaporkan dulu); test baru menghitung jumlah query via `EXPLAIN`/instrumentasi atau assertion perilaku yang setara (error pertama sama).
+- Proof: `go test ./internal/registry/ -run 'TestRouting' -count=1 && ./scripts/verify.sh`
+- Touches: `internal/registry/routing.go`, `internal/registry/routing_test.go`
+- Depends on: R12-4. Size: M.
+
+### R12-6: Preload `probeHop` (#11)
+
+- Does: sebelum loop di `internal/registry/routing_probe.go:67-145`, preload provider/model/connections/live dengan `IN (...)` (satu query per kategori); `probeHopWithState` membaca dari map preload, bukan query per hop. Probe upstream tetap berurutan dan berhenti di 200 pertama (kontrak O24 — tidak ada paralelisasi fetch). Kegagalan preload tidak mengabort request: `ProbeRule` jatuh kembali ke `probeHop` per-hop (seperti sebelum R12-6), sehingga kegagalan DB dilaporkan per-hop (`provider_unavailable`), bukan `ErrStoreUnavailable` whole-request.
+- Done when: test probe routing (`TestRoutingRuleProbe*` atau setara) hijau; urutan hop dan hasil `RuleProbeHop` identik; tidak ada `probeConnections`/`probeLiveConnections` di dalam loop preload; `TestProbeRulePreloadFailureFallsBackPerHop` mengunci semantik per-hop saat preload gagal.
+- Proof: `go test ./internal/registry/ -run 'Test.*Probe' -count=1 && ./scripts/verify.sh`
+- Touches: `internal/registry/routing_probe.go`, `internal/registry/routing_probe_test.go` (atau file test yang ada)
+- Depends on: R12-5. Size: M.
+
+### R12-7: Batch `saveConnections` (#11, #14)
+
+- Does: mengganti `SELECT COUNT(*)` + `DELETE` per ID di `internal/registry/registry.go:211-215,304-310` dengan satu `SELECT id FROM connections WHERE provider_id = ?` + satu `DELETE ... WHERE provider_id = ? AND id IN (...)`. `LastInsertId` untuk enkripsi AAD pada `insertConnection` dipertahankan.
+- Done when: test save provider/connections hijau (full-replace: connection lama terhapus, yang baru tersimpan, enkripsi tetap valid); tidak ada loop per-ID untuk delete.
+- Proof: `go test ./internal/registry/ -run 'Test.*(Provider|Connection)' -count=1 && ./scripts/verify.sh`
+- Touches: `internal/registry/registry.go`, `internal/registry/registry_test.go`
+- Depends on: R12-6. Size: M.
+
+### R12-8: Batch discovery + map case-folded (#11, #14)
+
+- Does: `internal/registry/discover.go:182-205`: multi-row `INSERT`/`DELETE` bertahap dengan batas ~999 variabel SQLite (chunking), `existingInSlice` O(M·N) diganti map case-folded. `added`/`removed`/`total`, urutan, dan satu transaksi tetap sama; batas `discoverMaxIDs` (1000) dipertahankan.
+- Done when: `TestDiscoverModels*` hijau (termasuk `TestDiscoverModelsFullSync`, `TestDiscoverModelsKeepsReferencesToRemovedModel`); tidak ada INSERT/DELETE per baris di loop.
+- Proof: `go test ./internal/registry/ -run 'TestDiscover' -count=1 && ./scripts/verify.sh`
+- Touches: `internal/registry/discover.go`, `internal/registry/discover_test.go`
+- Depends on: R12-7. Size: M.
+
+### R12-9: Name-map `id→name` enrichment log (#11, #14)
+
+- Does: menambah name-map satu query (`SELECT id, name FROM providers WHERE id IN (...)`, pola sama dengan `access/virtual_keys.go:308` yang sudah ada) di `internal/console/logs.go` dan pola serupa di `internal/console/virtual_keys.go:216-236`; `ListProviders` (2 query) dan `RoutingSnapshot` tidak lagi dipanggil per halaman untuk enrichment. Deleted provider tetap resolve ke `""`.
+- Done when: test enrichment (`internal/proxy/enrichment_test.go`, `internal/console/logs_test.go`) hijau; provider yang dihapus tetap menampilkan `""`; jumlah query per halaman turun dari 4 ke 1–2 (dibuktikan test atau komentar terukur).
+- Proof: `go test ./internal/console/ ./internal/proxy/ -count=1 && ./scripts/verify.sh`
+- Touches: `internal/console/logs.go`, `internal/console/virtual_keys.go`, `internal/console/logs_test.go`
+- Depends on: R12-8. Size: M.
+
+### CP-R12-2: Checkpoint N+1 selesai
+
+- Does: gate setelah R12-5–R12-9.
+- Done when: `make verify && ./scripts/verify.sh && go test -race ./...` hijau; tidak ada query per-item tersisa di jalur console/registry yang dicakup #11.
+- Proof: `make verify && ./scripts/verify.sh && go test -race ./...`
+- Touches: none (gate only).
+- Depends on: R12-9. Size: S.
+
+### R12-10: Helper platform/usagelog/test bersama (#10)
+
+- Does: empat ekstraksi independen dalam satu unit:
+  1. `pkg/paging.Normalize(page, pageSize, max int) (int, int, error)` + `Offset(page, pageSize) int` (P4); dipakai `registry/models.go`, `registry/routing.go`, `access/virtual_keys.go`, `console/helpers.go` — pesan error per caller dipertahankan.
+  2. `windowWhere(from, to time.Time, toInclusive bool) (string, []any, error)` di `internal/usagelog` menggantikan `from is after to` di tiga tempat (`:356,474,521`) dan predicate `<=` vs `<` (verifikasi: `SummaryWindow` `>= from`/`< to`; `Count` dan `List` keyset tetap apa adanya bila predicate berbeda).
+  3. `hasColumn`/`addColumnsIfMissing` di `internal/platform/platform.go` menggantikan loop migrasi duplikat (`:384-397`, `:480-499`, single check `:284-290,324-333,422-431`).
+  4. `platform.OpenTestDB(t)` menggantikan fixture duplikat di 4 package / 6 call site; builder request HTTP tes bersama untuk `proxy_test.go` dan `virtual_keys_test.go` (`fiberTestConfig` sudah satu — satukan `do`/`newRequest` bila duplikat masih ada).
+- Done when: semua test yang ada hijau; `grep -rn 'filepath.Join(t.TempDir(), "goga.db")' internal/*/*_test.go` hanya mengembalikan definisi fixture (`OpenTestDB` di `platform.go` dan `tempDBPath` di `platform_test.go` — package platform sendiri tidak bisa memakai `OpenTestDB` karena fixture itu dibangun di atas `Open`); pesan error paging/window identik.
+- Proof: `go test ./... -count=1 && ./scripts/verify.sh`
+- Touches: `pkg/paging/`, `internal/usagelog/usagelog.go`, `internal/platform/platform.go`, `internal/registry/models.go`, `internal/registry/routing.go`, `internal/access/virtual_keys.go`, `internal/console/helpers.go`, test fixtures
+- Depends on: CP-R12-2. Size: L.
+
+### R12-11: Sumber tunggal reset period + generator + hash check (#10, #14)
+
+- Does: `pkg/periods` menjadi sumber tunggal (ordered list 9 kode + label/short untuk UI + set valid). `access.ValidPeriods` diturunkan darinya. `cmd/gen-reset-periods` menghasilkan `ui/src/lib/resetPeriods.ts` (menggantikan `RESET_PERIODS` di `format.ts`) dan `docs/architecture/schema.sql` dari `internal/platform/schema.sql`. `scripts/source-truth-check.sh` (dipanggil dari `scripts/verify.sh`) memverifikasi: TS hasil generate cocok dengan `pkg/periods`, dan kedua file schema identik (`cmp`). Bentuk CHECK SQL tidak berubah.
+- Done when: `go test ./pkg/periods/ ./internal/access/ -count=1` hijau; `scripts/source-truth-check.sh` hijau dan gagal bila file diubah manual; `ui-parity-check.sh` tetap hijau.
+- Proof: `go run ./cmd/gen-reset-periods && git diff --exit-code && ./scripts/source-truth-check.sh && (cd internal/console/ui && bun run build) && ./scripts/verify.sh`
+- Touches: `pkg/periods/`, `cmd/gen-reset-periods/`, `internal/access/virtual_keys.go`, `internal/console/ui/src/lib/format.ts`, `internal/console/ui/src/lib/resetPeriods.ts`, `docs/architecture/schema.sql`, `scripts/source-truth-check.sh`, `scripts/verify.sh`
+- Depends on: R12-10. Size: M.
+
+### R12-12: Timer copy + `useAdminList` (#12, #10, #14)
+
+- Does: (1) `ui/src/pages/dialogs/SecretBlock.tsx` dan `DetailSheet.tsx`: simpan timer di `useRef`, `clearTimeout` di cleanup `useEffect` pada `copied` (atau clear sebelum jadwal baru); teks "Copied" tetap 2 detik. (2) Ekstrak `ui/src/hooks/useAdminList` dari `RoutingRules.tsx` dan `VirtualKeys.tsx` (state list/loading/deleting/deleteTarget + `confirmDelete`); guard `if (deleting) return` dan `onOpenChange={(o) => !o && !deleting && setDeleteTarget(null)}` dipertahankan eksplisit di hook (verifikasi konteks `VirtualKeys.tsx:97` — bila guard itu bukan di `confirmDelete`, hook tetap mewajibkannya). Rebuild bundle `internal/console/static/`.
+- Done when: `bun run build` hijau; `ui_test.go` + `ui-parity-check.sh` hijau; `grep -rn 'setTimeout' ui/src/pages/dialogs/` tidak ada lagi tanpa cleanup; guard `!deleting` ada di hook dan kedua halaman tidak lagi menduplikasi logika delete.
+- Proof: `(cd internal/console/ui && bun run build) && go test ./internal/console/ -run UI -count=1 && ./scripts/ui-parity-check.sh && ./scripts/verify.sh`
+- Touches: `ui/src/pages/dialogs/SecretBlock.tsx`, `ui/src/pages/dialogs/DetailSheet.tsx`, `ui/src/hooks/useAdminList.ts`, `ui/src/pages/RoutingRules.tsx`, `ui/src/pages/VirtualKeys.tsx`, `internal/console/static/`
+- Depends on: R12-11. Size: M.
+
+### R12-13: Docs + penutupan issue (#13, #15)
+
+- Does: (1) Audit ulang dead code ringan: `go vet ./...` + `grep -row` referensi eksak untuk deklarasi non-test, dan `codebase-memory` `search_graph(max_degree=0, exclude_entry_points=true)` + `check_index_coverage` bila MCP terhubung; catat hasilnya di komentar #13 dan tutup sebagai "no defect found" (P6). (2) Sinkronkan `docs/architecture/building-blocks.md` (helper baru: `pkg/weighted`, `pkg/paging`, `pkg/periods`, `platform.OpenTestDB`), `docs/architecture/fitness.md` (gate `source-truth-check`), dan `docs/architecture/data.md` (sumber tunggal reset period + batching discovery) bila ada klaim yang berubah. (3) Centang seluruh `tasks/todo.md` v12 dan tutup issue #10, #11, #12, #14, #15 di GitHub (hanya setelah CP-R12-4 hijau).
+- Done when: audit ulang tercatat; docs tidak lagi menyebut pola lama; semua issue #10–#15 tertutup dengan referensi commit.
+- Proof: `go vet ./... && grep -rn 'pickWeighted\|mustJSON' internal/ pkg/ | wc -l` (17 di HEAD 5be7487: satu wrapper `pickWeighted` di `registry/probe.go` di atas `pkg/weighted`, dipakai 4 pemanggil produksi — `probe.go`, `discover.go`, dan `routing_probe.go` dua kali (`probeHop` yang dipulihkan sebagai fallback preload + `probeHopWithState`); 1 definisi `mustJSON` di `proxy/handler.go` untuk payload non-envelope + 3 hit di `proxy_test.go` — bukan duplikat, lihat R12-3/R12-2) && `make verify && ./scripts/verify.sh`
+- Touches: `docs/architecture/building-blocks.md`, `docs/architecture/fitness.md`, `docs/architecture/data.md`, `tasks/todo.md`
+- Depends on: R12-12. Size: S.
+
+### CP-R12-4: Final gate
+
+- Does: gate akhir seluruh routing v12.
+- Done when: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...` hijau; `git status` hanya memuat diff unit v12; semua issue #10–#15 tertutup.
+- Proof: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...`
+- Touches: none (gate only).
+- Depends on: R12-13. Size: S.
+
+### Risiko dan mitigasi
+
+| Risiko | Mitigasi |
+|---|---|
+| Batch `IN` mengubah urutan error validasi hop | Test karakterisasi R12-0 + `TestRoutingRuleValidation`; evaluasi urutan error tetap di Go setelah preload (R12-5) |
+| `pkg/weighted` mengubah distribusi bobot (prune/skip) | Test unit distribusi + `TestProbeModel*` dan test failover hijau sebelum commit; state/mutex tetap per-package |
+| `windowWhere` menyamakan predicate `<=` vs `<` yang sengaja berbeda | Parameter `toInclusive` eksplisit; `List` keyset (`started_at < ? OR (started_at = ? AND request_id < ?)`) tidak disentuh kecuali terbukti sama |
+| Generator reset-period menyentuh CHECK SQL | `internal/platform/schema.sql` tetap sumber; `docs/architecture/schema.sql` hasil copy terverifikasi `cmp`; `data-check.sh` tetap gate |
+| `useAdminList` kehilangan guard `!deleting` yang hanya di satu halaman | Guard diwajibkan di hook (bukan di halaman) dan diverifikasi dengan grep + `ui-parity-check`; `deleting` state tetap di hook |
+| Rebuild bundle menghasilkan diff besar | Satu unit = satu build (R12-11/R12-12); hash asset dibaca dari `index.html` oleh `.verify` |
+| Issue ditutup sebelum gate hijau | Penutupan issue hanya di R12-13 setelah CP-R12-4; `gh issue close` bukan bukti — commit + gate adalah buktinya |
+
+### Catatan
+- Tidak ada unit yang mengubah kontrak API, skema DB, atau perilaku pengguna (P1); tidak ada ADR baru.
+- Plan v11 sudah seluruhnya tercentang sebelum bagian ini ditambahkan; tidak ada unit incomplete yang tertimpa.
+- #14 adalah indeks gabungan: semua itemnya tercakup oleh unit #10/#11/#12 di atas; tidak ada unit khusus #14.

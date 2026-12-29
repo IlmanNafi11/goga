@@ -8,7 +8,11 @@ import { Button } from "@/components/ui/button"
 /** One-time secret block shown right after a virtual key is created. */
 export function SecretBlock({ issued }: { issued: IssuedVirtualKey }) {
   const [copied, setCopied] = React.useState(false)
+  const copyTimer = React.useRef<number | null>(null)
   const copyRef = React.useRef<HTMLDivElement | null>(null)
+  React.useEffect(() => () => {
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+  }, [])
   React.useEffect(() => {
     copyRef.current?.querySelector<HTMLButtonElement>("button")?.focus()
   }, [])
@@ -17,7 +21,8 @@ export function SecretBlock({ issued }: { issued: IssuedVirtualKey }) {
       await navigator.clipboard.writeText(issued.api_key)
       setCopied(true)
       toast.success("Copied")
-      window.setTimeout(() => setCopied(false), 2000)
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
+      copyTimer.current = window.setTimeout(() => setCopied(false), 2000)
     } catch {
       toast.error("Could not copy")
     }

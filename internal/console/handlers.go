@@ -177,8 +177,9 @@ func (k *Console) handleAPIKeys(c fiber.Ctx, rest string) error {
 }
 
 // handleProviders: GET /providers, PUT /providers/{id} is O7 (id 0 = create),
-// plus the O14-O17 model sub-resources under /providers/{id}/models and the
-// O18 probe under /providers/{id}/probe.
+// plus the O14-O17 model sub-resources under /providers/{id}/models, the O34
+// refresh under /providers/{id}/models/refresh and the O18 probe under
+// /providers/{id}/probe.
 func (k *Console) handleProviders(c fiber.Ctx, rest string) error {
 	trimmed := strings.Trim(rest, "/")
 	// /providers/{id}/probe — O18.
@@ -197,6 +198,22 @@ func (k *Console) handleProviders(c fiber.Ctx, rest string) error {
 			return err
 		}
 		res, err := k.deps.Registry.ProbeModel(c.Context(), id, body.Model)
+		if err != nil {
+			return k.failRegistry(c, err)
+		}
+		return c.JSON(res)
+	}
+	// /providers/{id}/models/refresh — O34 (ADR-12). Checked before the
+	// model_id branch so "refresh" is never parsed as an id.
+	if parts := strings.Split(trimmed, "/"); len(parts) == 3 && parts[1] == "models" && parts[2] == "refresh" {
+		id, ok, err := k.parseIDOrFail(c, parts[0], "id provider tidak valid", false)
+		if !ok {
+			return err
+		}
+		if c.Method() != fiber.MethodPost {
+			return k.notFound(c)
+		}
+		res, err := k.deps.Registry.DiscoverModels(c.Context(), id)
 		if err != nil {
 			return k.failRegistry(c, err)
 		}
@@ -382,7 +399,8 @@ func (k *Console) handleDashboard(c fiber.Ctx) error {
 	if err != nil {
 		return k.failUsage(c, err)
 	}
-	prev, err := k.deps.UsageLog.SummaryWindow(c.Context(), now.Add(-48*time.Hour), now.Add(-24*time.Hour))
+	// Previous window only feeds the comparison aggregates; skip its p95 scan.
+	prev, err := k.deps.UsageLog.SummaryWindowWithP95(c.Context(), now.Add(-48*time.Hour), now.Add(-24*time.Hour), false)
 	if err != nil {
 		return k.failUsage(c, err)
 	}

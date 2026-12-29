@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="700" viewBox="0 0 1120 700" font-family="Helvetica, Arial, sans-serif">
+  <title>Flow for refreshing a provider's model list</title>
+  <desc>Eight steps. An admin clicks Refresh models on the Providers screen, which calls O34 POST /admin/api/providers/{id}/models/refresh. The console authenticates the session and verifies the provider. The registry picks one enabled connection using its own weighted state and sends GET /models with the bearer secret, a 10 second timeout and a 2 MiB body limit. On success one transaction inserts new model ids, deletes ids no longer returned, and leaves rows present on both sides untouched; the UI reloads O14 page 1 and shows a success or info toast. Terminal branches: HTTP 200 synchronisation result, HTTP 200 ok:false with a closed error code and no DB change, and the common console envelope for an invalid/unauthenticated request. No request_log row, no background prober and no proxy cooldown state are involved.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#334155"/>
+    </marker>
+  </defs>
+  <g class="step" data-step="1" id="s1">
+    <rect x="380" y="20" width="360" height="60" rx="6" fill="#dbeafe" stroke="#334155" stroke-width="2"/>
+    <text x="560" y="44" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">1. Admin clicks Refresh models</text>
+    <text x="560" y="64" font-size="11" text-anchor="middle" fill="#475569">UI button becomes Fetching… and disables</text>
+  </g>
+  <g class="step decision" data-step="2" id="s2">
+    <rect x="380" y="120" width="360" height="60" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="560" y="144" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">2. Session and provider valid?</text>
+    <text x="560" y="164" font-size="11" text-anchor="middle" fill="#475569">O34 path id · 401/403/422/404 envelope otherwise</text>
+  </g>
+  <g class="step decision" data-step="3" id="s3">
+    <rect x="380" y="220" width="360" height="60" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="560" y="244" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">3. Enabled connection exists?</text>
+    <text x="560" y="264" font-size="11" text-anchor="middle" fill="#475569">registry weighted pick, private state</text>
+  </g>
+  <g class="step decision" data-step="4" id="s4">
+    <rect x="380" y="320" width="360" height="60" rx="6" fill="#fef3c7" stroke="#334155" stroke-width="2"/>
+    <text x="560" y="344" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">4. GET /models answered?</text>
+    <text x="560" y="364" font-size="11" text-anchor="middle" fill="#475569">Bearer secret · 10 s · 2 MiB · {"data":[{"id":…}]}</text>
+  </g>
+  <g class="step" data-step="5" id="s5">
+    <rect x="380" y="420" width="360" height="60" rx="6" fill="#e2e8f0" stroke="#334155" stroke-width="2"/>
+    <text x="560" y="444" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">5. Normalise ids and synchronise</text>
+    <text x="560" y="464" font-size="11" text-anchor="middle" fill="#475569">dedupe · skip blank/&gt;200 · max 1000 · one transaction</text>
+  </g>
+  <g class="step" data-step="6" id="s6">
+    <rect x="380" y="520" width="360" height="60" rx="6" fill="#dcfce7" stroke="#334155" stroke-width="2"/>
+    <text x="560" y="544" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">6. Return O34 result (200)</text>
+    <text x="560" y="564" font-size="11" text-anchor="middle" fill="#475569">ok, fetched, added, removed, existing, skipped, total</text>
+  </g>
+  <g class="step" data-step="7" data-terminal="true" id="s7">
+    <rect x="20" y="420" width="300" height="60" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="170" y="444" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">7. Upstream failure: 200 ok:false</text>
+    <text x="170" y="464" font-size="11" text-anchor="middle" fill="#475569">closed code · DB unchanged · no log row</text>
+  </g>
+  <g class="step" data-step="8" data-terminal="true" id="s8">
+    <rect x="800" y="420" width="300" height="60" rx="6" fill="#dcfce7" stroke="#334155" stroke-width="2"/>
+    <text x="950" y="444" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">8. UI reloads O14, toast/banner</text>
+    <text x="950" y="464" font-size="11" text-anchor="middle" fill="#475569">manual costs on surviving rows intact</text>
+  </g>
+  <g class="step" data-step="9" data-terminal="true" id="s9">
+    <rect x="20" y="120" width="300" height="60" rx="6" fill="#fee2e2" stroke="#334155" stroke-width="2"/>
+    <text x="170" y="144" font-size="14" font-weight="bold" text-anchor="middle" fill="#0f172a">9. Invalid request envelope</text>
+    <text x="170" y="164" font-size="11" text-anchor="middle" fill="#475569">401/403/400/422/404/500</text>
+  </g>
+  <g class="edge" id="f1-2" data-from="1" data-to="2">
+    <title>call O34</title>
+    <line x1="560" y1="80" x2="560" y2="118" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="570" y="102" font-size="11" fill="#334155">call O34</text>
+  </g>
+  <g class="edge" id="f2-9" data-from="2" data-to="9">
+    <title>invalid or unauthenticated</title>
+    <line x1="380" y1="150" x2="322" y2="150" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="180" y="142" font-size="11" fill="#334155">invalid or unauthenticated</text>
+  </g>
+  <g class="edge" id="f2-3" data-from="2" data-to="3">
+    <title>valid session and provider</title>
+    <line x1="560" y1="180" x2="560" y2="218" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="570" y="204" font-size="11" fill="#334155">valid session and provider</text>
+  </g>
+  <g class="edge" id="f3-7" data-from="3" data-to="7">
+    <title>no enabled connection</title>
+    <line x1="380" y1="250" x2="322" y2="440" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="170" y="380" font-size="11" fill="#334155">no enabled connection</text>
+  </g>
+  <g class="edge" id="f3-4" data-from="3" data-to="4">
+    <title>pick one by weight</title>
+    <line x1="560" y1="280" x2="560" y2="318" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="570" y="304" font-size="11" fill="#334155">pick one by weight</text>
+  </g>
+  <g class="edge" id="f4-7" data-from="4" data-to="7">
+    <title>401/404/429/5xx/timeout/bad JSON</title>
+    <line x1="380" y1="350" x2="322" y2="440" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="120" y="410" font-size="11" fill="#334155">401/404/429/5xx/timeout/bad JSON</text>
+  </g>
+  <g class="edge" id="f4-5" data-from="4" data-to="5">
+    <title>200 valid JSON</title>
+    <line x1="560" y1="380" x2="560" y2="418" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="570" y="404" font-size="11" fill="#334155">200 valid JSON</text>
+  </g>
+  <g class="edge" id="f5-6" data-from="5" data-to="6">
+    <title>commit once and invalidate</title>
+    <line x1="560" y1="480" x2="560" y2="518" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="570" y="504" font-size="11" fill="#334155">commit once and invalidate</text>
+  </g>
+  <g class="edge" id="f6-8" data-from="6" data-to="8">
+    <title>UI receives ok:true</title>
+    <line x1="740" y1="550" x2="798" y2="450" stroke="#334155" stroke-width="2" marker-end="url(#arrow)"/>
+    <text x="790" y="540" font-size="11" fill="#334155">UI receives ok:true</text>
+  </g>
+</svg>
