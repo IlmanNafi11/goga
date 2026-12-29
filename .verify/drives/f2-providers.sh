@@ -138,6 +138,38 @@ code="$(v_api_code GET "/providers/$pid/models" "" "$EV/models-after.json")"
 v_check "models empty after delete" 0 "$(jq -r .total "$EV/models-after.json")"
 
 # --- delete: 204, second delete 404, provider gone from list ---
+# Seed a stale model that the provider will no longer return.
+code="$(v_api_code POST "/providers/$pid/models" '{"model":"glm-5.3-flash","context_tokens":128000,"input_cost":2.5}' "$EV/refresh-stale.json")"
+v_check "seed stale model -> 201" 201 "$code"
+
+# --- ADR-12: full model refresh (O34) against the stub provider /models ---
+code="$(v_api_code POST "/providers/$pid/models/refresh" "" "$EV/refresh.json")"
+v_check "refresh -> 200" 200 "$code"
+v_check "refresh ok" true "$(jq -r .ok "$EV/refresh.json")"
+v_check "refresh added two" 2 "$(jq -r .added "$EV/refresh.json")"
+v_check "refresh removed stale" 1 "$(jq -r .removed "$EV/refresh.json")"
+v_check "refresh total" 2 "$(jq -r .total "$EV/refresh.json")"
+if grep -q 'sk-provider-secret' "$EV/refresh.json"; then v_fail "refresh leaked secret"; else printf 'PASS: refresh has no secret\n'; fi
+code="$(v_api_code GET "/providers/$pid/models?page=1&page_size=10" "" "$EV/models-refreshed.json")"
+v_check "models after refresh -> 200" 200 "$code"
+v_check "models after refresh total" 2 "$(jq -r .total "$EV/models-refreshed.json")"
+if jq -e '.models[] | select(.model == "gpt-4o") | .input_cost == null and .context_tokens == null' "$EV/models-refreshed.json" >/dev/null; then printf 'PASS: new model ids start with NULL manual values\n'; else v_fail "refresh did not create NULL manual values"; fi
+if jq -e '.models[] | select(.model == "glm-5.3-flash")' "$EV/models-refreshed.json" >/dev/null; then v_fail "stale model still listed"; else printf 'PASS: stale model removed\n'; fi
+code="$(v_api_code PUT "/providers/$pid/models/$(jq -r '.models[] | select(.model == "gpt-4o") | .id' "$EV/models-refreshed.json")" '{"model":"gpt-4o","context_tokens":200000,"input_cost":3.5}' "$EV/model-manual.json")"
+v_check "set manual values -> 200" 200 "$code"
+code="$(v_api_code POST "/providers/$pid/models/refresh" "" "$EV/refresh-again.json")"
+v_check "second refresh -> 200" 200 "$code"
+v_check "second refresh added" 0 "$(jq -r .added "$EV/refresh-again.json")"
+v_check "second refresh removed" 0 "$(jq -r .removed "$EV/refresh-again.json")"
+code="$(v_api_code GET "/providers/$pid/models?page=1&page_size=10" "" "$EV/models-manual.json")"
+if jq -e '.models[] | select(.model == "gpt-4o") | .input_cost == 3.5 and .context_tokens == 200000' "$EV/models-manual.json" >/dev/null; then printf 'PASS: second refresh kept manual values\n'; else v_fail "second refresh overwrote manual values"; fi
+code="$(v_api_code POST "/providers/$pid/models/refresh" "" "$EV/refresh-bad-method.json")"
+v_check "refresh GET -> 404" 404 "$(v_api_code GET "/providers/$pid/models/refresh" "" "$EV/refresh-bad-method.json")"
+code="$(v_api_code POST "/providers/abc/models/refresh" "" "$EV/refresh-bad-id.json")"
+v_check "refresh bad id -> 422" 422 "$code"
+code="$(v_api_code POST "/providers/9999/models/refresh" "" "$EV/refresh-unknown.json")"
+v_check "refresh unknown provider -> 404" 404 "$code"
+
 code="$(v_api_code DELETE "/providers/$empty_pid" "" "$EV/delete-empty.body")"
 v_check "delete provider -> 204" 204 "$code"
 code="$(v_api_code DELETE "/providers/$empty_pid" "" "$EV/delete-empty-again.json")"

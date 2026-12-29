@@ -103,7 +103,7 @@ Keputusan owner 2026-12-26: pastikan Providers page punya semua kemampuan di des
 
 Asumsi (masing-masing punya falsifier):
 - A1: Probe dijalankan sinkron dari endpoint terpisah (`POST /admin/api/providers/{id}/probe`) dengan timeout 30 s dan tidak menulis `request_log`; falsifier: owner ingin probe tercatat sebagai traffic di log → tambahkan field `source='probe'` ke `request_log` via ADR baru.
-- A2: Daftar model per Provider diisi manual (Add model) + nama unik per provider case-insensitive; Refresh models dari provider `/models` tetap di luar scope ADR-8 (tidak ada op discovery); falsifier: owner menuntut tombol Refresh models aktif → ADR tambahan untuk `POST /admin/api/providers/{id}/models/refresh`.
+- A2 (dijawab oleh ADR-12, 2026-12-28): Daftar model per Provider diisi manual (Add model) + nama unik per provider case-insensitive. Refresh models dari provider `/models` semula di luar scope ADR-8; owner menuntut tombol aktif, maka ADR-12 menambah `POST /admin/api/providers/{id}/models/refresh` dengan sinkronisasi penuh (id baru ditambah, id hilang dihapus, baris bersama tidak diubah).
 - A3: Weight dibagi proporsional terhadap weight antar connection enabled milik provider yang sama (integer 1..100, default 10); falsifier: owner ingin weighted round-robin deterministik bukan proporsional → ganti fungsi pemilihan di `failover.order` tanpa ubah kontrak.
 - A4: Biaya disimpan sebagai integer micro-USD per 1M token (bukan float) dan diekspos sebagai number desimal maks 6 angka; falsifier: harga perlu presisi > 6 desimal → ubah skala integer.
 - A5: Selected provider di URL: SPA saat ini `/admin/providers` dengan state (`selectedId`), desain memakai `/providers/<id>`; unit UI menambah route `/providers/:id` tanpa mengubah endpoint.

@@ -33,11 +33,26 @@ stage lint "contract-check.sh"
 stage lint "data-check.sh"
 ./scripts/data-check.sh || failed lint
 
-# 4. Full test suite (includes test/e2e against a real binary).
+# 4. UI unit + browser layout gates. Preconditions are visible: when bun or
+# Chromium is absent the stage reports SKIP instead of silently passing.
+stage ui-test "bun test (console UI)"
+if command -v bun >/dev/null 2>&1; then
+  (cd internal/console/ui && bun test tests) || failed ui-test
+else
+  printf 'SKIP ui-test: bun not installed\n'
+fi
+stage ui-layout "scripts/ui-layout-check.sh"
+if command -v bun >/dev/null 2>&1 && [ -f internal/console/ui/node_modules/playwright-core/package.json ] && [ -x "${CHROME_PATH:-/usr/bin/chromium}" ]; then
+  ./scripts/ui-layout-check.sh || failed ui-layout
+else
+  printf 'SKIP ui-layout: bun, playwright-core or Chromium unavailable\n'
+fi
+
+# 5. Full test suite (includes test/e2e against a real binary).
 stage test "go test ./..."
 go test ./... || failed test
 
-# 5. Harness smoke: launch the real binary, doctor it, drive mapped features,
+# 6. Harness smoke: launch the real binary, doctor it, drive mapped features,
 #    capture evidence, tear down. Evidence stays in .verify/evidence/smoke/ (untracked).
 stage smoke ".verify/smoke.sh"
 bash .verify/smoke.sh || failed smoke

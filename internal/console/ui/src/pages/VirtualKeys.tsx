@@ -7,6 +7,7 @@ import type { VirtualKeyView, VirtualKeysPage } from "@/lib/types"
 import { cn } from "@/lib/utils"
 import { VirtualKeyDialog } from "@/pages/dialogs/VirtualKeyDialog"
 import { Button } from "@/components/ui/button"
+import { PageContainer } from "@/components/layout/page-container"
 import { InlineError } from "@/components/ui/inline-error"
 import { PAGE_SIZE } from "@/lib/constants"
 import { Badge } from "@/components/ui/badge"
@@ -118,6 +119,7 @@ export function VirtualKeys() {
   }
 
   return (
+    <PageContainer>
     <div className="flex flex-col gap-5">
       {/* Phone top bar */}
       <header className="flex flex-col gap-2 md:hidden">
@@ -400,5 +402,6 @@ export function VirtualKeys() {
         </AlertDialogContent>
       </AlertDialog>
     </div>
+    </PageContainer>
   )
 }

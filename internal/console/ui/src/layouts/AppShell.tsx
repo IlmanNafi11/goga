@@ -205,7 +205,7 @@ export function AppShell() {
         Skip to content
       </a>
       <MobileTopBar />
-      <div className="mx-auto flex min-h-dvh w-full">
+      <div className="flex min-h-dvh w-full">
         <aside
           aria-label="Primary"
           className="hidden h-dvh w-60 shrink-0 flex-col border-r border-[var(--color-border)] bg-[var(--color-sidebar)] md:sticky md:top-0 md:flex md:w-16 lg:w-60"
@@ -249,10 +249,7 @@ export function AppShell() {
           </div>
         </aside>
         <div className="flex min-w-0 flex-1 flex-col">
-          <main
-            id="main"
-            className="mx-auto w-full max-w-[var(--container-content)] flex-1 px-4 pb-24 pt-4 md:px-8 md:pb-8 md:pt-6"
-          >
+          <main id="main" className="flex min-w-0 flex-1 flex-col">
             <Outlet />
           </main>
         </div>

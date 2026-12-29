@@ -6,6 +6,7 @@ import type { RoutingRuleView, RoutingRulesPage, RuleProbeResult } from "@/lib/t
 import { formatTime } from "@/lib/format"
 import { probeReason, ruleProbeToastCopy, useProbe } from "@/lib/probe"
 import { Button } from "@/components/ui/button"
+import { PageContainer } from "@/components/layout/page-container"
 import { InlineError } from "@/components/ui/inline-error"
 import { PAGE_SIZE } from "@/lib/constants"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -168,6 +169,7 @@ export function RoutingRules() {
   const caption = `${total} ${total === 1 ? "rule" : "rules"} · clients call the rule identifier instead of a model id`
 
   return (
+    <PageContainer>
     <div className="flex flex-col gap-5">
       {/* Phone top bar (specs/routing-rules.md) */}
       <header className="flex flex-col gap-2 md:hidden">
@@ -478,5 +480,6 @@ export function RoutingRules() {
         </AlertDialogContent>
       </AlertDialog>
     </div>
+    </PageContainer>
   )
 }

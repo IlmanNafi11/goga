@@ -94,6 +94,10 @@ Dua penulis pada satu tabel = defect. Bila kebutuhan muncul, tabel dipindah owne
 - **Eventual, stated lag ≤ 250 ms** untuk `request_log`: antrean batch flush tiap 250 ms; konsekuensi user-visible: log permintaan yang baru selesai bisa belum terlihat di console maksimal 250 ms; crash dapat kehilangan baris log beberapa ratus ms terakhir (diterima di quality-attributes rank 2; response client tidak pernah ikut hilang).
 - Lag punya bound dan reconciler: flush timer + fallback insert sinkron saat antrean penuh; tidak ada jalur "eventual tanpa batas".
 
+## ADR-12: no schema change
+
+Provider model discovery (O34) reads provider `/models` and writes only existing `provider_models` rows in one transaction: insert new ids with NULL manual columns, delete stale ids, leave rows present on both sides untouched. Schema v7 is unchanged; no migration or rollback step is added.
+
 ## Migration v6 → v7 (ADR-11)
 
 Perubahan additive: dua kolom nullable baru di `request_log`. `platform.Open` menyalin DB ke `goga.db.bak-7` sebelum langkah pertama bila versi 7 belum tercatat, lalu menjalankan langkah ini (idempoten):

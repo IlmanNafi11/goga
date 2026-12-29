@@ -15,6 +15,7 @@ import type { LogRow, LogsSummary } from "@/lib/types"
 import { rowTokens, type LogsPage } from "@/lib/logs"
 import { PAGE_SIZE } from "@/lib/constants"
 import { cn } from "@/lib/utils"
+import { PageContainer } from "@/components/layout/page-container"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
@@ -281,6 +282,7 @@ export function Logs() {
   ]
 
   return (
+    <PageContainer>
     <div className="flex flex-col gap-4 md:gap-5">
       {/* Phone top bar */}
       <header className="flex items-center justify-between gap-3 md:hidden">
@@ -606,5 +608,6 @@ export function Logs() {
 
       <DetailSheet row={detail} onClose={() => setDetail(null)} />
     </div>
+    </PageContainer>
   )
 }

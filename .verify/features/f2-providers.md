@@ -4,9 +4,9 @@ Telling the gateway which upstream providers to use.
 
 Source: `internal/console/handlers.go` (`handleProviders`, `putProvider`,
 `handleProviderModels`), `internal/registry/registry.go`,
-`internal/registry/models.go`, `internal/registry/probe.go`,
+`internal/registry/models.go`, `internal/registry/probe.go`, `internal/registry/discover.go`,
 `internal/proxy/handler.go`, `internal/proxy/failover.go`,
-`docs/architecture/contracts.md` O7, O13, O14–O18 (ADR-8).
+`docs/architecture/contracts.md` O7, O13, O14–O18 (ADR-8), O34 (ADR-12).
 
 ## Sub-features
 
@@ -46,6 +46,12 @@ Source: `internal/console/handlers.go` (`handleProviders`, `putProvider`,
   http_status, error_code, message}` — it never writes `request_log` and
   never leaks the connection secret. Unknown model is 404 `not_found`.
 
+- Model refresh (ADR-12, O34): `POST /admin/api/providers/{id}/models/refresh`
+  calls the provider's `GET /models` through one enabled weighted connection
+  (10 s, 2 MiB, 1000 ids). One transaction adds new ids, deletes ids no longer
+  returned, and leaves rows present on both sides untouched — manual
+  context/costs survive. Operational failures return 200 `ok:false` with the
+  closed O18 code list and leave the DB unchanged.
 ## How to get to it (user POV)
 
 With an admin console session (cookie from F1) on the **Providers** screen
@@ -83,7 +89,7 @@ duplicate name (case-insensitive) → 409; duplicate secret in one provider →
 proxy answer 503 `no_provider_configured` and re-enabling (with `enabled`
 omitted) restores 200; connection weight defaults to 10, accepts 25, rejects
 0 with 422; model add/list/update/delete (duplicate model → 409, null vs 0
-cost); probe via the stub provider returns 200 ok:true, 404 for an unknown
+cost); full refresh (added/removed/idempotent second run, manual values kept, bad id/unknown provider/GET → 422/404/404); probe via the stub provider returns 200 ok:true, 404 for an unknown
 model, and leaks no secret; delete → 204 then 404, provider removed from the
 list. Leaves provider `stub` enabled with one connection for F3/F4/F5/F6.
 
