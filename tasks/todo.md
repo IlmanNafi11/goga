@@ -216,4 +216,4 @@ Checklist dari `plan.md §Routing v11`. Unit maju hanya bila proof command exit 
 ^- [x] R12-11 — Sumber tunggal reset period `pkg/periods` + generator TS/schema + `source-truth-check.sh` (#10) (M, R12-10)
 ^- [x] R12-12 — Clear timer copy `SecretBlock`/`DetailSheet` + `useAdminList` (#12, #10) (M, R12-11)
 ^- [x] R12-13 — Audit ulang dead code (#13) + docs sinkron + tutup issue #10–#15 (#15) (S, R12-12)
-- [ ] **CP-R12-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...` (setelah R12-13)
+^- [x] **CP-R12-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...` (setelah R12-13)
