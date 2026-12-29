@@ -103,7 +103,7 @@ func recoverMiddleware() fiber.Handler {
 			}
 			c.Status(fiber.StatusInternalServerError)
 			c.Set("Content-Type", "application/json")
-			_ = c.SendString(openaiapi.InternalEnvelopeJSON)
+			_ = c.SendString(string(openaiapi.MarshalEnvelope(openaiapi.NewError(reqID, openaiapi.CodeInternalError, "internal"))))
 			err = nil // the response is written; no double handling
 		}()
 		return c.Next()

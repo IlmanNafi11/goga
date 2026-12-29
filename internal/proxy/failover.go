@@ -24,13 +24,20 @@ type failover struct {
 	cooldown  map[int64]time.Time
 	cooldownT time.Duration
 	now       func() time.Time
+	// Reused scratch buffers, guarded by mu: the live-connection membership set
+	// and the id/weight slices handed to weighted.PickIndex. Nothing here is
+	// allocated per request (#30).
+	liveScratch   map[int64]bool
+	idsScratch    []int64
+	weightScratch []int
 }
 
 func newFailover(cooldown time.Duration) *failover {
 	if cooldown <= 0 {
 		cooldown = defaultCooldown
 	}
-	return &failover{weights: make(map[int64]int), cooldown: make(map[int64]time.Time), cooldownT: cooldown, now: time.Now}
+	return &failover{weights: make(map[int64]int), cooldown: make(map[int64]time.Time), cooldownT: cooldown, now: time.Now,
+		liveScratch: make(map[int64]bool, 64), idsScratch: make([]int64, 0, 64), weightScratch: make([]int, 0, 64)}
 }
 
 // order returns the candidate connections for one request: the first candidate
@@ -47,26 +54,25 @@ func (f *failover) order(conns []registry.Connection, live []registry.Connection
 	}
 
 	f.mu.Lock()
-	livemap := make(map[int64]bool, len(live))
+	clear(f.liveScratch)
 	for _, c := range live {
-		livemap[c.ID] = true
+		f.liveScratch[c.ID] = true
 	}
 	now := f.now()
-	until := make(map[int64]time.Time, len(f.cooldown))
 	for id, t := range f.cooldown {
-		if now.Before(t) {
-			until[id] = t
-		} else {
+		if !now.Before(t) {
 			delete(f.cooldown, id)
 		}
 	}
-	ids := make([]int64, n)
-	weights := make([]int, n)
-	for i, c := range conns {
-		ids[i], weights[i] = c.ID, c.Weight
+	ids := f.idsScratch[:0]
+	weights := f.weightScratch[:0]
+	for _, c := range conns {
+		ids = append(ids, c.ID)
+		weights = append(weights, c.Weight)
 	}
-	first := weighted.PickIndex(ids, weights, livemap, f.weights, func(id int64) bool {
-		_, cooling := until[id]
+	f.idsScratch, f.weightScratch = ids, weights
+	first := weighted.PickIndex(ids, weights, f.liveScratch, f.weights, func(id int64) bool {
+		_, cooling := f.cooldown[id]
 		return cooling
 	})
 	if first < 0 {
@@ -74,19 +80,22 @@ func (f *failover) order(conns []registry.Connection, live []registry.Connection
 		// order and preserve rotation.
 		first = 0
 	}
-	f.mu.Unlock()
-
-	out := make([]registry.Connection, 0, n)
-	hot := make([]registry.Connection, 0, n)
+	// Build the result under the lock, from both ends of one slice: cooled
+	// connections go to the tail in input order, hot ones to the head.
+	out := make([]registry.Connection, n)
+	head, tail := 0, n
 	for i := range n {
 		c := conns[(first+i)%n]
-		if _, cooling := until[c.ID]; cooling {
-			hot = append(hot, c)
+		if _, cooling := f.cooldown[c.ID]; cooling {
+			tail--
+			out[tail] = c
 		} else {
-			out = append(out, c)
+			out[head] = c
+			head++
 		}
 	}
-	return append(out, hot...)
+	f.mu.Unlock()
+	return out
 }
 
 // fail records a failed attempt; the connection leaves rotation for cooldown.
