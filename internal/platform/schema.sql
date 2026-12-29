@@ -1,4 +1,4 @@
--- Goga schema v7 — 2026-12-27 (ADR-11: request_log + client_ip, ttft_ms; tambahan dari v6 ADR-10).
+-- Goga schema v8 — 2026-12-29 (ADR-11: request_log + client_ip, ttft_ms; tambahan dari v6 ADR-10).
 -- Sumber kebenaran bentuk: docs/architecture/data.md.
 -- Owner: Access = users, api_keys, api_key_provider_models, api_key_routing_rules, admins;
 -- Provider Registry = providers, connections, provider_models, routing_rules, routing_rule_hops;
@@ -163,6 +163,9 @@ CREATE TABLE IF NOT EXISTS request_log (
 
 CREATE INDEX IF NOT EXISTS idx_rl_started      ON request_log (started_at);
 CREATE INDEX IF NOT EXISTS idx_rl_user_started ON request_log (user_id, started_at);
+-- p95 baca window (SummaryWindow): urutan latency_ms untuk window started_at
+-- dilayani langsung oleh indeks ini, tanpa sortir+OFFSET penuh (v8).
+CREATE INDEX IF NOT EXISTS idx_rl_latency_started ON request_log (latency_ms, started_at);
 
 -- Purge retensi 1 hari (Usage Log, tiap menit, batch):
 -- DELETE FROM request_log WHERE request_id IN

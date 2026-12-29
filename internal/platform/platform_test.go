@@ -48,7 +48,7 @@ func count(t *testing.T, db *DB, q string, args ...any) int {
 	return n
 }
 
-// Fresh DB gets the full v7 schema (11 domain tables + schema_migrations)
+// Fresh DB gets the full v8 schema (11 domain tables + schema_migrations)
 // and the pragmas the data design depends on.
 func TestOpenAppliesSchemaV3(t *testing.T) {
 	db := testDB(t)
@@ -62,8 +62,8 @@ func TestOpenAppliesSchemaV3(t *testing.T) {
 			t.Errorf("missing table %s", name)
 		}
 	}
-	if v := count(t, db, `SELECT COUNT(*) FROM schema_migrations WHERE version IN (1,2,3,4,5,6,7) AND name != '' AND applied_at LIKE '%Z'`); v != 7 {
-		t.Errorf("schema_migrations v1..v7 rows = %d, want 7", v)
+	if v := count(t, db, `SELECT COUNT(*) FROM schema_migrations WHERE version IN (1,2,3,4,5,6,7,8) AND name != '' AND applied_at LIKE '%Z'`); v != 8 {
+		t.Errorf("schema_migrations v1..v8 rows = %d, want 8", v)
 	}
 	// ADR-10: virtual key columns on api_keys; expires_at nullable.
 	for _, col := range []string{"name", "max_tokens", "max_tokens_period", "max_requests", "max_requests_period", "max_ips", "max_ips_period", "allowed_ips_json"} {
@@ -200,8 +200,8 @@ func TestOpenIdempotent(t *testing.T) {
 
 	db := open(t, path)
 	defer db.Close()
-	if n := count(t, db, `SELECT COUNT(*) FROM schema_migrations`); n != 7 {
-		t.Fatalf("migration rows = %d, want 7 (v1..v7)", n)
+	if n := count(t, db, `SELECT COUNT(*) FROM schema_migrations`); n != 8 {
+		t.Fatalf("migration rows = %d, want 8 (v1..v8)", n)
 	}
 	if n := count(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`); n != 12 {
 		t.Fatalf("tables = %d, want 12", n)
@@ -215,7 +215,7 @@ func TestBackupBeforeMigrationAndRestore(t *testing.T) {
 	path := filepath.Join(dir, "goga.db")
 	open(t, path).Close()
 
-	// Seed a row and make v7 look pending again (as a v6 database would see it).
+	// Seed a row and make v8 look pending again (as a v7 database would see it).
 	raw, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
@@ -224,7 +224,7 @@ func TestBackupBeforeMigrationAndRestore(t *testing.T) {
 	if _, err := raw.Exec(`INSERT INTO admins(email, created_at, updated_at) VALUES('a@example.com',?,?)`, ts, ts); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := raw.Exec(`DELETE FROM schema_migrations WHERE version = 7`); err != nil {
+	if _, err := raw.Exec(`DELETE FROM schema_migrations WHERE version = 8`); err != nil {
 		t.Fatal(err)
 	}
 	raw.Close()
@@ -232,7 +232,7 @@ func TestBackupBeforeMigrationAndRestore(t *testing.T) {
 	db := open(t, path) // pending schema over existing data -> backup, then idempotent apply
 	db.Close()
 
-	bak := path + ".bak-7"
+	bak := path + ".bak-8"
 	if _, err := os.Stat(bak); err != nil {
 		t.Fatalf("backup file missing: %v", err)
 	}
@@ -338,8 +338,8 @@ func TestMigrateV2toV3(t *testing.T) {
 	if n := count(t, db, `SELECT COUNT(*) FROM users WHERE email = 'dev@example.com'`); n != 1 {
 		t.Errorf("users rows after migration = %d, want 1", n)
 	}
-	if _, err := os.Stat(path + ".bak-7"); err != nil {
-		t.Fatalf("backup .bak-7 missing: %v", err)
+	if _, err := os.Stat(path + ".bak-8"); err != nil {
+		t.Fatalf("backup .bak-8 missing: %v", err)
 	}
 }
 
@@ -389,8 +389,8 @@ func TestMigrateV3toV4(t *testing.T) {
 	if n := count(t, db, `SELECT COUNT(*) FROM connections WHERE api_key_prefix = 'sk-or-v1-RED'`); n != 1 {
 		t.Fatalf("existing connection lost during migration")
 	}
-	if _, err := os.Stat(path + ".bak-7"); err != nil {
-		t.Fatalf("backup .bak-7 missing: %v", err)
+	if _, err := os.Stat(path + ".bak-8"); err != nil {
+		t.Fatalf("backup .bak-8 missing: %v", err)
 	}
 	if n := count(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('routing_rules','routing_rule_hops')`); n != 2 {
 		t.Fatalf("routing tables after migration = %d, want 2", n)
@@ -452,15 +452,15 @@ func TestMigrateV4toV5(t *testing.T) {
 	if n := count(t, db, `SELECT COUNT(*) FROM request_log WHERE request_id = 'req_OLD' AND routing_rule_id IS NULL AND resolved_model IS NULL`); n != 1 {
 		t.Errorf("existing request_log row not preserved with NULL routing columns")
 	}
-	if _, err := os.Stat(path + ".bak-7"); err != nil {
-		t.Fatalf("backup .bak-7 missing: %v", err)
+	if _, err := os.Stat(path + ".bak-8"); err != nil {
+		t.Fatalf("backup .bak-8 missing: %v", err)
 	}
 }
 
 // A v5 database (api_keys with NOT NULL expires_at and no virtual key
 // columns) migrates to v6: api_keys is rebuilt with name/limits/allowed IPs
 // and nullable expires_at, existing keys keep id/prefix/hash/expiry, grant
-// tables are created, and a .bak-7 backup is written (ADR-10).
+// tables are created, and a .bak-8 backup is written (ADR-10).
 func TestMigrateV5toV6(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "goga.db")
@@ -517,15 +517,15 @@ func TestMigrateV5toV6(t *testing.T) {
 			t.Errorf("table %s missing after v5->v6 migration", tbl)
 		}
 	}
-	if _, err := os.Stat(path + ".bak-7"); err != nil {
-		t.Fatalf("backup .bak-7 missing: %v", err)
+	if _, err := os.Stat(path + ".bak-8"); err != nil {
+		t.Fatalf("backup .bak-8 missing: %v", err)
 	}
 }
 
-// A v6 database (request_log without client_ip/ttft_ms) migrates to v7: the
+// A v6 database (request_log without client_ip/ttft_ms) migrates to v7 and v8: the
 // two nullable columns are added, existing rows keep their values and read
 // NULL for the new columns, the CHECK on ttft_ms rejects negative values, and
-// a .bak-7 backup is written (ADR-11).
+// a .bak-8 backup is written (ADR-11, v8 adds the p95 index).
 func TestMigrateV6toV7(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "goga.db")
@@ -574,8 +574,61 @@ func TestMigrateV6toV7(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO request_log(request_id,user_id,api_key_id,provider_id,connection_id,endpoint,model,status,error_code,attempts,latency_ms,started_at,ttft_ms) VALUES ('req_BAD',1,1,1,1,'/v1/chat/completions','m',200,'',1,1,'2026-12-21T09:00:00.000Z',-1)`); err == nil {
 		t.Errorf("ttft_ms = -1 was accepted, want CHECK rejection")
 	}
-	if _, err := os.Stat(path + ".bak-7"); err != nil {
-		t.Fatalf("backup .bak-7 missing: %v", err)
+	if _, err := os.Stat(path + ".bak-8"); err != nil {
+		t.Fatalf("backup .bak-8 missing: %v", err)
+	}
+}
+
+// A v7 database (request_log without the p95 index) migrates to v8: the
+// composite index idx_rl_latency_started is created, existing rows are
+// untouched, and a .bak-8 backup is written.
+func TestMigrateV7toV8(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "goga.db")
+
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmts := []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`,
+		`CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE CHECK (email = lower(email)), name TEXT, is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		`CREATE TABLE admins (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE CHECK (email = lower(email)), google_sub TEXT UNIQUE, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		`CREATE TABLE api_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, name TEXT NOT NULL DEFAULT 'key' CHECK (length(name) BETWEEN 1 AND 64), key_hash TEXT NOT NULL UNIQUE, key_prefix TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked')), expires_at TEXT, revoked_at TEXT, max_tokens INTEGER CHECK (max_tokens IS NULL OR max_tokens > 0), max_tokens_period TEXT CHECK (max_tokens_period IS NULL OR max_tokens_period IN ('1m','5m','15m','30m','1h','6h','1d','7d','30d')), max_requests INTEGER CHECK (max_requests IS NULL OR max_requests > 0), max_requests_period TEXT CHECK (max_requests_period IS NULL OR max_requests_period IN ('1m','5m','15m','30m','1h','6h','1d','7d','30d')), max_ips INTEGER CHECK (max_ips IS NULL OR max_ips > 0), max_ips_period TEXT CHECK (max_ips_period IS NULL OR max_ips_period IN ('1m','5m','15m','30m','1h','6h','1d','7d','30d')), allowed_ips_json TEXT, created_at TEXT NOT NULL, updated_at TEXT, CHECK ((status = 'active') = (revoked_at IS NULL)), CHECK ((max_tokens IS NULL) = (max_tokens_period IS NULL)), CHECK ((max_requests IS NULL) = (max_requests_period IS NULL)), CHECK ((max_ips IS NULL) = (max_ips_period IS NULL)))`,
+		`CREATE TABLE providers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE, base_url TEXT NOT NULL CHECK (base_url LIKE 'https://%' OR base_url LIKE 'http://localhost:%'), enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		`CREATE TABLE connections (id INTEGER PRIMARY KEY AUTOINCREMENT, provider_id INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE, secret_enc BLOB NOT NULL, secret_fingerprint TEXT NOT NULL, api_key_prefix TEXT NOT NULL CHECK (length(api_key_prefix) <= 16), enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)), weight INTEGER NOT NULL DEFAULT 10 CHECK (weight BETWEEN 1 AND 100), created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (provider_id, secret_fingerprint))`,
+		`CREATE TABLE provider_models (id INTEGER PRIMARY KEY AUTOINCREMENT, provider_id INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE, model TEXT NOT NULL COLLATE NOCASE CHECK (length(model) BETWEEN 1 AND 200), context_tokens INTEGER, input_cost_usd INTEGER, output_cost_usd INTEGER, cache_read_usd INTEGER, cache_write_usd INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (provider_id, model))`,
+		`CREATE TABLE routing_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, identifier TEXT NOT NULL UNIQUE COLLATE NOCASE CHECK (length(identifier) BETWEEN 1 AND 48 AND identifier = lower(identifier)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		`CREATE TABLE routing_rule_hops (rule_id INTEGER NOT NULL REFERENCES routing_rules(id) ON DELETE CASCADE, position INTEGER NOT NULL CHECK (position >= 0), provider_id INTEGER NOT NULL, model TEXT NOT NULL COLLATE NOCASE CHECK (length(model) BETWEEN 1 AND 200), created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (rule_id, position))`,
+		`CREATE TABLE request_log (request_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, api_key_id INTEGER NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE, provider_id INTEGER, connection_id INTEGER, endpoint TEXT NOT NULL, model TEXT NOT NULL, status INTEGER NOT NULL CHECK (status BETWEEN 200 AND 599), error_code TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 1 CHECK (attempts BETWEEN 1 AND 3), prompt_tokens INTEGER, completion_tokens INTEGER, latency_ms INTEGER NOT NULL CHECK (latency_ms >= 0), user_agent TEXT, started_at TEXT NOT NULL, routing_rule_id INTEGER, resolved_model TEXT, client_ip TEXT, ttft_ms INTEGER CHECK (ttft_ms IS NULL OR ttft_ms >= 0), CHECK (status = 200 OR error_code <> ''), CHECK (connection_id IS NULL OR provider_id IS NOT NULL))`,
+		`CREATE INDEX idx_rl_started ON request_log (started_at)`,
+		`CREATE INDEX idx_rl_user_started ON request_log (user_id, started_at)`,
+		`INSERT INTO schema_migrations(version,name,applied_at) VALUES (1,'v1-initial','2026-12-21T00:00:00Z'), (2,'v2-admin-local-auth','2026-12-21T00:00:00Z'), (3,'v3-google-signin','2026-12-26T00:00:00Z'), (4,'v4-provider-models-weight','2026-12-26T00:00:00Z'), (5,'v5-routing-rules','2026-12-27T00:00:00Z'), (6,'v6-virtual-keys','2026-12-27T00:00:00Z'), (7,'v7-log-enrichment','2026-12-27T00:00:00Z')`,
+		`INSERT INTO users(email,name,is_active,created_at,updated_at) VALUES ('dev@example.com','Dev',1,'2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`,
+		`INSERT INTO api_keys(user_id,name,key_hash,key_prefix,status,expires_at,created_at,updated_at) VALUES (1,'laptop','` + strings.Repeat("a", 64) + `','sk-goga-7Qm2','active',NULL,'2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`,
+		`INSERT INTO request_log(request_id,user_id,api_key_id,provider_id,connection_id,endpoint,model,status,error_code,attempts,prompt_tokens,completion_tokens,latency_ms,user_agent,started_at) VALUES ('req_OLD',1,1,1,1,'/v1/chat/completions','gpt-4o',200,'',1,8,2,412,'opencode/1.0','2026-12-21T09:00:00.000Z')`,
+	}
+	for _, s := range stmts {
+		if _, err := raw.Exec(s); err != nil {
+			t.Fatalf("build v7 db: %v", err)
+		}
+	}
+	raw.Close()
+
+	db := open(t, path)
+	defer db.Close()
+
+	if n := count(t, db, `SELECT COUNT(*) FROM schema_migrations WHERE version = 8`); n != 1 {
+		t.Fatalf("schema_migrations v8 = %d, want 1", n)
+	}
+	if n := count(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_rl_latency_started'`); n != 1 {
+		t.Fatalf("idx_rl_latency_started missing after v7->v8 migration")
+	}
+	if n := count(t, db, `SELECT COUNT(*) FROM request_log WHERE request_id = 'req_OLD' AND latency_ms = 412`); n != 1 {
+		t.Errorf("existing request_log row not preserved")
+	}
+	if _, err := os.Stat(path + ".bak-8"); err != nil {
+		t.Fatalf("backup .bak-8 missing: %v", err)
 	}
 }
 
