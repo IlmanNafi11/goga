@@ -174,8 +174,8 @@ func TestQueueFullDropsInsteadOfSyncInsert(t *testing.T) {
 	if n := countRows(t, s); n != 1 {
 		t.Fatalf("rows = %d, want 1 (queued); the other 4 were dropped", n)
 	}
-	if got := s.Dropped(); got != 4 {
-		t.Fatalf("Dropped = %d, want 4", got)
+	if got := s.dropped.Load(); got != 4 {
+		t.Fatalf("dropped = %d, want 4", got)
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -178,8 +179,14 @@ func (s *Store) Close() {
 	s.wg.Wait()
 }
 
-// Dropped is the number of events lost to a full queue since start.
-func (s *Store) Dropped() int64 { return s.dropped.Load() }
+// logDrops records how many events were dropped since the last flush; called
+// from the writer so a full queue is visible in the service log. The dropped
+// counter is the observable: events lost because the queue was full.
+func (s *Store) logDrops() {
+	if n := s.dropped.Swap(0); n > 0 {
+		slog.Warn("usagelog: queue full, events dropped", "dropped", n)
+	}
+}
 
 // Submit is O4: enqueue, never blocking the request path. A full queue drops
 // the event (counted in Dropped): the log is rank 2 and must never put a
@@ -229,6 +236,7 @@ func (s *Store) writeLoop() {
 			s.Flush()
 		case <-ticker.C:
 			s.Flush()
+			s.logDrops()
 		}
 	}
 }
