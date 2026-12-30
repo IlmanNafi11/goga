@@ -17,6 +17,7 @@ import (
 
 	"goga/internal/access"
 	"goga/internal/registry"
+	"goga/pkg/periods"
 )
 
 // addGrantedModel registers a provider with a model and returns the provider
@@ -501,5 +502,18 @@ func TestLimiterPruneIsTimeBased(t *testing.T) {
 	}
 	if rl.prunes != scans+1 {
 		t.Fatalf("prunes = %d after the interval, want one more sweep (%d)", rl.prunes, scans+1)
+	}
+}
+
+// #27: the proxy derives every period window from pkg/periods, so the codes
+// and lengths have one source; an unknown code yields no window.
+func TestPeriodDurationMatchesPkgPeriods(t *testing.T) {
+	for _, p := range periods.All {
+		if got := periodDuration(p.Code); got != p.Duration || got <= 0 {
+			t.Errorf("periodDuration(%q) = %v, want %v", p.Code, got, p.Duration)
+		}
+	}
+	if got := periodDuration("2m"); got != 0 {
+		t.Errorf("periodDuration(unknown) = %v, want 0", got)
 	}
 }

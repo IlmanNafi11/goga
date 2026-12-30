@@ -19,32 +19,13 @@ import (
 	"goga/internal/access"
 	"goga/internal/registry"
 	"goga/pkg/openaiapi"
+	"goga/pkg/periods"
 )
 
-// periodDuration maps the nine contract period codes to a duration.
+// periodDuration maps a contract period code to its duration. The codes and
+// their lengths live once in pkg/periods (#27); an unknown code has no window.
 func periodDuration(code string) time.Duration {
-	switch code {
-	case "1m":
-		return time.Minute
-	case "5m":
-		return 5 * time.Minute
-	case "15m":
-		return 15 * time.Minute
-	case "30m":
-		return 30 * time.Minute
-	case "1h":
-		return time.Hour
-	case "6h":
-		return 6 * time.Hour
-	case "1d":
-		return 24 * time.Hour
-	case "7d":
-		return 7 * 24 * time.Hour
-	case "30d":
-		return 30 * 24 * time.Hour
-	default:
-		return 0
-	}
+	return periods.Duration(code)
 }
 
 // windowStart is the fixed-window bucket start: floor(now/period) in UTC epoch
