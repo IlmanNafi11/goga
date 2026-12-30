@@ -361,23 +361,29 @@ func skipJSONSpace(b []byte, i int) int {
 }
 
 // skipJSONString returns the index just past the string starting at i, or
-// ok=false when the string is unterminated or contains a raw control byte.
+// ok=false when the string is unterminated. Quotes are located with
+// bytes.IndexByte so a 4 MB prompt is skipped at memory speed rather than
+// byte by byte (#19).
 func skipJSONString(b []byte, i int) (int, bool) {
 	if i >= len(b) || b[i] != '"' {
 		return 0, false
 	}
 	i++
-	for i < len(b) {
-		switch c := b[i]; {
-		case c == '\\':
-			i += 2
-			continue
-		case c == '"':
-			return i + 1, true
-		case c < 0x20:
+	for i <= len(b) {
+		q := bytes.IndexByte(b[i:], '"')
+		if q < 0 {
 			return 0, false
 		}
-		i++
+		// An odd number of backslashes before the quote escapes it.
+		bs := 0
+		for j := i + q - 1; j >= i && b[j] == '\\'; j-- {
+			bs++
+		}
+		if bs%2 == 1 {
+			i = i + q + 1
+			continue
+		}
+		return i + q + 1, true
 	}
 	return 0, false
 }
