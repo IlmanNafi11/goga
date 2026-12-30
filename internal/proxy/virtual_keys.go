@@ -19,32 +19,13 @@ import (
 	"goga/internal/access"
 	"goga/internal/registry"
 	"goga/pkg/openaiapi"
+	"goga/pkg/periods"
 )
 
-// periodDuration maps the nine contract period codes to a duration.
+// periodDuration maps a contract period code to its duration. The codes and
+// their lengths live once in pkg/periods (#27); an unknown code has no window.
 func periodDuration(code string) time.Duration {
-	switch code {
-	case "1m":
-		return time.Minute
-	case "5m":
-		return 5 * time.Minute
-	case "15m":
-		return 15 * time.Minute
-	case "30m":
-		return 30 * time.Minute
-	case "1h":
-		return time.Hour
-	case "6h":
-		return 6 * time.Hour
-	case "1d":
-		return 24 * time.Hour
-	case "7d":
-		return 7 * 24 * time.Hour
-	case "30d":
-		return 30 * 24 * time.Hour
-	default:
-		return 0
-	}
+	return periods.Duration(code)
 }
 
 // windowStart is the fixed-window bucket start: floor(now/period) in UTC epoch
@@ -58,8 +39,13 @@ func windowStart(now time.Time, period time.Duration) int64 {
 
 // rateLimiterIdleTTL is the longest rate-limit window (30d): an entry not
 // touched for longer than this can no longer affect any window and is dropped
-// on the next take.
+// on the next sweep.
 const rateLimiterIdleTTL = 30 * 24 * time.Hour
+
+// rateLimiterPruneInterval bounds how often the idle sweep scans the window
+// map: at most once a minute instead of on every take, so per-request cost no
+// longer grows with the number of keys (the sweep itself stays O(n)).
+const rateLimiterPruneInterval = time.Minute
 
 type limitWindow struct {
 	lastUsed  time.Time
@@ -72,18 +58,25 @@ type limitWindow struct {
 }
 
 type rateLimiter struct {
-	mu      sync.Mutex
-	windows map[int64]*limitWindow // api_key_id -> state
-	now     func() time.Time
+	mu        sync.Mutex
+	windows   map[int64]*limitWindow // api_key_id -> state
+	lastPrune time.Time
+	prunes    int // completed sweeps (test observability)
+	now       func() time.Time
 }
 
 func newRateLimiter() *rateLimiter {
 	return &rateLimiter{windows: make(map[int64]*limitWindow), now: time.Now}
 }
 
-// pruneLocked drops entries idle for longer than rateLimiterIdleTTL. Caller
-// holds rl.mu.
+// pruneLocked drops entries idle for longer than rateLimiterIdleTTL, at most
+// once per rateLimiterPruneInterval. Caller holds rl.mu.
 func (rl *rateLimiter) pruneLocked(now time.Time) {
+	if !rl.lastPrune.IsZero() && now.Sub(rl.lastPrune) < rateLimiterPruneInterval {
+		return
+	}
+	rl.lastPrune = now
+	rl.prunes++
 	for id, w := range rl.windows {
 		if now.Sub(w.lastUsed) > rateLimiterIdleTTL {
 			delete(rl.windows, id)
@@ -95,13 +88,15 @@ func (rl *rateLimiter) pruneLocked(now time.Time) {
 // request + peer IP when allowed. Token spend is added later by addTokens once
 // the provider reports usage (the in-flight request is never cut).
 func (rl *rateLimiter) take(keyID int64, ip string, lim access.VirtualKeyLimitsView) bool {
-	if lim.MaxRequests == nil && lim.MaxIPs == nil && lim.MaxTokens == nil {
-		return true
-	}
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	now := rl.now()
 	rl.pruneLocked(now)
+	if lim.MaxRequests == nil && lim.MaxIPs == nil && lim.MaxTokens == nil {
+		// Unlimited now: a window left from an earlier policy is dead state.
+		delete(rl.windows, keyID)
+		return true
+	}
 	w := rl.windows[keyID]
 	if w == nil {
 		w = &limitWindow{ips: make(map[string]struct{})}
@@ -159,6 +154,7 @@ func (rl *rateLimiter) addTokens(keyID int64, lim access.VirtualKeyLimitsView, t
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	now := rl.now()
+	rl.pruneLocked(now)
 	w := rl.windows[keyID]
 	if w == nil {
 		w = &limitWindow{ips: make(map[string]struct{})}

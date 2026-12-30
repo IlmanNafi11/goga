@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"goga/internal/proxy"
 	"goga/internal/registry"
 	"goga/internal/usagelog"
+	"goga/pkg/openaiapi"
 )
 
 func main() {
@@ -83,6 +85,31 @@ func loadConfig() (config, error) {
 	return c, nil
 }
 
+// recoverMiddleware catches a panic in any later handler or middleware,
+// logs the stack, and answers the standard internal_error envelope with the
+// request id, so a panic never tears the connection down without a body.
+func recoverMiddleware() fiber.Handler {
+	return func(c fiber.Ctx) (err error) {
+		defer func() {
+			r := recover()
+			if r == nil {
+				return
+			}
+			slog.Error("panic recovered", "path", c.Path(), "method", c.Method(), "panic", r, "stack", string(debug.Stack()))
+			reqID := c.Get("X-Request-Id")
+			if reqID == "" {
+				reqID = openaiapi.NewRequestID()
+				c.Set("X-Request-Id", reqID)
+			}
+			c.Status(fiber.StatusInternalServerError)
+			c.Set("Content-Type", "application/json")
+			_ = c.SendString(string(openaiapi.MarshalEnvelope(openaiapi.NewError(reqID, openaiapi.CodeInternalError, "internal"))))
+			err = nil // the response is written; no double handling
+		}()
+		return c.Next()
+	}
+}
+
 func isHex(s string) bool {
 	_, err := hex.DecodeString(s)
 	return err == nil
@@ -130,9 +157,15 @@ func run() error {
 				code = fe.Code
 			}
 			c.Status(code)
-			return c.SendString(`{"error":{"message":"internal","type":"server_error","code":"internal_error","param":null,"request_id":""}}`)
+			c.Set("Content-Type", "application/json")
+			return c.SendString(string(openaiapi.MarshalEnvelope(openaiapi.NewError("", openaiapi.CodeInternalError, "internal"))))
 		},
 	})
+
+	// Recover turns a handler panic into the one error envelope (500
+	// internal_error) and keeps the process serving; the stack goes to slog,
+	// never to the client.
+	app.Use(recoverMiddleware())
 
 	app.Get("/healthz", func(c fiber.Ctx) error { return c.SendString("ok") })
 	app.All("/v1/chat/completions", gw.Handler())

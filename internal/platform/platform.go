@@ -28,7 +28,7 @@ var schemaSQL string
 // Keep internal/platform/schema.sql byte-identical to docs/architecture/schema.sql
 // (TestSchemaMatchesDesign); a change there bumps this constant and ships as a
 // new migration step, never as an edit of an applied one.
-const schemaVersion = 7
+const schemaVersion = 8
 
 // SeedAdmin is called once after Open by the composition root: it seeds the
 // admin allowlist row from GOGA_BOOTSTRAP_ADMIN (email only, google_sub NULL).
@@ -196,6 +196,7 @@ func (d *DB) migrate() error {
 		{5, "v5-routing-rules", d.migrateV4toV5},
 		{6, "v6-virtual-keys", d.migrateV5toV6},
 		{7, "v7-log-enrichment", d.migrateV6toV7},
+		{8, "v8-log-p95-index", d.migrateV7toV8},
 	}
 	if !hasData {
 		// Empty file: schema.sql already is the current shape; record every
@@ -499,6 +500,15 @@ CREATE TABLE IF NOT EXISTS api_key_routing_rules (
 // (ms from request start to the provider's first byte; NULL when no upstream
 // answered). Additive expand only; old rows read NULL. Idempotent: a table
 // already shaped v7 is left untouched.
+// migrateV7toV8 adds the index behind SummaryWindow's p95 read. Ordering by
+// latency_ms over a started_at window used to sort the whole window and OFFSET
+// past it (#21: ~1 s at 1M rows); an index on (latency_ms, started_at) serves
+// the same query in index order. Idempotent: CREATE INDEX IF NOT EXISTS.
+func (d *DB) migrateV7toV8() error {
+	_, err := d.Exec(`CREATE INDEX IF NOT EXISTS idx_rl_latency_started ON request_log (latency_ms, started_at)`)
+	return err
+}
+
 func (d *DB) migrateV6toV7() error {
 	return d.addColumnsIfMissing("request_log", []struct {
 		name string

@@ -17,8 +17,10 @@ type Usage struct {
 	TotalTokens      int `json:"total_tokens"`
 }
 
-// ChatRequest is the parsed subset of the OpenAI request the proxy needs.
-// Every other OpenAI field is forwarded verbatim by the proxy from the raw body.
+// ChatRequest describes the simple string-content subset of an OpenAI chat
+// completions request. Validation in internal/proxy accepts the full OpenAI
+// message shape (content parts, tool_calls, etc.) and forwards the raw body;
+// this type is kept as the published minimal wire example.
 type ChatRequest struct {
 	Model    string    `json:"model"`
 	Messages []Message `json:"messages"`

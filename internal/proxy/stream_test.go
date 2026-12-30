@@ -278,7 +278,7 @@ func TestSSEIdleTimeout(t *testing.T) {
 	}}
 	srv := httptest.NewServer(up)
 	defer srv.Close()
-	e := newEnv(t, WithIdleTimeout(300*time.Millisecond))
+	e := newEnv(t, Timeouts{Idle: 300 * time.Millisecond})
 	e.addProvider(localURL(srv.URL)+"/v1", "sk-up-123456789")
 	base := e.serve()
 
@@ -341,7 +341,7 @@ func TestSSEIdleTimerStartsAfterUpstreamResponse(t *testing.T) {
 	}}
 	srv := httptest.NewServer(up)
 	defer srv.Close()
-	e := newEnv(t, WithIdleTimeout(100*time.Millisecond))
+	e := newEnv(t, Timeouts{Idle: 100 * time.Millisecond})
 	e.addProvider(localURL(srv.URL)+"/v1", "sk-up-123456789")
 	base := e.serve()
 

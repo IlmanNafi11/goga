@@ -22,7 +22,9 @@ import (
 )
 
 // ValidPeriods is derived from pkg/periods, the single source of truth for
-// the nine reset-period codes (schema CHECK + contracts O26-O29).
+// the nine reset-period codes, labels and window lengths (schema CHECK +
+// contracts O26-O29).
+
 var ValidPeriods = func() map[string]bool {
 	out := make(map[string]bool, len(periods.All))
 	for _, p := range periods.All {

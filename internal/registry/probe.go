@@ -71,72 +71,22 @@ func (s *Store) ProbeModel(ctx context.Context, providerID int64, model string) 
 			Message:   "No enabled connection on this provider.",
 		}, nil
 	}
-	live, err := s.probeLiveConnections(ctx)
-	if err != nil {
-		return ProbeResult{}, err
-	}
-	picked := s.pickWeighted(conns, live)
+	picked := s.pickWeighted(conns, s.probeLiveConnections())
 	return s.probeOnce(ctx, model, picked), nil
 }
 
 // probeLiveConnections returns every enabled connection of every enabled
-// provider (id and weight only), for weight-state pruning.
-func (s *Store) probeLiveConnections(ctx context.Context) ([]Connection, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT c.id, c.provider_id, c.weight
-		FROM connections c JOIN providers p ON p.id = c.provider_id
-		WHERE p.enabled = 1 AND c.enabled = 1
-		ORDER BY c.id`)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-	}
-	defer rows.Close()
-	var out []Connection
-	for rows.Next() {
-		var c Connection
-		if err := rows.Scan(&c.ID, &c.ProviderID, &c.Weight); err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-		}
-		out = append(out, c)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-	}
-	return out, nil
+// provider, for weight-state pruning. It is the cached snapshot (the proxy's
+// own view of "live"), not a second query: one loader for all callers (#33).
+func (s *Store) probeLiveConnections() []Connection {
+	snap, _ := s.Snapshot()
+	return snap
 }
 
 // probeConnections reads the enabled connections of an enabled provider.
 // A disabled provider has no enabled connections for probing either.
 func (s *Store) probeConnections(ctx context.Context, providerID int64) ([]Connection, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT c.id, c.provider_id, p.base_url, c.secret_enc, c.enabled, c.weight
-		FROM connections c JOIN providers p ON p.id = c.provider_id
-		WHERE p.id = ? AND p.enabled = 1 AND c.enabled = 1
-		ORDER BY c.id`, providerID)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-	}
-	defer rows.Close()
-	var out []Connection
-	for rows.Next() {
-		var c Connection
-		var sealed []byte
-		var enabled int
-		if err := rows.Scan(&c.ID, &c.ProviderID, &c.BaseURL, &sealed, &enabled, &c.Weight); err != nil {
-			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-		}
-		plain, err := s.aead.open(sealed, aad(c.ID, c.ProviderID))
-		if err != nil {
-			return nil, err
-		}
-		c.Secret = string(plain)
-		c.Enabled = enabled == 1
-		out = append(out, c)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-	}
-	return out, nil
+	return s.loadConnections(ctx, &providerID)
 }
 
 // pickWeighted chooses one connection proportionally to weight using the

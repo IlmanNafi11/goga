@@ -39,17 +39,11 @@ const (
 	defaultIdleTimeout    = 120 * time.Second
 )
 
-// Option configures a Proxy; the zero-value defaults are the contract values.
-type Option func(*Proxy)
-
-// WithConnectTimeout overrides the provider connect/response-header timeout.
-func WithConnectTimeout(d time.Duration) Option {
-	return func(p *Proxy) { p.connectTimeout = d }
-}
-
-// WithIdleTimeout overrides the streaming idle timeout.
-func WithIdleTimeout(d time.Duration) Option {
-	return func(p *Proxy) { p.idleTimeout = d }
+// Timeouts configures the per-attempt bounds; a zero or negative duration
+// keeps the contract default (connect/response-header 10 s, stream idle 120 s).
+type Timeouts struct {
+	Connect time.Duration
+	Idle    time.Duration
 }
 
 // Proxy is the gateway handler with its selection state.
@@ -65,12 +59,19 @@ type Proxy struct {
 	idleTimeout    time.Duration
 }
 
-// New wires the proxy over the three core boundaries.
-func New(a *access.Store, r *registry.Store, l *usagelog.Store, opts ...Option) *Proxy {
+// New wires the proxy over the three core boundaries. timeouts is optional and
+// taken by value; omitting it or passing zero fields uses the contract
+// defaults.
+func New(a *access.Store, r *registry.Store, l *usagelog.Store, timeouts ...Timeouts) *Proxy {
 	p := &Proxy{access: a, registry: r, log: l, fo: newFailover(0), limiter: newRateLimiter(),
 		connectTimeout: defaultConnectTimeout, idleTimeout: defaultIdleTimeout}
-	for _, o := range opts {
-		o(p)
+	if len(timeouts) > 0 {
+		if timeouts[0].Connect > 0 {
+			p.connectTimeout = timeouts[0].Connect
+		}
+		if timeouts[0].Idle > 0 {
+			p.idleTimeout = timeouts[0].Idle
+		}
 	}
 	p.client = &http.Client{
 		Transport: &http.Transport{
@@ -146,13 +147,13 @@ func (p *Proxy) Handler() fiber.Handler {
 			p.submitLog(st)
 			return writeError(c, st.id, openaiapi.CodeInvalidRequest, "body request kosong atau terlalu besar")
 		}
-		var req openaiapi.ChatRequest
-		if err := json.Unmarshal(body, &req); err != nil || req.Model == "" || len(req.Messages) == 0 {
+		model, stream, ok := parseChatRequest(body)
+		if !ok {
 			st.status, st.errCode = 400, string(openaiapi.CodeInvalidRequest)
 			p.submitLog(st)
 			return writeError(c, st.id, openaiapi.CodeInvalidRequest, "body bukan chat completions valid (model dan messages wajib)")
 		}
-		st.model, st.stream = req.Model, req.Stream
+		st.model, st.stream = model, stream
 
 		// Virtual key enforcement (ADR-10): allowed IP -> rate limits -> scope,
 		// all before any snapshot/failover attempt.
@@ -194,11 +195,35 @@ func (p *Proxy) Handler() fiber.Handler {
 			return writeError(c, st.id, openaiapi.CodeNoProviderConfigured, "belum ada provider/connection aktif")
 		}
 
-		if req.Stream {
+		if st.stream {
 			return p.forwardStream(c, st, body, candidates)
 		}
 		return p.forwardNonStream(c, st, body, candidates)
 	}
+}
+
+// parseChatRequest validates only the OpenAI fields the proxy needs: a
+// non-empty string model, a non-empty messages array of objects, and an
+// optional boolean stream. Message contents are intentionally left as raw
+// JSON: real OpenAI-compatible clients send content as a string, an array of
+// content parts, or null alongside tool_calls, and the raw body is forwarded
+// verbatim to the provider (with only "model" rewritten for routing hops).
+func parseChatRequest(body []byte) (model string, stream bool, ok bool) {
+	var req struct {
+		Model    json.RawMessage              `json:"model"`
+		Messages []map[string]json.RawMessage `json:"messages"`
+		Stream   bool                         `json:"stream"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		return "", false, false
+	}
+	if err := json.Unmarshal(req.Model, &model); err != nil || strings.TrimSpace(model) == "" {
+		return "", false, false
+	}
+	if len(req.Messages) == 0 {
+		return "", false, false
+	}
+	return model, req.Stream, true
 }
 
 // candidate is one upstream attempt target: a connection plus the model to
@@ -257,22 +282,176 @@ func (p *Proxy) candidates(st *requestState, conns []registry.Connection, rules 
 }
 
 // rewriteModel replaces only the model field in the JSON request body sent to
-// the upstream hop, preserving every other field.
+// the upstream hop, preserving every other field byte for byte. The body is
+// not decoded and re-encoded: the top-level "model" value span is located by
+// scanning and spliced, so cost is O(body) with one allocation (#19: the
+// decode+marshal path took 11.6 ms and 14 MB for a 4 MB prompt).
 func rewriteModel(body []byte, model string) []byte {
-	var v map[string]json.RawMessage
-	if err := json.Unmarshal(body, &v); err != nil {
+	start, end, ok := modelValueSpan(body)
+	if !ok {
 		return body
 	}
 	encoded, err := json.Marshal(model)
 	if err != nil {
 		return body
 	}
-	v["model"] = encoded
-	out, err := json.Marshal(v)
-	if err != nil {
-		return body
+	out := make([]byte, 0, len(body)-(end-start)+len(encoded))
+	out = append(out, body[:start]...)
+	out = append(out, encoded...)
+	return append(out, body[end:]...)
+}
+
+// modelValueSpan returns the byte span of the value of the top-level "model"
+// key in a JSON object. ok is false when the body is not a well-formed object
+// with a top-level model key; callers then forward the body as-is. The whole
+// object is scanned, so a malformed tail is never rewritten.
+func modelValueSpan(body []byte) (start, end int, ok bool) {
+	i := skipJSONSpace(body, 0)
+	if i >= len(body) || body[i] != '{' {
+		return 0, 0, false
 	}
-	return out
+	i++
+	found := false
+	for {
+		i = skipJSONSpace(body, i)
+		if i >= len(body) {
+			return 0, 0, false
+		}
+		if body[i] == '}' {
+			if !found {
+				return 0, 0, false
+			}
+			return start, end, true
+		}
+		keyStart := i
+		keyEnd, ok := skipJSONString(body, i)
+		if !ok {
+			return 0, 0, false
+		}
+		i = skipJSONSpace(body, keyEnd)
+		if i >= len(body) || body[i] != ':' {
+			return 0, 0, false
+		}
+		i = skipJSONSpace(body, i+1)
+		valStart := i
+		valEnd, ok := skipJSONValue(body, i)
+		if !ok {
+			return 0, 0, false
+		}
+		if isModelKey(body[keyStart:keyEnd]) {
+			start, end, found = valStart, valEnd, true
+		}
+		i = skipJSONSpace(body, valEnd)
+		if i >= len(body) {
+			return 0, 0, false
+		}
+		switch body[i] {
+		case ',':
+			i = skipJSONSpace(body, i+1)
+			if i >= len(body) || body[i] == '}' {
+				return 0, 0, false // trailing comma
+			}
+		case '}':
+			if !found {
+				return 0, 0, false
+			}
+			return start, end, true
+		default:
+			return 0, 0, false
+		}
+	}
+}
+
+// isModelKey reports whether a raw JSON string token is the key "model".
+func isModelKey(raw []byte) bool {
+	if string(raw) == `"model"` {
+		return true
+	}
+	if bytes.IndexByte(raw, '\\') < 0 {
+		return false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return false
+	}
+	return s == "model"
+}
+
+func skipJSONSpace(b []byte, i int) int {
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+		i++
+	}
+	return i
+}
+
+// skipJSONString returns the index just past the string starting at i, or
+// ok=false when the string is unterminated. Quotes are located with
+// bytes.IndexByte so a 4 MB prompt is skipped at memory speed rather than
+// byte by byte (#19).
+func skipJSONString(b []byte, i int) (int, bool) {
+	if i >= len(b) || b[i] != '"' {
+		return 0, false
+	}
+	i++
+	for i <= len(b) {
+		q := bytes.IndexByte(b[i:], '"')
+		if q < 0 {
+			return 0, false
+		}
+		// An odd number of backslashes before the quote escapes it.
+		bs := 0
+		for j := i + q - 1; j >= i && b[j] == '\\'; j-- {
+			bs++
+		}
+		if bs%2 == 1 {
+			i = i + q + 1
+			continue
+		}
+		return i + q + 1, true
+	}
+	return 0, false
+}
+
+// skipJSONValue returns the index just past the JSON value starting at i.
+func skipJSONValue(b []byte, i int) (int, bool) {
+	if i >= len(b) {
+		return 0, false
+	}
+	switch b[i] {
+	case '"':
+		return skipJSONString(b, i)
+	case '{', '[':
+		depth := 0
+		for i < len(b) {
+			switch b[i] {
+			case '"':
+				end, ok := skipJSONString(b, i)
+				if !ok {
+					return 0, false
+				}
+				i = end
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1, true
+				}
+			}
+			i++
+		}
+		return 0, false
+	default:
+		start := i
+		for i < len(b) && b[i] != ',' && b[i] != '}' && b[i] != ']' && b[i] != ' ' && b[i] != '\t' && b[i] != '\n' && b[i] != '\r' {
+			i++
+		}
+		if i == start {
+			return 0, false
+		}
+		return i, true
+	}
 }
 
 // ModelsHandler serves GET /v1/models (O25): the OpenAI-compatible list of

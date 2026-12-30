@@ -288,18 +288,6 @@ func (i *instance) adminCookie(t *testing.T, google *googleStub) string {
 	return res.session
 }
 
-// sessionCookie pulls goga_session out of a response's Set-Cookie headers.
-func sessionCookie(t *testing.T, resp *http.Response) string {
-	t.Helper()
-	for _, c := range resp.Cookies() {
-		if c.Name == "goga_session" && c.Value != "" {
-			return c.Name + "=" + c.Value
-		}
-	}
-	t.Fatal("no goga_session cookie in response")
-	return ""
-}
-
 // toID renders an int64 id for URL paths.
 func toID(id int64) string {
 	b, _ := json.Marshal(id)
