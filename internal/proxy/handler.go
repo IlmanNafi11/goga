@@ -147,13 +147,13 @@ func (p *Proxy) Handler() fiber.Handler {
 			p.submitLog(st)
 			return writeError(c, st.id, openaiapi.CodeInvalidRequest, "body request kosong atau terlalu besar")
 		}
-		var req openaiapi.ChatRequest
-		if err := json.Unmarshal(body, &req); err != nil || req.Model == "" || len(req.Messages) == 0 {
+		model, stream, ok := parseChatRequest(body)
+		if !ok {
 			st.status, st.errCode = 400, string(openaiapi.CodeInvalidRequest)
 			p.submitLog(st)
 			return writeError(c, st.id, openaiapi.CodeInvalidRequest, "body bukan chat completions valid (model dan messages wajib)")
 		}
-		st.model, st.stream = req.Model, req.Stream
+		st.model, st.stream = model, stream
 
 		// Virtual key enforcement (ADR-10): allowed IP -> rate limits -> scope,
 		// all before any snapshot/failover attempt.
@@ -195,11 +195,35 @@ func (p *Proxy) Handler() fiber.Handler {
 			return writeError(c, st.id, openaiapi.CodeNoProviderConfigured, "belum ada provider/connection aktif")
 		}
 
-		if req.Stream {
+		if st.stream {
 			return p.forwardStream(c, st, body, candidates)
 		}
 		return p.forwardNonStream(c, st, body, candidates)
 	}
+}
+
+// parseChatRequest validates only the OpenAI fields the proxy needs: a
+// non-empty string model, a non-empty messages array of objects, and an
+// optional boolean stream. Message contents are intentionally left as raw
+// JSON: real OpenAI-compatible clients send content as a string, an array of
+// content parts, or null alongside tool_calls, and the raw body is forwarded
+// verbatim to the provider (with only "model" rewritten for routing hops).
+func parseChatRequest(body []byte) (model string, stream bool, ok bool) {
+	var req struct {
+		Model    json.RawMessage              `json:"model"`
+		Messages []map[string]json.RawMessage `json:"messages"`
+		Stream   bool                         `json:"stream"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		return "", false, false
+	}
+	if err := json.Unmarshal(req.Model, &model); err != nil || strings.TrimSpace(model) == "" {
+		return "", false, false
+	}
+	if len(req.Messages) == 0 {
+		return "", false, false
+	}
+	return model, req.Stream, true
 }
 
 // candidate is one upstream attempt target: a connection plus the model to
