@@ -22,9 +22,15 @@ export function formatTime(
 
 export const formatNumber = new Intl.NumberFormat("en-US").format
 
-export function formatLatency(ms: number): string {
+/**
+ * Latency text: sub-second as "<n> ms", otherwise seconds with `decimals`
+ * places. The dashboard/logs tables use one decimal; the probe toast uses two
+ * (specs/providers.md), so callers pass the precision instead of keeping a
+ * second copy of this function.
+ */
+export function formatLatency(ms: number, decimals = 1): string {
   if (ms < 1000) return `${Math.round(ms)} ms`
-  return `${(ms / 1000).toFixed(1)} s`
+  return `${(ms / 1000).toFixed(decimals)} s`
 }
 
 /** 0 -> "0", 9999 -> "9,999", 12,400 -> "12.4K", 4,210,000 -> "4.21M". */
@@ -94,9 +100,8 @@ export function requestType(endpoint: string): string {
   return endpoint || "-"
 }
 
-/** Context window in compact form: 128000 -> "128K", 1000000 -> "1M", null -> "-". */
-export function formatContext(n: number | null | undefined): string {
-  if (n === null || n === undefined) return "-"
+/** Compact magnitude: 999 -> "999", 128000 -> "128K", 1000000 -> "1M". */
+function compactMagnitude(n: number): string {
   if (n >= 1_000_000) {
     const v = n / 1_000_000
     return (Number.isInteger(v) ? String(v) : v.toFixed(1).replace(/\.0$/, "")) + "M"
@@ -106,6 +111,12 @@ export function formatContext(n: number | null | undefined): string {
     return (Number.isInteger(v) ? String(v) : v.toFixed(1).replace(/\.0$/, "")) + "K"
   }
   return String(n)
+}
+
+/** Context window in compact form: 128000 -> "128K", 1000000 -> "1M", null -> "-". */
+export function formatContext(n: number | null | undefined): string {
+  if (n === null || n === undefined) return "-"
+  return compactMagnitude(n)
 }
 
 /**
@@ -126,8 +137,7 @@ export function formatModelCost(cost: number | null | undefined): string {
  * decimals ("1.24 s"), matching the probe toast copy in specs/providers.md.
  */
 export function formatProbeLatency(ms: number): string {
-  if (ms < 1000) return `${Math.round(ms)} ms`
-  return `${(ms / 1000).toFixed(2)} s`
+  return formatLatency(ms, 2)
 }
 
 /** Reset-period codes (contracts O26-O29) in display order. */
@@ -164,15 +174,7 @@ export function formatScopeSummary(scope: {
 }
 
 function compactCount(n: number, suffix: string): string {
-  if (n >= 1_000_000) {
-    const v = n / 1_000_000
-    return `${Number.isInteger(v) ? v : v.toFixed(1).replace(/\.0$/, "")}M ${suffix}`
-  }
-  if (n >= 1_000) {
-    const v = n / 1_000
-    return `${Number.isInteger(v) ? v : v.toFixed(1).replace(/\.0$/, "")}K ${suffix}`
-  }
-  return `${n} ${suffix}`
+  return `${compactMagnitude(n)} ${suffix}`
 }
 
 /**

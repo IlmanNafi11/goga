@@ -42,7 +42,7 @@ tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type=
 need = {"schema_migrations", "users", "admins", "api_keys", "api_key_provider_models", "api_key_routing_rules", "providers", "connections", "provider_models", "routing_rules", "routing_rule_hops", "request_log"}
 check("apply v6: 12 tables present", need <= tables, str(need - tables))
 idx = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-check("apply v6: purge indexes present", {"idx_rl_started", "idx_rl_user_started"} <= idx)
+check("apply v6: purge indexes present", {"idx_rl_started", "idx_rl_user_started", "idx_rl_latency_started"} <= idx)
 
 # --- admins shape (ADR-7): no password columns, google_sub nullable unique ---
 admin_cols = [r[1] for r in conn.execute("PRAGMA table_info(admins)")]
@@ -477,6 +477,37 @@ mc7 = sqlite3.connect(v7db)
 check("v7 rollback restore keeps v6 request_log row",
       mc7.execute("SELECT latency_ms FROM request_log WHERE request_id='req_V6OLD'").fetchone()[0] == 412)
 mc7.close()
+
+# --- v7 -> v8 migration rehearsal (request_log gains the p95 index) ---
+v8db = os.path.join(tmp, "migrate-v8.db")
+v8 = sqlite3.connect(v8db)
+v8.execute("PRAGMA foreign_keys=ON")
+v8.executescript(schema)
+v8.execute("DROP INDEX idx_rl_latency_started")
+v8.execute("DELETE FROM schema_migrations WHERE version = 8")
+v8.execute("INSERT INTO users (email,name,is_active,created_at,updated_at) VALUES (?,?,?,?,?)",
+            ("v7@example.com", None, 1, now, now))
+v8.execute("INSERT INTO api_keys (user_id,key_hash,key_prefix,status,expires_at,revoked_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+            (1, "8" * 64, "sk-goga-V7xx", "active", None, None, now, now))
+v8.execute("INSERT INTO request_log (request_id,user_id,api_key_id,provider_id,connection_id,endpoint,model,status,error_code,attempts,prompt_tokens,completion_tokens,latency_ms,user_agent,started_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("req_V7OLD", 1, 1, 1, 1, "/v1/chat/completions", "gpt-4o", 200, "", 1, 8, 2, 412, "opencode/1.0", "2025-12-21T09:00:00.000Z"))
+v8.commit()
+v8.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+v8.close()
+shutil.copy2(v8db, v8db + ".bak-7")
+m8 = sqlite3.connect(v8db)
+m8.execute("CREATE INDEX IF NOT EXISTS idx_rl_latency_started ON request_log (latency_ms, started_at)")
+m8.commit()
+check("v7->v8 migration creates idx_rl_latency_started",
+      m8.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_rl_latency_started'").fetchone()[0] == 1)
+check("v7->v8 migration keeps old request_log row",
+      m8.execute("SELECT latency_ms FROM request_log WHERE request_id='req_V7OLD'").fetchone()[0] == 412)
+m8.close()
+shutil.copy2(v8db + ".bak-7", v8db)
+mc8 = sqlite3.connect(v8db)
+check("v8 rollback restore removes idx_rl_latency_started",
+      mc8.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_rl_latency_started'").fetchone()[0] == 0)
+mc8.close()
 
 shutil.rmtree(tmp)
 print("data-check:", "OK" if not failures else "%d failure(s)" % len(failures))

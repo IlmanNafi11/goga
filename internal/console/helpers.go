@@ -60,14 +60,14 @@ func parseID(raw, msg string, allowZero bool) (int64, error) {
 func (k *Console) parseIDOrFail(c fiber.Ctx, raw, msg string, allowZero bool) (int64, bool, error) {
 	id, err := parseID(raw, msg, allowZero)
 	if err != nil {
-		return 0, false, k.fail(c, 422, openaiapi.CodeValidationFailed, msg)
+		return 0, false, failCode(c, 422, openaiapi.CodeValidationFailed, msg)
 	}
 	return id, true, nil
 }
 
 // notFound answers 404 not_found for an unknown admin resource.
 func (k *Console) notFound(c fiber.Ctx) error {
-	return k.fail(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
+	return failCode(c, 404, openaiapi.CodeNotFound, "resource admin tidak dikenal")
 }
 
 // bindBodyOrFail decodes the JSON body into dst. A bind failure is answered
@@ -105,5 +105,5 @@ func (k *Console) invalidBody(c fiber.Ctx, label string) error {
 		msg += " " + label
 	}
 	msg += " yang valid"
-	return k.fail(c, 400, openaiapi.CodeInvalidRequest, msg)
+	return failCode(c, 400, openaiapi.CodeInvalidRequest, msg)
 }

@@ -171,7 +171,7 @@ func TestRoutingRetryableTargetErrorsFailOver(t *testing.T) {
 		defer slow.Close()
 		fallback, fallbackSrv := newRecordingProvider(t, 200)
 
-		e := newEnv(t, WithConnectTimeout(80*time.Millisecond))
+		e := newEnv(t, Timeouts{Connect: 80 * time.Millisecond})
 		p1 := e.addProviderWithModels(localURL(slow.URL)+"/v1", "slow", "gpt-4o")
 		p2 := e.addProviderWithModels(localURL(fallbackSrv.URL)+"/v1", "fallback", "gpt-4o-mini")
 		e.createRule("rule-timeout",

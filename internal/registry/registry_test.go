@@ -783,10 +783,18 @@ func TestProviderModelRefsCacheInvalidated(t *testing.T) {
 	if len(refs) != 1 || refs[0].ID != m2.ID {
 		t.Fatalf("refs after delete = %+v, want only %d", refs, m2.ID)
 	}
-	// Mutating the returned slice never corrupts the cache.
-	refs[0].Model = "mutated"
-	if got := s.ProviderModelRefs(); got[0].Model != "gpt-4o-mini" {
-		t.Fatalf("cache corrupted by caller mutation: %+v", got)
+	// The slice is shared read-only like Snapshot(): no copy per call.
+	if again := s.ProviderModelRefs(); &again[0] != &refs[0] {
+		t.Fatalf("ProviderModelRefs copied the slice on a fresh cache call")
+	}
+	// A reload after Invalidate swaps in a new slice, so an old slice keeps
+	// its values.
+	old := refs
+	if _, err := s.AddModel(ctx, p.ID, ModelInput{Model: "gpt-4o"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.ProviderModelRefs(); len(got) != 2 || len(old) != 1 {
+		t.Fatalf("reload = %+v, old = %+v; want a new slice, old untouched", got, old)
 	}
 }
 

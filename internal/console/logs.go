@@ -19,7 +19,9 @@ import (
 )
 
 // logNameResolver caches the name maps for one request so a page of rows does
-// at most one provider list, one rule snapshot and one virtual-key list.
+// at most one provider list, one rule snapshot and one virtual-key list. A map
+// is built only when some row actually needs it, so an empty page or a page
+// without providers/rules/keys allocates nothing (#34).
 type logNameResolver struct {
 	providers map[int64]string
 	rules     map[int64]string
@@ -27,55 +29,53 @@ type logNameResolver struct {
 }
 
 func (k *Console) newLogNameResolver(ctx context.Context, rows []usagelog.LogRow) *logNameResolver {
-	r := &logNameResolver{
-		providers: make(map[int64]string),
-		rules:     make(map[int64]string),
-		keys:      make(map[int64]string),
-	}
-	needProvider := make(map[int64]struct{})
-	needRule := make(map[int64]struct{})
-	needKey := make(map[int64]struct{})
+	r := &logNameResolver{}
+	var needProvider, needRule, needKey []int64
 	for _, row := range rows {
 		if row.ProviderID != nil && *row.ProviderID != 0 {
-			needProvider[*row.ProviderID] = struct{}{}
+			needProvider = appendUniqueID(needProvider, *row.ProviderID)
 		}
 		if row.RoutingRuleID != nil && *row.RoutingRuleID != 0 {
-			needRule[*row.RoutingRuleID] = struct{}{}
+			needRule = appendUniqueID(needRule, *row.RoutingRuleID)
 		}
 		if row.APIKeyID != 0 {
-			needKey[row.APIKeyID] = struct{}{}
+			needKey = appendUniqueID(needKey, row.APIKeyID)
 		}
 	}
+	// Each map is loaded once, only when a row references it (R12-9 batching
+	// by id; #34: no maps for an empty page or a page with no references).
 	if len(needProvider) > 0 {
-		ids := make([]int64, 0, len(needProvider))
-		for id := range needProvider {
-			ids = append(ids, id)
-		}
-		if names, err := k.deps.Registry.ProviderNames(ctx, ids); err == nil {
+		if names, err := k.deps.Registry.ProviderNames(ctx, needProvider); err == nil {
 			r.providers = names
 		}
 	}
 	if len(needRule) > 0 {
-		ids := make([]int64, 0, len(needRule))
-		for id := range needRule {
-			ids = append(ids, id)
-		}
-		r.rules = k.deps.Registry.RuleIdentifiers(ids)
+		r.rules = k.deps.Registry.RuleIdentifiers(needRule)
 	}
 	if len(needKey) > 0 {
-		ids := make([]int64, 0, len(needKey))
-		for id := range needKey {
-			ids = append(ids, id)
-		}
-		if names, err := k.deps.Access.VirtualKeyNames(ctx, ids); err == nil {
+		if names, err := k.deps.Access.VirtualKeyNames(ctx, needKey); err == nil {
 			r.keys = names
 		}
 	}
 	return r
 }
 
+// appendUniqueID appends id unless it is already in ids. Pages are small
+// (<= 200 rows), so a linear scan beats a set allocation.
+func appendUniqueID(ids []int64, id int64) []int64 {
+	for _, have := range ids {
+		if have == id {
+			return ids
+		}
+	}
+	return append(ids, id)
+}
+
 // enrichLogRows fills the additive display-name fields on read (ADR-11).
 func (k *Console) enrichLogRows(ctx context.Context, rows []usagelog.LogRow) {
+	if len(rows) == 0 {
+		return
+	}
 	r := k.newLogNameResolver(ctx, rows)
 	for i := range rows {
 		if rows[i].ProviderID != nil {
@@ -102,13 +102,13 @@ func (k *Console) handleLogsSummary(c fiber.Ctx) error {
 		if v := c.Query(p.name); v != "" {
 			ts, err := time.Parse(time.RFC3339, v)
 			if err != nil {
-				return k.fail(c, 422, openaiapi.CodeValidationFailed, p.name+" harus RFC3339")
+				return failCode(c, 422, openaiapi.CodeValidationFailed, p.name+" harus RFC3339")
 			}
 			*p.dst = ts
 		}
 	}
 	if from.After(to) {
-		return k.fail(c, 422, openaiapi.CodeValidationFailed, "from tidak boleh setelah to")
+		return failCode(c, 422, openaiapi.CodeValidationFailed, "from tidak boleh setelah to")
 	}
 	n, err := k.deps.UsageLog.Count(c.Context(), from, to)
 	if err != nil {

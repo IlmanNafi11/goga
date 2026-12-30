@@ -86,11 +86,7 @@ func (s *Store) DiscoverModels(ctx context.Context, providerID int64) (ModelDisc
 	if len(conns) == 0 {
 		return discoveryFailure(providerID, total, "no_provider_configured", "No enabled connection on this provider."), nil
 	}
-	live, err := s.probeLiveConnections(ctx)
-	if err != nil {
-		return ModelDiscovery{}, err
-	}
-	picked := s.pickWeighted(conns, live)
+	picked := s.pickWeighted(conns, s.probeLiveConnections())
 
 	pctx, cancel := context.WithTimeout(ctx, discoverTimeout)
 	defer cancel()

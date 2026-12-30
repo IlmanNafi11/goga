@@ -10,8 +10,10 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"goga/internal/platform"
@@ -136,13 +138,14 @@ const (
 
 // Store is the Usage Log service.
 type Store struct {
-	db     *platform.DB
-	cfg    Config
-	queue  chan LogEvent
-	nudge  chan struct{} // wake the writer when a full batch is queued
-	done   chan struct{}
-	closed sync.Once
-	wg     sync.WaitGroup
+	db      *platform.DB
+	cfg     Config
+	queue   chan LogEvent
+	nudge   chan struct{} // wake the writer when a full batch is queued
+	done    chan struct{}
+	closed  sync.Once
+	wg      sync.WaitGroup
+	dropped atomic.Int64 // events lost because the queue was full
 }
 
 // New builds the Usage Log and starts its flush and purge workers.
@@ -176,9 +179,19 @@ func (s *Store) Close() {
 	s.wg.Wait()
 }
 
-// Submit is O4: enqueue, never blocking the request path. On a full queue it
-// falls back to one synchronous insert. It returns non-nil only when the row
-// could not be persisted at all; callers still finish the client response.
+// logDrops records how many events were dropped since the last flush; called
+// from the writer so a full queue is visible in the service log. The dropped
+// counter is the observable: events lost because the queue was full.
+func (s *Store) logDrops() {
+	if n := s.dropped.Swap(0); n > 0 {
+		slog.Warn("usagelog: queue full, events dropped", "dropped", n)
+	}
+}
+
+// Submit is O4: enqueue, never blocking the request path. A full queue drops
+// the event and counts it (the writer logs the count on each flush tick): the
+// log is rank 2 and must never put a SQLite insert on the request path. Only
+// an invalid event is an error.
 func (s *Store) Submit(e LogEvent) error {
 	if e.RequestID == "" {
 		return fmt.Errorf("%w: request_id is required", ErrValidation)
@@ -192,11 +205,8 @@ func (s *Store) Submit(e LogEvent) error {
 			default:
 			}
 		}
-		return nil
 	default:
-	}
-	if err := s.insertBatch(context.Background(), []LogEvent{e}); err != nil {
-		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		s.dropped.Add(1)
 	}
 	return nil
 }
@@ -206,9 +216,11 @@ func (s *Store) Flush() {
 	for {
 		batch := s.takeBatch(s.cfg.BatchSize)
 		if len(batch) == 0 {
+			releaseBatch(batch)
 			return
 		}
 		_ = s.insertBatch(context.Background(), batch)
+		releaseBatch(batch)
 	}
 }
 
@@ -225,6 +237,7 @@ func (s *Store) writeLoop() {
 			s.Flush()
 		case <-ticker.C:
 			s.Flush()
+			s.logDrops()
 		}
 	}
 }
@@ -244,8 +257,21 @@ func (s *Store) purgeLoop() {
 }
 
 // takeBatch drains up to max events already in the queue (non-blocking).
+// batchPool reuses the flush buffer: a batch is otherwise allocated on every
+// flush (#22: 232 KB per 256-row batch).
+var batchPool = sync.Pool{New: func() any {
+	b := make([]LogEvent, 0, DefaultBatchSize)
+	return &b
+}}
+
+// takeBatch drains up to max events already in the queue (non-blocking). The
+// caller owns the returned slice until releaseBatch.
 func (s *Store) takeBatch(max int) []LogEvent {
-	batch := make([]LogEvent, 0, max)
+	batch := *batchPool.Get().(*[]LogEvent)
+	batch = batch[:0]
+	if cap(batch) < max {
+		batch = make([]LogEvent, 0, max)
+	}
 	for len(batch) < max {
 		select {
 		case e := <-s.queue:
@@ -255,6 +281,14 @@ func (s *Store) takeBatch(max int) []LogEvent {
 		}
 	}
 	return batch
+}
+
+// releaseBatch returns a drained batch to the pool, clearing the events so no
+// request data stays reachable through the buffer.
+func releaseBatch(batch []LogEvent) {
+	clear(batch)
+	batch = batch[:0]
+	batchPool.Put(&batch)
 }
 
 // insertBatch writes events in one transaction. INSERT OR IGNORE makes it
@@ -530,8 +564,12 @@ func (s *Store) SummaryWindowWithP95(ctx context.Context, from, to time.Time, wi
 			rank = 1
 		}
 		var p95 int64
+		// INDEXED BY pins the p95 read to the (latency_ms, started_at) index:
+		// without ANALYZE, SQLite prefers idx_rl_started and sorts the whole
+		// window (2.5 s at 1M rows vs 67 ms in index order). The index is
+		// created by schema v8 and by migrateV7toV8 (#21).
 		if err := s.db.QueryRowContext(ctx, `
-			SELECT latency_ms FROM request_log WHERE `+where+`
+			SELECT latency_ms FROM request_log INDEXED BY idx_rl_latency_started WHERE `+where+`
 			ORDER BY latency_ms ASC LIMIT 1 OFFSET ?`, append(args, rank-1)...).
 			Scan(&p95); err != nil {
 			return Summary{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)

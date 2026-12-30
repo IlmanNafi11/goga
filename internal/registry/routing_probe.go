@@ -114,10 +114,7 @@ func (s *Store) preloadProbeState(ctx context.Context, hops []RoutingHopView) (p
 	if err != nil {
 		return probeHopState{}, err
 	}
-	live, err := s.probeLiveConnections(ctx)
-	if err != nil {
-		return probeHopState{}, err
-	}
+	live := s.probeLiveConnections()
 	return probeHopState{providers: providers, registered: registered, conns: conns, live: live}, nil
 }
 
@@ -307,13 +304,7 @@ func (s *Store) probeHop(ctx context.Context, index int, role string, hop Routin
 		base.Message = "No enabled connection on this provider."
 		return base
 	}
-	live, err := s.probeLiveConnections(ctx)
-	if err != nil {
-		base.ErrorCode = "provider_unavailable"
-		base.Message = "Could not read connections."
-		return base
-	}
-	picked := s.pickWeighted(conns, live)
+	picked := s.pickWeighted(conns, s.probeLiveConnections())
 	pr := s.probeOnce(ctx, hop.Model, picked)
 	base.OK = pr.OK
 	base.TTFTMS = pr.TTFTMS

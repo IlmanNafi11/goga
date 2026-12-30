@@ -17,6 +17,7 @@ import (
 
 	"goga/internal/access"
 	"goga/internal/registry"
+	"goga/pkg/periods"
 )
 
 // addGrantedModel registers a provider with a model and returns the provider
@@ -447,5 +448,72 @@ func TestRateLimiterEvictsIdleKeys(t *testing.T) {
 	}
 	if _, ok := rl.windows[4]; !ok {
 		t.Fatal("active key 4 missing from windows")
+	}
+}
+
+// A key whose policy becomes unlimited must not keep its limiter entry: the
+// window is dropped once the key is seen without limits (#23: bounded leak).
+func TestLimiterStaleEntryPrunedWhenLimitRemoved(t *testing.T) {
+	rl := newRateLimiter()
+	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	rl.now = func() time.Time { return now }
+	limited := access.VirtualKeyLimitsView{MaxRequests: new(int64(1)), MaxRequestsPeriod: new("1m")}
+	unlimited := access.VirtualKeyLimitsView{}
+
+	if !rl.take(7, "203.0.113.1", limited) {
+		t.Fatal("first limited request rejected")
+	}
+	if len(rl.windows) != 1 {
+		t.Fatalf("windows = %d, want 1 while limited", len(rl.windows))
+	}
+	// Limit removed: the next take (and addTokens) sees unlimited and drops it.
+	if !rl.take(7, "203.0.113.1", unlimited) {
+		t.Fatal("unlimited take rejected")
+	}
+	if len(rl.windows) != 0 {
+		t.Fatalf("windows = %d after limit removed, want 0", len(rl.windows))
+	}
+	// Tokens recorded after the removal must not resurrect the entry.
+	rl.addTokens(7, unlimited, 10)
+	if len(rl.windows) != 0 {
+		t.Fatalf("windows = %d after addTokens on unlimited key, want 0", len(rl.windows))
+	}
+}
+
+// Pruning is time-based, not per request: taking with many keys must not scan
+// the whole window map every time (#20: 93 µs/request at 10k keys).
+func TestLimiterPruneIsTimeBased(t *testing.T) {
+	rl := newRateLimiter()
+	now := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)
+	rl.now = func() time.Time { return now }
+	lim := access.VirtualKeyLimitsView{MaxRequests: new(int64(1000)), MaxRequestsPeriod: new("1m")}
+	for id := int64(1); id <= 1000; id++ {
+		rl.take(id, "203.0.113.1", lim)
+	}
+	rl.take(1001, "203.0.113.1", lim) // right after the sweep
+	scans := rl.prunes
+	rl.take(1002, "203.0.113.1", lim)
+	if rl.prunes != scans {
+		t.Fatalf("pruned again within the interval (%d -> %d), want time-based only", scans, rl.prunes)
+	}
+	now = now.Add(rateLimiterPruneInterval)
+	for id := int64(2001); id <= 2010; id++ {
+		rl.take(id, "203.0.113.1", lim)
+	}
+	if rl.prunes != scans+1 {
+		t.Fatalf("prunes = %d after the interval, want one more sweep (%d)", rl.prunes, scans+1)
+	}
+}
+
+// #27: the proxy derives every period window from pkg/periods, so the codes
+// and lengths have one source; an unknown code yields no window.
+func TestPeriodDurationMatchesPkgPeriods(t *testing.T) {
+	for _, p := range periods.All {
+		if got := periodDuration(p.Code); got != p.Duration || got <= 0 {
+			t.Errorf("periodDuration(%q) = %v, want %v", p.Code, got, p.Duration)
+		}
+	}
+	if got := periodDuration("2m"); got != 0 {
+		t.Errorf("periodDuration(unknown) = %v, want 0", got)
 	}
 }

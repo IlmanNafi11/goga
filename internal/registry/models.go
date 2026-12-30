@@ -284,14 +284,15 @@ func (s *Store) FindModelID(ctx context.Context, providerID int64, model string)
 // ProviderModelRefs returns every registered provider model identity, for
 // resolving virtual key model grants (ADR-10). Lookup is by id so grants are
 // immune to model renames and treat a deleted model as dangling. The list is
-// cached per registry generation (loaded once until Invalidate), and callers
-// receive their own copy.
+// cached per registry generation (loaded once until Invalidate) and shared
+// read-only, like Snapshot(): a reload builds a new slice and swaps it, so
+// callers must not mutate it (#32).
 func (s *Store) ProviderModelRefs() []ModelRef {
 	s.mu.RLock()
 	fresh, gen, cached := !s.modelRefsDirty, s.generation, s.modelRefs
 	s.mu.RUnlock()
 	if fresh {
-		return copyModelRefs(cached)
+		return cached
 	}
 	out, err := s.loadModelRefs()
 	if err != nil {
@@ -303,7 +304,7 @@ func (s *Store) ProviderModelRefs() []ModelRef {
 		s.modelRefsDirty = false
 	}
 	s.mu.Unlock()
-	return copyModelRefs(out)
+	return out
 }
 
 func (s *Store) loadModelRefs() ([]ModelRef, error) {
@@ -321,12 +322,6 @@ func (s *Store) loadModelRefs() ([]ModelRef, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
-}
-
-func copyModelRefs(in []ModelRef) []ModelRef {
-	out := make([]ModelRef, len(in))
-	copy(out, in)
-	return out
 }
 
 // AddModel is O15.

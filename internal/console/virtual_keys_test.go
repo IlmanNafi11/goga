@@ -5,7 +5,6 @@ package console
 
 import (
 	"encoding/json"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -31,13 +30,6 @@ func vkBody(name, expiresAt string, providerModels string, rules string, limits 
 	return `{"name":"` + name + `","expires_at":` + expiresAt +
 		`,"scope":{"provider_models":` + providerModels + `,"routing_rules":` + rules +
 		`},"limits":` + limits + `,"allowed_ips":` + ips + `}`
-}
-
-func rawBody(t *testing.T, resp *http.Response) string {
-	t.Helper()
-	b, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	return string(b)
 }
 
 // O27/O26/O28/O29/O30 happy path: create issues a one-time key, list is

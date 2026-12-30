@@ -156,11 +156,26 @@ func (s *Store) reloadOnce() {
 // load reads enabled connections joined to enabled providers and decrypts
 // each secret. Runs outside the store lock (DB I/O).
 func (s *Store) load(ctx context.Context) ([]Connection, error) {
-	rows, err := s.db.QueryContext(ctx, `
+	return s.loadConnections(ctx, nil)
+}
+
+// loadConnections is the one query for usable connections: every enabled
+// connection of an enabled provider, ordered by id, secrets decrypted. A nil
+// providerID selects all providers (the snapshot); a non-nil id selects only
+// that provider (probe, discover, rule probe). One SQL shape and one decrypt
+// path, so a filter change lands in one place (#33).
+func (s *Store) loadConnections(ctx context.Context, providerID *int64) ([]Connection, error) {
+	query := `
 		SELECT c.id, c.provider_id, p.base_url, c.secret_enc, c.enabled, c.weight
 		FROM connections c JOIN providers p ON p.id = c.provider_id
-		WHERE p.enabled = 1 AND c.enabled = 1
-		ORDER BY c.id`)
+		WHERE p.enabled = 1 AND c.enabled = 1`
+	args := []any{}
+	if providerID != nil {
+		query += ` AND p.id = ?`
+		args = append(args, *providerID)
+	}
+	query += ` ORDER BY c.id`
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
