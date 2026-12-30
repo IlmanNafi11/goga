@@ -141,9 +141,9 @@ export function formatProbeLatency(ms: number): string {
 }
 
 /** Reset-period codes (contracts O26-O29) in display order. */
-import { RESET_PERIODS } from "@/lib/resetPeriods"
+import { RESET_PERIODS } from "./resetPeriods"
 
-export { RESET_PERIODS, type ResetPeriod } from "@/lib/resetPeriods"
+export { RESET_PERIODS, type ResetPeriod } from "./resetPeriods"
 
 function resetPeriodShort(code: string | null | undefined): string {
   if (!code) return ""

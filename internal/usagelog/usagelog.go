@@ -189,8 +189,9 @@ func (s *Store) logDrops() {
 }
 
 // Submit is O4: enqueue, never blocking the request path. A full queue drops
-// the event (counted in Dropped): the log is rank 2 and must never put a
-// SQLite insert on the request path. Only an invalid event is an error.
+// the event and counts it (the writer logs the count on each flush tick): the
+// log is rank 2 and must never put a SQLite insert on the request path. Only
+// an invalid event is an error.
 func (s *Store) Submit(e LogEvent) error {
 	if e.RequestID == "" {
 		return fmt.Errorf("%w: request_id is required", ErrValidation)
