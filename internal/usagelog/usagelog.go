@@ -563,8 +563,12 @@ func (s *Store) SummaryWindowWithP95(ctx context.Context, from, to time.Time, wi
 			rank = 1
 		}
 		var p95 int64
+		// INDEXED BY pins the p95 read to the (latency_ms, started_at) index:
+		// without ANALYZE, SQLite prefers idx_rl_started and sorts the whole
+		// window (2.5 s at 1M rows vs 67 ms in index order). The index is
+		// created by schema v8 and by migrateV7toV8 (#21).
 		if err := s.db.QueryRowContext(ctx, `
-			SELECT latency_ms FROM request_log WHERE `+where+`
+			SELECT latency_ms FROM request_log INDEXED BY idx_rl_latency_started WHERE `+where+`
 			ORDER BY latency_ms ASC LIMIT 1 OFFSET ?`, append(args, rank-1)...).
 			Scan(&p95); err != nil {
 			return Summary{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
