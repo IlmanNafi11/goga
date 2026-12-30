@@ -114,10 +114,7 @@ func (s *Store) preloadProbeState(ctx context.Context, hops []RoutingHopView) (p
 	if err != nil {
 		return probeHopState{}, err
 	}
-	live, err := s.probeLiveConnections(ctx)
-	if err != nil {
-		return probeHopState{}, err
-	}
+	live := s.probeLiveConnections()
 	return probeHopState{providers: providers, registered: registered, conns: conns, live: live}, nil
 }
 

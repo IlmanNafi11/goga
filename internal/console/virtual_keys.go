@@ -7,6 +7,7 @@ package console
 // provider/model/rule names.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -205,47 +206,81 @@ func (k *Console) getVirtualKey(c fiber.Ctx, id int64) (virtualKeyView, error) {
 }
 
 // virtualKeyLookup is the Registry reference data needed to render virtual
-// key views: provider names, provider model refs and routing rule ids. It is
-// loaded once per request rather than per row.
+// key views: provider names, provider model refs and routing rule ids. Each
+// piece is loaded at most once per request and only when a view needs it, so
+// a key with no model grants never lists providers and a key with no rule
+// grants never snapshots rules (#34).
 type virtualKeyLookup struct {
+	ctx           context.Context
+	registry      *registry.Store
+	loaded        uint8
 	providerNames map[int64]string
 	refByID       map[int64]registry.ModelRef
 	ruleNames     map[int64]string
 }
 
-func (k *Console) newVirtualKeyLookup(c fiber.Ctx) virtualKeyLookup {
-	ctx := c.Context()
-	// R12-9: provider names are resolved by id from the model refs (one
-	// batched query), not by listing every provider and its connections.
-	refs := k.deps.Registry.ProviderModelRefs()
-	refByID := make(map[int64]registry.ModelRef, len(refs))
-	providerIDs := make([]int64, 0, len(refs))
-	seen := make(map[int64]bool, len(refs))
-	for _, r := range refs {
-		refByID[r.ID] = r
-		if !seen[r.ProviderID] {
-			seen[r.ProviderID] = true
-			providerIDs = append(providerIDs, r.ProviderID)
-		}
-	}
-	providerNames := map[int64]string{}
-	if len(providerIDs) > 0 {
-		if names, err := k.deps.Registry.ProviderNames(ctx, providerIDs); err == nil {
-			providerNames = names
-		}
-	}
-	return virtualKeyLookup{providerNames: providerNames, refByID: refByID, ruleNames: k.ruleIdentifierNames()}
+const (
+	lookupLoadedRefs uint8 = 1 << iota
+	lookupLoadedRules
+)
+
+func (k *Console) newVirtualKeyLookup(c fiber.Ctx) *virtualKeyLookup {
+	return &virtualKeyLookup{ctx: c.Context(), registry: k.deps.Registry}
 }
 
-// ruleIdentifierNames resolves rule identifiers from the in-memory routing
-// snapshot once per request (R12-9), instead of rescanning it per key.
-func (k *Console) ruleIdentifierNames() map[int64]string {
-	rules, _ := k.deps.Registry.RoutingSnapshot()
-	names := make(map[int64]string, len(rules))
-	for _, r := range rules {
-		names[r.ID] = r.Identifier
+// providers returns the provider id -> name map for the given provider ids.
+// Only ids not resolved yet are queried (one batched query per call), so a
+// page whose keys reference different providers still resolves all of them
+// while a key with no model grants never queries providers at all (#34).
+func (l *virtualKeyLookup) providers(providerIDs []int64) map[int64]string {
+	missing := make([]int64, 0, len(providerIDs))
+	for _, id := range providerIDs {
+		if _, ok := l.providerNames[id]; !ok {
+			missing = appendUniqueInt64(missing, id)
+		}
 	}
-	return names
+	if len(missing) > 0 {
+		if names, err := l.registry.ProviderNames(l.ctx, missing); err == nil {
+			if l.providerNames == nil {
+				l.providerNames = make(map[int64]string, len(names))
+			}
+			for id, name := range names {
+				l.providerNames[id] = name
+			}
+		}
+	}
+	return l.providerNames
+}
+
+// refs returns the provider_models.id -> ref map, loading it on first use.
+func (l *virtualKeyLookup) refs() map[int64]registry.ModelRef {
+	if l.loaded&lookupLoadedRefs == 0 {
+		l.loaded |= lookupLoadedRefs
+		refs := l.registry.ProviderModelRefs()
+		if len(refs) > 0 {
+			l.refByID = make(map[int64]registry.ModelRef, len(refs))
+			for _, r := range refs {
+				l.refByID[r.ID] = r
+			}
+		}
+	}
+	return l.refByID
+}
+
+// rules returns the routing rule id -> identifier map from the in-memory
+// routing snapshot once per request (R12-9), loading it on first use.
+func (l *virtualKeyLookup) rules() map[int64]string {
+	if l.loaded&lookupLoadedRules == 0 {
+		l.loaded |= lookupLoadedRules
+		rules, _ := l.registry.RoutingSnapshot()
+		if len(rules) > 0 {
+			l.ruleNames = make(map[int64]string, len(rules))
+			for _, r := range rules {
+				l.ruleNames[r.ID] = r.Identifier
+			}
+		}
+	}
+	return l.ruleNames
 }
 
 // buildVirtualKeyView joins Access grants with Registry provider/model/rule
@@ -253,10 +288,16 @@ func (k *Console) ruleIdentifierNames() map[int64]string {
 // (provider/model deleted) stays listed with provider_missing: true and is
 // excluded from the grouped providers view; a deleted rule grant is omitted
 // from routing_rules.
-func (k *Console) buildVirtualKeyView(kv access.VirtualKeyView, lookup virtualKeyLookup) virtualKeyView {
-	providerNames := lookup.providerNames
-	refByID := lookup.refByID
-	ruleNames := lookup.ruleNames
+func (k *Console) buildVirtualKeyView(kv access.VirtualKeyView, lookup *virtualKeyLookup) virtualKeyView {
+	var providerNames map[int64]string
+	var refByID map[int64]registry.ModelRef
+	var ruleNames map[int64]string
+	if len(kv.Scope.ProviderModelIDs) > 0 {
+		refByID = lookup.refs()
+	}
+	if len(kv.Scope.RuleIDs) > 0 {
+		ruleNames = lookup.rules()
+	}
 
 	scope := virtualKeyScopeView{
 		Providers:    make([]virtualKeyScopeProviderView, 0),
@@ -271,6 +312,15 @@ func (k *Console) buildVirtualKeyView(kv access.VirtualKeyView, lookup virtualKe
 				ProviderID: 0, ProviderName: "", ProviderMissing: true, Model: "",
 			})
 			continue
+		}
+		if providerNames == nil {
+			providerIDs := make([]int64, 0, len(kv.Scope.ProviderModelIDs))
+			for _, id := range kv.Scope.ProviderModelIDs {
+				if r, ok := refByID[id]; ok {
+					providerIDs = appendUniqueInt64(providerIDs, r.ProviderID)
+				}
+			}
+			providerNames = lookup.providers(providerIDs)
 		}
 		name, exists := providerNames[ref.ProviderID]
 		scope.Models = append(scope.Models, virtualKeyScopeModelView{
@@ -318,6 +368,16 @@ func (k *Console) buildVirtualKeyView(kv access.VirtualKeyView, lookup virtualKe
 		CreatedAt:  kv.CreatedAt.UTC().Format(time.RFC3339),
 		UpdatedAt:  kv.UpdatedAt.UTC().Format(time.RFC3339),
 	}
+}
+
+// appendUniqueInt64 appends id unless already present (small grant lists).
+func appendUniqueInt64(list []int64, id int64) []int64 {
+	for _, v := range list {
+		if v == id {
+			return list
+		}
+	}
+	return append(list, id)
 }
 
 func formatTimePtr(t *time.Time) *string {
