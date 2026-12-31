@@ -325,31 +325,25 @@ func (p *Proxy) candidates(st *requestState, conns []registry.Connection, rules 
 			continue
 		}
 		st.routingRuleID = rule.ID
-		out := make([]candidate, 0)
+		out := make([]candidate, 0, len(conns))
 		for _, hop := range rule.Hops {
-			subset := make([]registry.Connection, 0)
-			for _, c := range conns {
-				if c.ProviderID == hop.ProviderID {
-					subset = append(subset, c)
-				}
-			}
-			p.fo.orderEach(subset, conns, func(c registry.Connection) {
+			p.fo.orderEach(conns, conns, func(c registry.Connection) bool {
+				return c.ProviderID == hop.ProviderID
+			}, func(c registry.Connection) {
 				out = append(out, candidate{conn: c, model: hop.Model})
 			})
 		}
 		return out
 	}
-	filtered := conns
+	var keep func(registry.Connection) bool
 	if st.scopeRawModel != "" {
-		filtered = make([]registry.Connection, 0, len(conns))
-		for _, c := range conns {
-			if _, ok := st.scopeProviders[c.ProviderID]; ok {
-				filtered = append(filtered, c)
-			}
+		keep = func(c registry.Connection) bool {
+			_, ok := st.scopeProviders[c.ProviderID]
+			return ok
 		}
 	}
-	out := make([]candidate, 0, len(filtered))
-	p.fo.orderEach(filtered, conns, func(c registry.Connection) {
+	out := make([]candidate, 0, len(conns))
+	p.fo.orderEach(conns, conns, keep, func(c registry.Connection) {
 		out = append(out, candidate{conn: c})
 	})
 	return out

@@ -646,7 +646,7 @@ func TestRequestIDNotCorruptedByReuse(t *testing.T) {
 // returned slice.
 func ordered(f *failover, conns []registry.Connection, live []registry.Connection) []registry.Connection {
 	var out []registry.Connection
-	f.orderEach(conns, live, func(c registry.Connection) { out = append(out, c) })
+	f.orderEach(conns, live, nil, func(c registry.Connection) { out = append(out, c) })
 	return out
 }
 

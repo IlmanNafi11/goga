@@ -30,6 +30,7 @@ type failover struct {
 	liveScratch   map[int64]bool
 	idsScratch    []int64
 	weightScratch []int
+	keptScratch   []registry.Connection
 	outScratch    []registry.Connection
 }
 
@@ -50,10 +51,11 @@ func newFailover(cooldown time.Duration) *failover {
 // connections are skipped before weight is accumulated, so a dead connection
 // cannot earn a turn while it is out of rotation.
 //
-// fn runs while the lock is held and must not call back into f.
-func (f *failover) orderEach(conns []registry.Connection, live []registry.Connection, fn func(registry.Connection)) {
-	n := len(conns)
-	if n == 0 {
+// keep filters conns to the connections this request may use (nil keeps all);
+// the filter runs inside the loop, so no subset slice is built per request
+// (plan v14 G13). fn runs while the lock is held and must not call back into f.
+func (f *failover) orderEach(conns []registry.Connection, live []registry.Connection, keep func(registry.Connection) bool, fn func(registry.Connection)) {
+	if len(conns) == 0 {
 		return
 	}
 
@@ -68,9 +70,21 @@ func (f *failover) orderEach(conns []registry.Connection, live []registry.Connec
 			delete(f.cooldown, id)
 		}
 	}
+	kept := f.keptScratch[:0]
+	for _, c := range conns {
+		if keep == nil || keep(c) {
+			kept = append(kept, c)
+		}
+	}
+	f.keptScratch = kept
+	n := len(kept)
+	if n == 0 {
+		f.mu.Unlock()
+		return
+	}
 	ids := f.idsScratch[:0]
 	weights := f.weightScratch[:0]
-	for _, c := range conns {
+	for _, c := range kept {
 		ids = append(ids, c.ID)
 		weights = append(weights, c.Weight)
 	}
@@ -94,7 +108,7 @@ func (f *failover) orderEach(conns []registry.Connection, live []registry.Connec
 	}
 	head, tail := 0, n
 	for i := range n {
-		c := conns[(first+i)%n]
+		c := kept[(first+i)%n]
 		if _, cooling := f.cooldown[c.ID]; cooling {
 			tail--
 			out[tail] = c
