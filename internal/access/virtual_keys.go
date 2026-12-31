@@ -550,24 +550,18 @@ func clonePolicy(p VirtualKeyPolicy) VirtualKeyPolicy {
 	out.Scope.ProviderModelIDs = append([]int64(nil), p.Scope.ProviderModelIDs...)
 	out.Scope.RuleIDs = append([]int64(nil), p.Scope.RuleIDs...)
 	out.AllowedIPs = append([]netip.Prefix(nil), p.AllowedIPs...)
-	out.Limits.MaxTokens = cloneI64(p.Limits.MaxTokens)
-	out.Limits.MaxTokensPeriod = cloneStr(p.Limits.MaxTokensPeriod)
-	out.Limits.MaxRequests = cloneI64(p.Limits.MaxRequests)
-	out.Limits.MaxRequestsPeriod = cloneStr(p.Limits.MaxRequestsPeriod)
-	out.Limits.MaxIPs = cloneI64(p.Limits.MaxIPs)
-	out.Limits.MaxIPsPeriod = cloneStr(p.Limits.MaxIPsPeriod)
+	out.Limits.MaxTokens = clonePtr(p.Limits.MaxTokens)
+	out.Limits.MaxTokensPeriod = clonePtr(p.Limits.MaxTokensPeriod)
+	out.Limits.MaxRequests = clonePtr(p.Limits.MaxRequests)
+	out.Limits.MaxRequestsPeriod = clonePtr(p.Limits.MaxRequestsPeriod)
+	out.Limits.MaxIPs = clonePtr(p.Limits.MaxIPs)
+	out.Limits.MaxIPsPeriod = clonePtr(p.Limits.MaxIPsPeriod)
 	return out
 }
 
-func cloneI64(v *int64) *int64 {
-	if v == nil {
-		return nil
-	}
-	out := *v
-	return &out
-}
-
-func cloneStr(v *string) *string {
+// clonePtr returns a copy of a non-nil pointer, or nil; one generic replaces
+// the per-type cloneI64/cloneStr pair (plan v13 E12).
+func clonePtr[T any](v *T) *T {
 	if v == nil {
 		return nil
 	}
