@@ -209,21 +209,135 @@ func (p *Proxy) Handler() fiber.Handler {
 // content parts, or null alongside tool_calls, and the raw body is forwarded
 // verbatim to the provider (with only "model" rewritten for routing hops).
 func parseChatRequest(body []byte) (model string, stream bool, ok bool) {
-	var req struct {
-		Model    json.RawMessage              `json:"model"`
-		Messages []map[string]json.RawMessage `json:"messages"`
-		Stream   bool                         `json:"stream"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
+	// Top-level scan only (#E3): decoding a 4 MB prompt into a struct cost
+	// 4.2 MB and 8 ms per request; the proxy needs three fields.
+	i := skipJSONSpace(body, 0)
+	if i >= len(body) || body[i] != '{' {
 		return "", false, false
 	}
-	if err := json.Unmarshal(req.Model, &model); err != nil || strings.TrimSpace(model) == "" {
+	i++
+	var haveModel, haveMessages bool
+	var modelStart, modelEnd, messagesStart, messagesEnd int
+	for {
+		i = skipJSONSpace(body, i)
+		if i >= len(body) {
+			return "", false, false
+		}
+		if body[i] == '}' {
+			break
+		}
+		keyStart := i
+		keyEnd, ok := skipJSONString(body, i)
+		if !ok {
+			return "", false, false
+		}
+		i = skipJSONSpace(body, keyEnd)
+		if i >= len(body) || body[i] != ':' {
+			return "", false, false
+		}
+		i = skipJSONSpace(body, i+1)
+		valStart := i
+		valEnd, ok := skipJSONValue(body, i)
+		if !ok {
+			return "", false, false
+		}
+		raw := body[keyStart:keyEnd]
+		switch {
+		case isModelKey(raw):
+			modelStart, modelEnd, haveModel = valStart, valEnd, true
+		case isStringKey(raw, "messages"):
+			messagesStart, messagesEnd, haveMessages = valStart, valEnd, true
+		case isStringKey(raw, "stream"):
+			switch string(body[valStart:valEnd]) {
+			case "true":
+				stream = true
+			case "false":
+				stream = false
+			default:
+				return "", false, false
+			}
+		}
+		i = skipJSONSpace(body, valEnd)
+		if i >= len(body) {
+			return "", false, false
+		}
+		switch body[i] {
+		case ',':
+			i = skipJSONSpace(body, i+1)
+			if i >= len(body) || body[i] == '}' {
+				return "", false, false // trailing comma
+			}
+		case '}':
+			goto done
+		default:
+			return "", false, false
+		}
+	}
+done:
+	if !haveModel || !haveMessages {
 		return "", false, false
 	}
-	if len(req.Messages) == 0 {
+	if err := json.Unmarshal(body[modelStart:modelEnd], &model); err != nil || strings.TrimSpace(model) == "" {
 		return "", false, false
 	}
-	return model, req.Stream, true
+	if !isNonEmptyObjectArray(body[messagesStart:messagesEnd]) {
+		return "", false, false
+	}
+	return model, stream, true
+}
+
+// isStringKey reports whether a raw JSON string token decodes to key.
+func isStringKey(raw []byte, key string) bool {
+	if string(raw) == `"`+key+`"` {
+		return true
+	}
+	if bytes.IndexByte(raw, '\\') < 0 {
+		return false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return false
+	}
+	return s == key
+}
+
+// isNonEmptyObjectArray reports whether raw is a JSON array with at least one
+// object element; the elements are not decoded.
+func isNonEmptyObjectArray(raw []byte) bool {
+	i := skipJSONSpace(raw, 0)
+	if i >= len(raw) || raw[i] != '[' {
+		return false
+	}
+	i = skipJSONSpace(raw, i+1)
+	if i >= len(raw) || raw[i] == ']' {
+		return false
+	}
+	if raw[i] != '{' {
+		return false
+	}
+	// Every element must be an object, matching the old decode of
+	// []map[string]json.RawMessage.
+	for {
+		end, ok := skipJSONValue(raw, i)
+		if !ok {
+			return false
+		}
+		i = skipJSONSpace(raw, end)
+		if i >= len(raw) {
+			return false
+		}
+		switch raw[i] {
+		case ',':
+			i = skipJSONSpace(raw, i+1)
+			if i >= len(raw) || raw[i] != '{' {
+				return false
+			}
+		case ']':
+			return true
+		default:
+			return false
+		}
+	}
 }
 
 // candidate is one upstream attempt target: a connection plus the model to
@@ -364,17 +478,7 @@ func modelValueSpan(body []byte) (start, end int, ok bool) {
 
 // isModelKey reports whether a raw JSON string token is the key "model".
 func isModelKey(raw []byte) bool {
-	if string(raw) == `"model"` {
-		return true
-	}
-	if bytes.IndexByte(raw, '\\') < 0 {
-		return false
-	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err != nil {
-		return false
-	}
-	return s == "model"
+	return isStringKey(raw, "model")
 }
 
 func skipJSONSpace(b []byte, i int) int {
