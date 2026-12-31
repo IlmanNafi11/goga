@@ -16,6 +16,7 @@ type snapshot[T any] struct {
 	value   T
 	gen     uint64
 	loaded  bool
+	err     error
 	loading sync.Mutex // single-flight: one reload at a time
 
 	// load fetches a fresh value; timeout bounds the load context.
@@ -33,20 +34,27 @@ type snapshot[T any] struct {
 // value is from an older generation. The value is shared read-only: a reload
 // builds a new one and swaps it, so callers must not mutate it (O3).
 func (c *snapshot[T]) get(gen uint64) T {
+	value, _ := c.getErr(gen)
+	return value
+}
+
+// getErr is get plus the load error of this generation, for callers that
+// report a failed reload instead of serving the last valid value.
+func (c *snapshot[T]) getErr(gen uint64) (T, error) {
 	c.mu.RLock()
-	fresh, value := c.loaded && c.gen == gen, c.value
+	fresh, value, err := c.loaded && c.gen == gen, c.value, c.err
 	c.mu.RUnlock()
 	if fresh {
-		return value
+		return value, err
 	}
 	c.loading.Lock()
 	defer c.loading.Unlock()
 
 	c.mu.RLock()
-	fresh, value = c.loaded && c.gen == gen, c.value
+	fresh, value, err = c.loaded && c.gen == gen, c.value, c.err
 	c.mu.RUnlock()
 	if fresh {
-		return value // someone reloaded while we waited
+		return value, err // someone reloaded while we waited
 	}
 
 	timeout := defaultReloadTimeout
@@ -55,24 +63,24 @@ func (c *snapshot[T]) get(gen uint64) T {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	next, err := c.load(ctx)
+	next, loadErr := c.load(ctx)
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err != nil {
+	if loadErr != nil {
 		if c.failLog != "" {
-			slog.Warn(c.failLog, "err", err)
+			slog.Warn(c.failLog, "err", loadErr)
 		}
+		// Remember the failed generation so the next request does not retry
+		// until Invalidate bumps it; the last valid value is kept.
+		c.gen, c.loaded, c.err = gen, true, loadErr
 		if c.nilOnFail {
-			return zeroValue[T]()
+			return zeroValue[T](), loadErr
 		}
-		// Keep the last valid value; remember the failed generation so the
-		// next request does not retry until Invalidate bumps it.
-		c.gen, c.loaded = gen, true
-		return c.value
+		return c.value, loadErr
 	}
-	c.value, c.gen, c.loaded = next, gen, true
-	return next
+	c.value, c.gen, c.loaded, c.err = next, gen, true, nil
+	return next, nil
 }
 
 func zeroValue[T any]() T {

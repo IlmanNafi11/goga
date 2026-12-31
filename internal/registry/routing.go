@@ -567,8 +567,15 @@ func (s *Store) loadRouting(ctx context.Context) ([]RoutingRule, error) {
 
 // ListAvailableModels is O25's data source: every routing rule identifier
 // (ascending) followed by every provider_models model id (ascending),
-// deduplicated (a rule identifier equal to a model id appears once).
+// deduplicated (a rule identifier equal to a model id appears once). The
+// result is cached per registry generation (plan v14 G6): a cache hit runs no
+// query and Invalidate() refreshes it on the next call.
 func (s *Store) ListAvailableModels() ([]string, error) {
+	return s.available.getErr(s.generationNow())
+}
+
+// loadAvailableModels reads the two O25 sources once per generation.
+func (s *Store) loadAvailableModels(context.Context) ([]string, error) {
 	ids := make([]string, 0)
 	seen := make(map[string]struct{})
 	rows, err := s.db.Query(`SELECT identifier FROM routing_rules ORDER BY identifier`)
