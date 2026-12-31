@@ -10,8 +10,7 @@ import { toast } from "sonner"
 import { api, ApiError } from "@/lib/api"
 import { refreshFailureReason, refreshRequest } from "@/lib/timeout"
 import type { ProviderView, ConnectionView, ModelView, ModelsPage, ProbeResult, ModelRefreshResult } from "@/lib/types"
-import { formatProbeLatency } from "@/lib/format"
-import { probeReason, useProbe } from "@/lib/probe"
+import { singleProbeOutcome, useProbe } from "@/lib/probe"
 import { PAGE_SIZE } from "@/lib/constants"
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
@@ -292,17 +291,7 @@ export function Providers() {
           body: { model: m.model },
           signal,
         }),
-      onResult: (res) =>
-        res.ok
-          ? {
-              title: `Probe passed — ${m.model}`,
-              description: `TTFT ${Math.round(res.ttft_ms)} ms · Latency ${formatProbeLatency(res.latency_ms)} · OK`,
-            }
-          : {
-              kind: "error",
-              title: `Probe failed — ${m.model}`,
-              description: `${probeReason(res)}. Check the base URL and retry.`,
-            },
+      onResult: (res) => singleProbeOutcome(res, "Check the base URL and retry."),
       errorTitle: `Probe failed — ${m.model}`,
       errorDescription: (reason) => `${reason}. Check the base URL and retry.`,
     })

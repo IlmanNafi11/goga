@@ -2,8 +2,8 @@ import * as React from "react"
 import { GripVertical, Play, Plus, Trash2, X } from "lucide-react"
 import { api, ApiError } from "@/lib/api"
 import type { ModelsPage, ProviderView, ProbeResult, RoutingRuleView } from "@/lib/types"
-import { formatProbeLatency, hostOf } from "@/lib/format"
-import { probeReason, useProbe } from "@/lib/probe"
+import { hostOf } from "@/lib/format"
+import { singleProbeOutcome, useProbe } from "@/lib/probe"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -254,17 +254,7 @@ export function RoutingRuleDialog({
           body: { model: hop.model },
           signal,
         }),
-      onResult: (res) =>
-        res.ok
-          ? {
-              title: `Probe passed — ${hop.model}`,
-              description: `TTFT ${Math.round(res.ttft_ms)} ms · Latency ${formatProbeLatency(res.latency_ms)} · OK`,
-            }
-          : {
-              kind: "error",
-              title: `Probe failed — ${hop.model}`,
-              description: `${probeReason(res)}. Check the provider and model.`,
-            },
+      onResult: (res) => singleProbeOutcome(res, "Check the provider and model."),
       errorTitle: `Probe failed — ${hop.model}`,
       errorDescription: (reason) => `${reason}. Check the provider and model.`,
     })

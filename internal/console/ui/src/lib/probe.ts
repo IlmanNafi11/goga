@@ -4,7 +4,7 @@
 import * as React from "react"
 import { toast } from "sonner"
 import { ApiError, isAbort } from "@/lib/api"
-import type { RuleProbeResult } from "@/lib/types"
+import type { ProbeResult, RuleProbeResult } from "@/lib/types"
 import { formatProbeLatency } from "@/lib/format"
 
 /** Shape shared by a provider probe result and one hop of a rule probe. */
@@ -83,6 +83,25 @@ export interface ProbeOutcome {
   title: string
   description: string
   duration?: number
+}
+
+/**
+ * Builds the toast outcome for a single-target probe (Providers model row and
+ * Routing rules hop row). The only per-screen difference is the remediation
+ * hint appended to a failure, passed as `hint`.
+ */
+export function singleProbeOutcome(res: ProbeResult, hint: string): ProbeOutcome {
+  if (res.ok) {
+    return {
+      title: `Probe passed — ${res.model}`,
+      description: `TTFT ${Math.round(res.ttft_ms)} ms · Latency ${formatProbeLatency(res.latency_ms)} · OK`,
+    }
+  }
+  return {
+    kind: "error",
+    title: `Probe failed — ${res.model}`,
+    description: `${probeReason(res)}. ${hint}`,
+  }
 }
 
 export interface ProbeRunOptions<T> {
