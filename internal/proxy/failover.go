@@ -30,6 +30,7 @@ type failover struct {
 	liveScratch   map[int64]bool
 	idsScratch    []int64
 	weightScratch []int
+	outScratch    []registry.Connection
 }
 
 func newFailover(cooldown time.Duration) *failover {
@@ -37,7 +38,8 @@ func newFailover(cooldown time.Duration) *failover {
 		cooldown = defaultCooldown
 	}
 	return &failover{weights: make(map[int64]int), cooldown: make(map[int64]time.Time), cooldownT: cooldown, now: time.Now,
-		liveScratch: make(map[int64]bool, 64), idsScratch: make([]int64, 0, 64), weightScratch: make([]int, 0, 64)}
+		liveScratch: make(map[int64]bool, 64), idsScratch: make([]int64, 0, 64), weightScratch: make([]int, 0, 64),
+		outScratch: make([]registry.Connection, 0, 64)}
 }
 
 // order returns the candidate connections for one request: the first candidate
@@ -48,9 +50,21 @@ func newFailover(cooldown time.Duration) *failover {
 // skipped before weight is accumulated, so a dead connection cannot earn a
 // turn while it is out of rotation.
 func (f *failover) order(conns []registry.Connection, live []registry.Connection) []registry.Connection {
+	var out []registry.Connection
+	f.orderEach(conns, live, func(c registry.Connection) {
+		out = append(out, c)
+	})
+	return out
+}
+
+// orderEach is order with a callback instead of a returned slice: the two
+// production call sites only build candidates from the result, so this
+// removes the per-request slice allocation (plan v13 E8). fn runs while the
+// lock is held and must not call back into f.
+func (f *failover) orderEach(conns []registry.Connection, live []registry.Connection, fn func(registry.Connection)) {
 	n := len(conns)
 	if n == 0 {
-		return nil
+		return
 	}
 
 	f.mu.Lock()
@@ -80,9 +94,14 @@ func (f *failover) order(conns []registry.Connection, live []registry.Connection
 		// order and preserve rotation.
 		first = 0
 	}
-	// Build the result under the lock, from both ends of one slice: cooled
-	// connections go to the tail in input order, hot ones to the head.
-	out := make([]registry.Connection, n)
+	// Cooled connections go to the tail in input order, hot ones to the head,
+	// filling a reused buffer so a request allocates nothing (plan v13 E8).
+	out := f.outScratch[:0]
+	if cap(out) < n {
+		out = make([]registry.Connection, n)
+	} else {
+		out = out[:n]
+	}
 	head, tail := 0, n
 	for i := range n {
 		c := conns[(first+i)%n]
@@ -94,8 +113,11 @@ func (f *failover) order(conns []registry.Connection, live []registry.Connection
 			head++
 		}
 	}
+	f.outScratch = out
+	for _, c := range out {
+		fn(c)
+	}
 	f.mu.Unlock()
-	return out
 }
 
 // fail records a failed attempt; the connection leaves rotation for cooldown.
