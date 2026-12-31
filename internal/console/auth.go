@@ -77,6 +77,10 @@ type GoogleConfig struct {
 type GoogleAuth struct {
 	cfg  GoogleConfig
 	keys *jwksCache
+	// secure marks cookies Secure when the public deployment is HTTPS
+	// (GOGA_PUBLIC_URL or GOOGLE_REDIRECT_URI starts with https://).
+	// Local http:// development keeps Secure=false so cookies still work.
+	secure bool
 }
 
 // NewGoogleAuth builds the Google auth flow.
@@ -91,9 +95,15 @@ func NewGoogleAuth(cfg GoogleConfig) *GoogleAuth {
 		cfg.JWKSURL = GoogleJWKSURL
 	}
 	return &GoogleAuth{
-		cfg:  cfg,
-		keys: &jwksCache{url: cfg.JWKSURL, client: &http.Client{Timeout: 5 * time.Second}},
+		cfg:    cfg,
+		keys:   &jwksCache{url: cfg.JWKSURL, client: &http.Client{Timeout: 5 * time.Second}},
+		secure: isHTTPS(cfg.RedirectURI),
 	}
+}
+
+// isHTTPS reports whether a configured public URL uses the https scheme.
+func isHTTPS(rawURL string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawURL)), "https://")
 }
 
 // Enabled reports whether the Google client is configured.
@@ -202,6 +212,7 @@ func (g *GoogleAuth) Start(c fiber.Ctx) error {
 		Value:    g.encodeState(st),
 		Path:     "/",
 		HTTPOnly: true,
+		Secure:   g.secure,
 		SameSite: "Lax", // the redirect back from Google is a cross-site top-level GET
 		MaxAge:   int(oauthStateTTL.Seconds()),
 	})
@@ -230,7 +241,7 @@ func (g *GoogleAuth) Callback(c fiber.Ctx) error {
 	rawState := c.Cookies(oauthStateCookieName)
 	c.Cookie(&fiber.Cookie{
 		Name: oauthStateCookieName, Value: "", Path: "/",
-		HTTPOnly: true, SameSite: "Lax", MaxAge: -1,
+		HTTPOnly: true, Secure: g.secure, SameSite: "Lax", MaxAge: -1,
 	})
 
 	if errCode := c.Query("error"); errCode != "" {
@@ -287,7 +298,7 @@ func (g *GoogleAuth) Callback(c fiber.Ctx) error {
 			return failCode(c, 403, openaiapi.CodeForbiddenAdmin, "google_sub sudah terikat ke admin lain")
 		}
 	}
-	Issue(c, g.cfg.Secret, a)
+	g.Issue(c, a)
 	return c.Redirect().Status(fiber.StatusFound).To(st.ReturnTo)
 }
 
@@ -448,18 +459,20 @@ const SessionCookieName = "goga_session"
 // SessionTTL is how long a full session lives.
 const SessionTTL = 12 * time.Hour
 
-// Issue writes the session cookie for the admin.
-func Issue(c fiber.Ctx, secret []byte, a access.Admin) {
-	token := encodeSession(secret, sessionClaims{ID: a.ID, Exp: time.Now().Add(SessionTTL).Unix()})
+// Issue writes the session cookie for the admin. Secure follows the
+// configured public scheme (E9): HTTPS deployments only, local http:// stays
+// usable in development.
+func (g *GoogleAuth) Issue(c fiber.Ctx, a access.Admin) {
+	token := encodeSession(g.cfg.Secret, sessionClaims{ID: a.ID, Exp: time.Now().Add(SessionTTL).Unix()})
 	c.Cookie(&fiber.Cookie{
 		Name: SessionCookieName, Value: token, Path: "/",
-		HTTPOnly: true, SameSite: "Strict", MaxAge: int(SessionTTL.Seconds()),
+		HTTPOnly: true, Secure: g.secure, SameSite: "Strict", MaxAge: int(SessionTTL.Seconds()),
 	})
 }
 
 // Clear drops the session cookie.
-func Clear(c fiber.Ctx) {
-	c.Cookie(&fiber.Cookie{Name: SessionCookieName, Value: "", Path: "/", HTTPOnly: true, SameSite: "Strict", MaxAge: -1})
+func (g *GoogleAuth) Clear(c fiber.Ctx) {
+	c.Cookie(&fiber.Cookie{Name: SessionCookieName, Value: "", Path: "/", HTTPOnly: true, Secure: g.secure, SameSite: "Strict", MaxAge: -1})
 }
 
 // Authenticate verifies the cookie and loads the admin row.

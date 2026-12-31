@@ -628,3 +628,81 @@ func TestOAuthStateExpired(t *testing.T) {
 		t.Fatalf("safeReturnPath(local) = %q", got)
 	}
 }
+
+
+
+
+// E9: when the configured redirect URI is HTTPS, the OAuth state and session
+// cookies must be Secure; a local http:// setup must stay non-Secure.
+func TestCookiesSecureFromHTTPSConfig(t *testing.T) {
+	run := func(t *testing.T, redirect string) (state, session *http.Cookie) {
+		t.Helper()
+		e := newEnv(t)
+		fg := newFakeGoogle(t)
+		if err := e.db.SeedAdmin(context.Background(), "admin@example.com"); err != nil {
+			t.Fatal(err)
+		}
+		k, err := Mount(Deps{
+			Access: e.access, Registry: e.reg, UsageLog: e.logs, Secret: make([]byte, 32),
+			Google: GoogleConfig{
+				ClientID: "test-client-id", ClientSecret: "test-client-secret",
+				RedirectURI:  redirect,
+				AuthorizeURL: fg.authorizeURL(), TokenURL: fg.tokenURL(), JWKSURL: fg.jwksURL(),
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		app := fiber.New()
+		app.All("/admin/api/*", k.Handler())
+		e.app = app
+
+		q, stateRaw := startOAuth(t, e)
+		// startOAuth closes its response; read the state cookie flags from a
+		// second start request.
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/auth/google", nil)
+		resp, err := e.app.Test(req, fiber.TestConfig{Timeout: 5 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		for _, c := range resp.Cookies() {
+			if c.Name == oauthStateCookieName {
+				state = c
+			}
+		}
+		fg.setIDToken(func(string) (string, int) {
+			return fg.signer.token(t, map[string]any{
+				"iss": "https://accounts.google.com", "aud": "test-client-id",
+				"sub": "google-sub-alice", "email": "admin@example.com", "email_verified": true,
+				"nonce": q.Get("nonce"), "exp": time.Now().Add(time.Hour).Unix(), "iat": time.Now().Unix(),
+			}), 0
+		})
+		cbResp, _, _ := e.doGoogleCallback(url.Values{"code": {"c"}, "state": {q.Get("state")}}, stateRaw)
+		for _, c := range cbResp.Cookies() {
+			if c.Name == SessionCookieName && c.Value != "" {
+				session = c
+			}
+		}
+		return state, session
+	}
+
+	t.Run("https", func(t *testing.T) {
+		state, session := run(t, "https://goga.example.com/admin/api/auth/callback")
+		if state == nil || !state.Secure {
+			t.Fatalf("state cookie Secure = %v, want true", state != nil && state.Secure)
+		}
+		if session == nil || !session.Secure {
+			t.Fatalf("session cookie Secure = %v, want true", session != nil && session.Secure)
+		}
+	})
+	t.Run("http", func(t *testing.T) {
+		state, session := run(t, "http://localhost:8080/admin/api/auth/callback")
+		if state == nil || state.Secure {
+			t.Fatalf("state cookie Secure = %v, want false", state != nil && state.Secure)
+		}
+		if session == nil || session.Secure {
+			t.Fatalf("session cookie Secure = %v, want false", session != nil && session.Secure)
+		}
+	})
+}

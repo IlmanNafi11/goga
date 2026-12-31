@@ -84,7 +84,7 @@ func (k *Console) Handler() fiber.Handler {
 			return k.google.Callback(c)
 		}
 		if path == "/auth/logout" && c.Method() == fiber.MethodPost {
-			Clear(c)
+			k.google.Clear(c)
 			return c.SendStatus(204)
 		}
 		admin, err := k.deps.Session.Authenticate(c)
