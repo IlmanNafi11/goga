@@ -540,6 +540,9 @@ func (s *Store) SummaryWindowWithP95(ctx context.Context, from, to time.Time, wi
 	if err != nil {
 		return Summary{}, err
 	}
+	if where == "" {
+		where = "1=1"
+	}
 	var out Summary
 	var avg *float64
 	err = s.db.QueryRowContext(ctx, `

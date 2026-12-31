@@ -486,3 +486,31 @@ func TestSummaryWindowP95SplitAndCount(t *testing.T) {
 	}
 }
 
+// E1: a zero window (both bounds zero) is open-ended, so SummaryWindow must
+// aggregate the whole table instead of building an invalid WHERE clause.
+func TestSummaryWindowZeroWindow(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	for i, id := range []string{"req_Z1", "req_Z2"} {
+		e := s.event(id, 200, "")
+		e.StartedAt = time.Now().UTC().Add(-time.Duration(i) * time.Minute)
+		e.LatencyMS = 100 * (i + 1)
+		if err := s.Submit(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Flush()
+
+	ctx := context.Background()
+	sum, err := s.SummaryWindow(ctx, time.Time{}, time.Time{})
+	if err != nil {
+		t.Fatalf("zero window summary: %v", err)
+	}
+	if sum.TotalRequests != 2 || sum.SuccessRequests != 2 {
+		t.Fatalf("zero window summary = %+v, want 2/2", sum)
+	}
+	if sum.P95LatencyMS != 200 {
+		t.Fatalf("zero window p95 = %d, want 200", sum.P95LatencyMS)
+	}
+}
+
