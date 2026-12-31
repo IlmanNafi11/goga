@@ -1,7 +1,6 @@
 import * as React from "react"
 import { Link } from "react-router-dom"
 import { Activity, ArrowRight, CheckCircle2, Gauge, RefreshCw, Zap } from "lucide-react"
-import { toast } from "sonner"
 import { api } from "@/lib/api"
 import {
   formatClock,
@@ -24,6 +23,7 @@ import { EmptyState } from "@/components/ui/empty-state"
 import { GridTableHeader, TableCard } from "@/components/ui/table"
 import type { DashboardMetrics, LogRow, LogsSummary } from "@/lib/types"
 import { rowTokens, type LogsPage } from "@/lib/logs"
+import { useCursorList } from "@/hooks/useCursorList"
 import { PAGE_SIZE } from "@/lib/constants"
 
 const TABLE_GRID =
@@ -179,17 +179,7 @@ export function Dashboard() {
   const [metricsLoading, setMetricsLoading] = React.useState(true)
   const [metricsError, setMetricsError] = React.useState(false)
 
-  const [rows, setRows] = React.useState<LogRow[]>([])
-  const [tableLoading, setTableLoading] = React.useState(true)
-  const [tableError, setTableError] = React.useState(false)
-  const [page, setPage] = React.useState(1)
-  const [pageSize, setPageSize] = React.useState(PAGE_SIZE)
-  const [pageLoading, setPageLoading] = React.useState(false)
   const [total, setTotal] = React.useState<number | null>(null)
-  const [hasNext, setHasNext] = React.useState(false)
-  // cursors[n] = cursor that opens page n+1 (cursors[0] = null).
-  const cursors = React.useRef<(string | null)[]>([null])
-  const [refreshing, setRefreshing] = React.useState(false)
   const [updatedAt, setUpdatedAt] = React.useState<Date | null>(null)
 
   const loadMetrics = React.useCallback(async () => {
@@ -216,7 +206,7 @@ export function Dashboard() {
   }, [])
 
   const fetchLogsPage = React.useCallback(
-    async (cursor: string | null, size: number): Promise<LogsPage> => {
+    async (cursor: string | null, size: number): Promise<LogsPage | null> => {
       const qs = new URLSearchParams({ limit: String(size) })
       if (cursor) qs.set("cursor", cursor)
       return api<LogsPage>(`/logs?${qs.toString()}`)
@@ -224,38 +214,20 @@ export function Dashboard() {
     [],
   )
 
-  const loadFirstPage = React.useCallback(
-    async (size: number) => {
-      setTableLoading(true)
-      setTableError(false)
-      try {
-        const out = await fetchLogsPage(null, size)
-        cursors.current = [null, out.next_cursor]
-        setRows(out.rows ?? [])
-        setHasNext(Boolean(out.next_cursor))
-        setPage(1)
-        return true
-      } catch {
-        setTableError(true)
-        return false
-      } finally {
-        setTableLoading(false)
-      }
-    },
-    [fetchLogsPage],
-  )
+  const { rows, page, pageSize, hasNext, loading: tableLoading, error: tableError, pageLoading, refreshing, loadFirst, goToPage, runRefresh, setPageSize } =
+    useCursorList<LogRow>(fetchLogsPage, PAGE_SIZE)
 
   const loadAll = React.useCallback(
     async (size: number) => {
       const [metricsOk, tableOk] = await Promise.all([
         loadMetrics(),
-        loadFirstPage(size),
+        loadFirst(size),
         loadTotal(),
       ])
       if (metricsOk && tableOk) setUpdatedAt(new Date())
       return metricsOk && tableOk
     },
-    [loadMetrics, loadFirstPage, loadTotal],
+    [loadMetrics, loadFirst, loadTotal],
   )
 
   React.useEffect(() => {
@@ -263,37 +235,7 @@ export function Dashboard() {
   }, [loadAll, pageSize])
 
   // Refresh success is silent (values update in place); failure shows one toast.
-  const onRefresh = async () => {
-    if (refreshing) return
-    setRefreshing(true)
-    try {
-      const ok = await loadAll(pageSize)
-      if (!ok) toast.error("Could not refresh. Check the connection and retry.", { duration: 8000 })
-    } finally {
-      setRefreshing(false)
-    }
-  }
-
-  const goToPage = async (next: number) => {
-    if (next < 1) return
-    setPageLoading(true)
-    try {
-      const out = await fetchLogsPage(cursors.current[next - 1] ?? null, pageSize)
-      cursors.current.length = next + 1
-      cursors.current[next] = out.next_cursor
-      setRows(out.rows ?? [])
-      setHasNext(Boolean(out.next_cursor))
-      setPage(next)
-    } catch {
-      toast.error("Could not refresh. Check the connection and retry.", { duration: 8000 })
-    } finally {
-      setPageLoading(false)
-    }
-  }
-
-  const changePageSize = (size: number) => {
-    setPageSize(size)
-  }
+  const onRefresh = () => void runRefresh(() => loadAll(pageSize))
 
   const caption = updatedAt
     ? `Last 24 hours · updated ${formatClock(updatedAt)}`
@@ -460,7 +402,7 @@ export function Dashboard() {
                 hasNext={hasNext}
                 loading={pageLoading}
                 onPageChange={(p) => void goToPage(p)}
-                onPageSizeChange={changePageSize}
+                onPageSizeChange={setPageSize}
               />
             </div>
           </>

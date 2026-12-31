@@ -1,7 +1,6 @@
 import * as React from "react"
 import { useSearchParams } from "react-router-dom"
 import { Calendar, RefreshCw, X } from "lucide-react"
-import { toast } from "sonner"
 import { api } from "@/lib/api"
 import {
   formatLatency,
@@ -13,6 +12,7 @@ import {
 } from "@/lib/format"
 import type { LogRow, LogsSummary } from "@/lib/types"
 import { rowTokens, type LogsPage } from "@/lib/logs"
+import { useCursorList } from "@/hooks/useCursorList"
 import { PAGE_SIZE } from "@/lib/constants"
 import { cn } from "@/lib/utils"
 import { PageContainer } from "@/components/layout/page-container"
@@ -97,17 +97,8 @@ export function Logs() {
   const customIncomplete =
     rangeParam === "custom" && (!DATE_RE.test(fromParam) || !DATE_RE.test(toParam) || fromParam > toParam)
 
-  const [rows, setRows] = React.useState<LogRow[]>([])
   const [total, setTotal] = React.useState<number | null>(null)
-  const [loading, setLoading] = React.useState(true)
-  const [error, setError] = React.useState(false)
-  const [page, setPage] = React.useState(1)
-  const [pageSize, setPageSize] = React.useState(PAGE_SIZE)
-  const [hasNext, setHasNext] = React.useState(false)
-  const [pageLoading, setPageLoading] = React.useState(false)
   const [detail, setDetail] = React.useState<LogRow | null>(null)
-  const [refreshing, setRefreshing] = React.useState(false)
-  const cursors = React.useRef<(string | null)[]>([null])
 
   const setFilter = (key: "status" | "range", value: string) => {
     const next = new URLSearchParams(params)
@@ -193,75 +184,28 @@ export function Logs() {
     [buildQuery],
   )
 
-  const loadFirst = React.useCallback(async () => {
-    setLoading(true)
-    setError(false)
-    try {
-      const out = await fetchPage(null, pageSize)
-      if (!out) {
-        cursors.current = [null]
-        setRows([])
-        setHasNext(false)
-        setPage(1)
-        setTotal(null)
-        return
-      }
-      cursors.current = [null, out.next_cursor]
-      setRows(out.rows ?? [])
-      setHasNext(Boolean(out.next_cursor))
-      setPage(1)
-      await loadSummary()
-    } catch {
-      setError(true)
-    } finally {
-      setLoading(false)
-    }
-  }, [fetchPage, loadSummary, pageSize])
+  const { rows, page, pageSize, hasNext, loading, error, pageLoading, refreshing, loadFirst, goToPage, fetchCurrent, applyCurrent, runRefresh, setPageSize } =
+    useCursorList<LogRow>(fetchPage, PAGE_SIZE)
+
+  const reloadFirst = React.useCallback(async () => {
+    const ok = await loadFirst(pageSize)
+    if (!ok) setTotal(null)
+    else await loadSummary()
+  }, [loadFirst, loadSummary, pageSize])
 
   React.useEffect(() => {
-    // Any filter change (which re-runs loadFirst) closes an open detail sheet:
+    // Any filter change (which re-runs reloadFirst) closes an open detail sheet:
     // its row may no longer be in the result set.
     setDetail(null)
-    void loadFirst()
-  }, [loadFirst])
+    void reloadFirst()
+  }, [reloadFirst])
 
-  const goToPage = async (next: number) => {
-    if (next < 1) return
-    setPageLoading(true)
-    try {
-      const out = await fetchPage(cursors.current[next - 1] ?? null, pageSize)
-      if (!out) return
-      cursors.current.length = next + 1
-      cursors.current[next] = out.next_cursor
-      setRows(out.rows ?? [])
-      setHasNext(Boolean(out.next_cursor))
-      setPage(next)
-    } catch {
-      toast.error("Could not refresh. Check the connection and retry.", { duration: 8000 })
-    } finally {
-      setPageLoading(false)
-    }
-  }
-
-  const onRefresh = async () => {
-    if (refreshing) return
-    setRefreshing(true)
-    try {
-      const [out] = await Promise.all([
-        fetchPage(cursors.current[page - 1] ?? null, pageSize),
-        loadSummary(),
-      ])
-      if (out) {
-        setRows(out.rows ?? [])
-        setHasNext(Boolean(out.next_cursor))
-        cursors.current[page] = out.next_cursor
-      }
-    } catch {
-      toast.error("Could not refresh. Check the connection and retry.", { duration: 8000 })
-    } finally {
-      setRefreshing(false)
-    }
-  }
+  const onRefresh = () =>
+    void runRefresh(async () => {
+      const [out] = await Promise.all([fetchCurrent(pageSize), loadSummary()])
+      applyCurrent(out)
+      return true
+    })
 
   const filtersDirty =
     statusParam !== "all" ||
@@ -429,7 +373,7 @@ export function Logs() {
           center
           titleClassName="font-normal text-[var(--color-muted-foreground)]"
           retryIcon={<RefreshCw className="size-4" aria-hidden="true" />}
-          onRetry={() => void loadFirst()}
+          onRetry={() => void reloadFirst()}
         />
       ) : rows.length === 0 ? (
         customIncomplete ? (
@@ -598,10 +542,7 @@ export function Logs() {
             hasNext={hasNext}
             loading={pageLoading}
             onPageChange={(p) => void goToPage(p)}
-            onPageSizeChange={(s) => {
-              setPageSize(s)
-              cursors.current = [null]
-            }}
+            onPageSizeChange={setPageSize}
           />
         </TableCard>
       )}
