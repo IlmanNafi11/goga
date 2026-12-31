@@ -250,4 +250,5 @@ Checklist dari `plan.md §Routing v13`. Unit maju hanya bila proof command exit 
 - [x] G3 — Satu generic snapshot cache di Registry (M, none)
 - [x] G4 — Hook `useCursorList` menggantikan pagination duplikat Dashboard/Logs (M, none)
 - [x] **CP-V14-1** — `make verify && ./scripts/verify.sh && go test -race ./...` (setelah G1–G4, G13)
+- [x] G5 — Cache `ValidateAPIKey` (hash → Principal, TTL 30 s) (S, none)
 - [x] G13 — `candidates` rule path: hapus alokasi per hop + filter tanpa subset (S, G1)

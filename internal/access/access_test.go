@@ -96,6 +96,52 @@ func TestValidateAPIKeyAcceptsActiveKey(t *testing.T) {
 	}
 }
 
+// A validated key is cached by hash: the second call does not touch the DB
+// (plan v14 G5, assumption P2). The cache is invalidated by every key write.
+func TestValidateAPIKeyCached(t *testing.T) {
+	s := newStore(t)
+	u := mustUser(t, s)
+	ctx := context.Background()
+	issued, err := s.IssueAPIKey(ctx, u.ID, future())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.ValidateAPIKey(ctx, issued.APIKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A closed DB proves the second call is served from memory.
+	s.db.Close()
+	second, err := s.ValidateAPIKey(ctx, issued.APIKey)
+	if err != nil {
+		t.Fatalf("cached ValidateAPIKey failed: %v", err)
+	}
+	if second != first {
+		t.Fatalf("cached principal = %+v, want %+v", second, first)
+	}
+}
+
+// Revoking a key drops it from the cache, so the next validation sees the
+// revocation at once (plan v14 G5, P2: writes invalidate explicitly).
+func TestValidateAPIKeyCacheInvalidatedOnRevoke(t *testing.T) {
+	s := newStore(t)
+	u := mustUser(t, s)
+	ctx := context.Background()
+	issued, err := s.IssueAPIKey(ctx, u.ID, future())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ValidateAPIKey(ctx, issued.APIKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RevokeAPIKey(ctx, issued.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ValidateAPIKey(ctx, issued.APIKey); !errors.Is(err, ErrKeyRevoked) {
+		t.Fatalf("revoked key after cache: %v, want ErrKeyRevoked", err)
+	}
+}
+
 func TestValidateAPIKeyErrors(t *testing.T) {
 	s := newStore(t)
 	u := mustUser(t, s)

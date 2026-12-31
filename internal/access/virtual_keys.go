@@ -227,6 +227,7 @@ func (s *Store) CreateVirtualKey(ctx context.Context, in VirtualKeyInput) (Issue
 		return IssuedVirtualKey{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	s.InvalidatePolicies()
+	s.InvalidateKeyCache()
 
 	view, err := s.GetVirtualKey(ctx, id)
 	if err != nil {
@@ -411,6 +412,7 @@ func (s *Store) UpdateVirtualKey(ctx context.Context, id int64, in VirtualKeyInp
 		return VirtualKeyView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	s.InvalidatePolicies()
+	s.InvalidateKeyCache()
 	return s.GetVirtualKey(ctx, id)
 }
 
@@ -420,6 +422,7 @@ func (s *Store) RevokeVirtualKey(ctx context.Context, id int64) error {
 		return err
 	}
 	s.InvalidatePolicies()
+	s.InvalidateKeyCache()
 	return nil
 }
 
