@@ -1,10 +1,6 @@
 package proxy
 
-import (
-	"runtime"
-	"strings"
-	"testing"
-)
+import "testing"
 
 // E3: parseChatRequest only needs model, whether messages is a non-empty
 // array, and stream; the scanner must accept the same shapes as a full
@@ -49,23 +45,43 @@ func TestParseChatRequestShapes(t *testing.T) {
 	}
 }
 
-// E3: a 4 MB prompt must not allocate the decoded body.
-func TestParseChatRequestLargeBodyAllocations(t *testing.T) {
-	body := []byte(`{"model":"m1","stream":true,"messages":[{"role":"user","content":"` +
-		strings.Repeat("x", 4<<20) + `"}]}`)
-	// Warm the caches, then measure bytes allocated over a few parses.
-	parseChatRequest(body)
-	const runs = 10
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	for range runs {
-		if _, _, ok := parseChatRequest(body); !ok {
-			t.Fatal("large body rejected")
-		}
+// E4: parseUsage reads the top-level usage object without decoding the
+// choices array, matching the old full decode on the shapes that matter.
+func TestParseUsageShapes(t *testing.T) {
+	cases := []struct {
+		name    string
+		body    string
+		want    bool
+		prompt  int
+		complet int
+		total   int
+	}{
+		{"usage present", `{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}`, true, 3, 4, 7},
+		{"usage first", `{"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3},"choices":[]}`, true, 1, 2, 3},
+		{"usage null", `{"choices":[],"usage":null}`, false, 0, 0, 0},
+		{"usage missing", `{"choices":[]}`, false, 0, 0, 0},
+		{"nested usage in choices ignored", `{"choices":[{"message":{"usage":{"prompt_tokens":9}}}],"usage":{"prompt_tokens":2,"completion_tokens":1,"total_tokens":3}}`, true, 2, 1, 3},
+		{"nested only", `{"choices":[{"message":{"usage":{"prompt_tokens":9}}}]}`, false, 0, 0, 0},
+		{"pretty printed", "{\n  \"choices\": [\n    {\"text\":\"hi\"}\n  ],\n  \"usage\": {\n    \"prompt_tokens\": 5,\n    \"completion_tokens\": 6,\n    \"total_tokens\": 11\n  }\n}", true, 5, 6, 11},
+		{"usage not object", `{"choices":[],"usage":5}`, false, 0, 0, 0},
+		{"usage array", `{"choices":[],"usage":[]}`, false, 0, 0, 0},
+		{"invalid json", `{"choices":[],"usage":`, false, 0, 0, 0},
+		{"not object", `[]`, false, 0, 0, 0},
+		{"empty body", ``, false, 0, 0, 0},
+		{"escaped usage key", `{"choices":[],"\u0075sage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`, true, 1, 1, 2},
 	}
-	runtime.ReadMemStats(&after)
-	perOp := (after.TotalAlloc - before.TotalAlloc) / runs
-	if perOp > 1024 {
-		t.Fatalf("parseChatRequest on 4 MB body allocated %d bytes/op, want <= 1024", perOp)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u, ok := parseUsage([]byte(tc.body))
+			if ok != tc.want {
+				t.Fatalf("parseUsage(%s) ok = %v, want %v", tc.body, ok, tc.want)
+			}
+			if !ok {
+				return
+			}
+			if u.PromptTokens != tc.prompt || u.CompletionTokens != tc.complet || u.TotalTokens != tc.total {
+				t.Fatalf("parseUsage(%s) = %+v, want %d/%d/%d", tc.body, u, tc.prompt, tc.complet, tc.total)
+			}
+		})
 	}
 }

@@ -812,15 +812,79 @@ func codeForStatus(status int) string {
 	}
 }
 
-// parseUsage extracts token usage when the provider reported it.
+// parseUsage extracts token usage when the provider reported it. Only the
+// top-level "usage" object is decoded; a 4 MB choices array is skipped by
+// scanning, not unmarshalled (plan v13 E4).
 func parseUsage(body []byte) (openaiapi.Usage, bool) {
-	var v struct {
-		Usage *openaiapi.Usage `json:"usage"`
-	}
-	if err := json.Unmarshal(body, &v); err != nil || v.Usage == nil {
+	raw, ok := topLevelValue(body, "usage")
+	if !ok || len(raw) == 0 || raw[0] != '{' {
 		return openaiapi.Usage{}, false
 	}
-	return *v.Usage, true
+	var u openaiapi.Usage
+	if err := json.Unmarshal(raw, &u); err != nil {
+		return openaiapi.Usage{}, false
+	}
+	return u, true
+}
+
+// topLevelValue returns the raw JSON value of a top-level key in a JSON
+// object. The whole object is scanned for well-formedness; a malformed body
+// or a non-object returns ok=false.
+func topLevelValue(body []byte, key string) ([]byte, bool) {
+	i := skipJSONSpace(body, 0)
+	if i >= len(body) || body[i] != '{' {
+		return nil, false
+	}
+	i++
+	var found []byte
+	for {
+		i = skipJSONSpace(body, i)
+		if i >= len(body) {
+			return nil, false
+		}
+		if body[i] == '}' {
+			if found == nil {
+				return nil, false
+			}
+			return found, true
+		}
+		keyStart := i
+		keyEnd, ok := skipJSONString(body, i)
+		if !ok {
+			return nil, false
+		}
+		i = skipJSONSpace(body, keyEnd)
+		if i >= len(body) || body[i] != ':' {
+			return nil, false
+		}
+		i = skipJSONSpace(body, i+1)
+		valStart := i
+		valEnd, ok := skipJSONValue(body, i)
+		if !ok {
+			return nil, false
+		}
+		if isStringKey(body[keyStart:keyEnd], key) {
+			found = body[valStart:valEnd]
+		}
+		i = skipJSONSpace(body, valEnd)
+		if i >= len(body) {
+			return nil, false
+		}
+		switch body[i] {
+		case ',':
+			i = skipJSONSpace(body, i+1)
+			if i >= len(body) || body[i] == '}' {
+				return nil, false // trailing comma
+			}
+		case '}':
+			if found == nil {
+				return nil, false
+			}
+			return found, true
+		default:
+			return nil, false
+		}
+	}
 }
 
 // submitLog writes exactly one row per request, after auth, outside the
