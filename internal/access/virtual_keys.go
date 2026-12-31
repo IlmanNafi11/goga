@@ -450,20 +450,33 @@ func (s *Store) VirtualKeyPolicy(ctx context.Context, apiKeyID int64) (VirtualKe
 	}
 
 	s.polMu.Lock()
-	if s.polGen == gen {
-		if s.policies == nil {
-			s.policies = make(map[int64]VirtualKeyPolicy)
-		}
-		for len(s.policyOrder) >= policyCacheMax {
-			oldest := s.policyOrder[0]
-			s.policyOrder = s.policyOrder[1:]
-			delete(s.policies, oldest)
-		}
-		s.policies[apiKeyID] = loaded
-		s.policyOrder = append(s.policyOrder, apiKeyID)
-	}
+	s.putPolicyLocked(gen, apiKeyID, loaded)
 	s.polMu.Unlock()
 	return clonePolicy(loaded), nil
+}
+
+// putPolicyLocked inserts a freshly loaded policy when the cache generation
+// has not changed. Caller holds s.polMu.
+func (s *Store) putPolicyLocked(gen uint64, apiKeyID int64, loaded VirtualKeyPolicy) {
+	if s.polGen != gen {
+		return
+	}
+	if s.policies == nil {
+		s.policies = make(map[int64]VirtualKeyPolicy)
+	}
+	// A concurrent miss on the same key may already have inserted it; keep
+	// one LRU entry per id so one eviction never wipes the cache.
+	if _, ok := s.policies[apiKeyID]; ok {
+		s.touchPolicyLocked(apiKeyID)
+		return
+	}
+	for len(s.policies) >= policyCacheMax && len(s.policyOrder) > 0 {
+		oldest := s.policyOrder[0]
+		s.policyOrder = s.policyOrder[1:]
+		delete(s.policies, oldest)
+	}
+	s.policies[apiKeyID] = loaded
+	s.policyOrder = append(s.policyOrder, apiKeyID)
 }
 
 // touchPolicyLocked moves id to the most-recent end of the LRU order. Caller

@@ -779,6 +779,39 @@ func TestVirtualKeyPolicyCacheBounded(t *testing.T) {
 	}
 }
 
+// E2: two concurrent misses on the same key both insert; the second insert
+// must not duplicate the LRU id, which would make one eviction wipe the cache.
+func TestVirtualKeyPolicyCacheOrderStaysUnique(t *testing.T) {
+	s := newStore(t)
+	s.polMu.Lock()
+	for i := range policyCacheMax {
+		id := int64(i + 1)
+		s.putPolicyLocked(0, id, VirtualKeyPolicy{Name: "k" + strconv.Itoa(i)})
+	}
+	gen := s.polGen
+	// Two goroutines that both missed and both load the same key.
+	s.putPolicyLocked(gen, 1, VirtualKeyPolicy{Name: "dup"})
+	s.putPolicyLocked(gen, 1, VirtualKeyPolicy{Name: "dup"})
+	n := len(s.policies)
+	orderLen := len(s.policyOrder)
+	dupInOrder := 0
+	for _, id := range s.policyOrder {
+		if id == 1 {
+			dupInOrder++
+		}
+	}
+	s.polMu.Unlock()
+	if dupInOrder != 1 {
+		t.Fatalf("key 1 appears %d times in policyOrder, want 1", dupInOrder)
+	}
+	if n < policyCacheMax-1 {
+		t.Fatalf("cache shrank to %d entries, want >= %d", n, policyCacheMax-1)
+	}
+	if orderLen != n {
+		t.Fatalf("policyOrder has %d entries for %d cached keys", orderLen, n)
+	}
+}
+
 // ListUsers returns exactly the rows GetUser returns, one per user, in id order.
 func TestListUsersMatchesGetUser(t *testing.T) {
 	s := newStore(t)
