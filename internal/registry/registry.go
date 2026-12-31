@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
@@ -146,6 +147,7 @@ func (s *Store) reloadOnce() {
 	defer s.mu.Unlock()
 	if err != nil {
 		// Keep the last valid snapshot.
+		slog.Warn("registry: snapshot reload failed, keeping last snapshot", "err", err)
 		s.dirty = false // do not retry on every request; next Invalidate retries
 		return
 	}

@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -774,6 +775,10 @@ func (p *Proxy) forwardNonStream(c fiber.Ctx, st *requestState, body []byte, can
 			st.resolvedModel = cand.model
 		}
 		if retryable(last.status, last.err) {
+			// Observable: which connection dropped and why, before the next hop.
+			slog.Debug("proxy: attempt failed, trying next connection",
+				"request_id", st.id, "connection_id", cand.conn.ID,
+				"provider_id", cand.conn.ProviderID, "status", last.status, "err", last.err)
 			continue
 		}
 		break
@@ -784,6 +789,8 @@ func (p *Proxy) forwardNonStream(c fiber.Ctx, st *requestState, body []byte, can
 
 	if last.err != nil || retryable(last.status, nil) || last.status == 0 {
 		st.status, st.errCode = 502, string(openaiapi.CodeProviderUnavailable)
+		slog.Warn("proxy: all connections failed",
+			"request_id", st.id, "attempts", st.attempts, "status", last.status, "err", last.err)
 		p.submitLog(st)
 		return writeError(c, st.id, openaiapi.CodeProviderUnavailable, "semua connection provider gagal; coba lagi dengan backoff")
 	}

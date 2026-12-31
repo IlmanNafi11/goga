@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -148,13 +149,18 @@ func TestUpdateKeepsSecretWhenKeyEmpty(t *testing.T) {
 	}
 }
 
-// A reload that fails keeps serving the last valid snapshot (data.md).
+// A reload that fails keeps serving the last valid snapshot (data.md) and
+// says so in the log, since the failure is otherwise invisible (plan v13 E17).
 func TestSnapshotKeepsLastOnReloadError(t *testing.T) {
 	s := newStore(t)
 	mustProvider(t, s, "p1", conn("sk-good-123456789"))
 	if snap, _ := s.Snapshot(); len(snap) != 1 {
 		t.Fatalf("warm snapshot = %d", len(snap))
 	}
+	var logged strings.Builder
+	restore := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(restore)
 	// Make decryption fail: corrupt the stored ciphertext, then invalidate.
 	if _, err := s.db.Exec(`UPDATE connections SET secret_enc = X'00'`); err != nil {
 		t.Fatal(err)
@@ -163,6 +169,9 @@ func TestSnapshotKeepsLastOnReloadError(t *testing.T) {
 	snap, gen := s.Snapshot()
 	if len(snap) != 1 || snap[0].Secret != "sk-good-123456789" {
 		t.Fatalf("failed reload dropped the last good snapshot: %+v (gen %d)", snap, gen)
+	}
+	if !strings.Contains(logged.String(), "snapshot reload failed") {
+		t.Errorf("reload failure was not logged; got %q", logged.String())
 	}
 }
 

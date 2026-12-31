@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -420,9 +421,16 @@ func TestExhaustedFailover(t *testing.T) {
 	for i, srv := range servers {
 		e.addProvider(localURL(srv.URL)+"/v1", strings.Repeat("sk-"+string(rune('a'+i))+"-", 2)+"12345")
 	}
+	var logged strings.Builder
+	restore := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(restore)
 	resp := e.chat(goodBody, e.bearer())
 	if resp.StatusCode != 502 || decodeError(t, resp)["code"] != "provider_unavailable" {
 		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if !strings.Contains(logged.String(), "all connections failed") {
+		t.Errorf("failover exhaustion was not logged; got %q", logged.String())
 	}
 	var total int64
 	for _, srv := range servers {

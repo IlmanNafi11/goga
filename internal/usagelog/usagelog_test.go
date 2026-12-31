@@ -3,6 +3,8 @@ package usagelog
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
@@ -153,11 +155,18 @@ func TestSubmitNeverFailsCallerOnStoreError(t *testing.T) {
 	if err := s.db.Close(); err != nil {
 		t.Fatal(err)
 	}
+	var logged strings.Builder
+	restore := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(restore)
 	if err := s.Submit(s.event("req_X", 200, "")); err != nil && !errors.Is(err, ErrStoreUnavailable) {
 		t.Fatalf("Submit error = %v, want nil or ErrStoreUnavailable", err)
 	}
 	s.Flush()
 	s.Close()
+	if !strings.Contains(logged.String(), "batch insert failed") {
+		t.Errorf("store failure was not logged; got %q", logged.String())
+	}
 }
 
 // Queue full -> the event is dropped and counted, never inserted synchronously

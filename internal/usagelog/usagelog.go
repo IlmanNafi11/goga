@@ -219,7 +219,9 @@ func (s *Store) Flush() {
 			releaseBatch(batch)
 			return
 		}
-		_ = s.insertBatch(context.Background(), batch)
+		if err := s.insertBatch(context.Background(), batch); err != nil {
+			slog.Warn("usagelog: batch insert failed, events lost", "rows", len(batch), "err", err)
+		}
 		releaseBatch(batch)
 	}
 }
@@ -251,7 +253,9 @@ func (s *Store) purgeLoop() {
 		case <-s.done:
 			return
 		case <-ticker.C:
-			_, _ = s.PurgeOnce(context.Background())
+			if n, err := s.PurgeOnce(context.Background()); err != nil {
+				slog.Warn("usagelog: purge failed", "removed", n, "err", err)
+			}
 		}
 	}
 }
