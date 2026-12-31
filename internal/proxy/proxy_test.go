@@ -701,13 +701,12 @@ func TestFailoverWeightsKeptAcrossHopSubsets(t *testing.T) {
 	}
 }
 
-// R12-0 characterization: mustJSON marshals envelopes exactly as the
-// internal_error fallback literal in handler.go (empty request id); R12-2
-// moves both behind openaiapi.MarshalEnvelope without changing bytes.
+// R12-0 characterization: MarshalEnvelope serializes envelopes exactly as the
+// internal_error fallback literal in handler.go (empty request id).
 func TestMustJSONEnvelopeBytes(t *testing.T) {
-	got := mustJSON(openaiapi.NewError("", openaiapi.CodeInternalError, "internal"))
+	got := openaiapi.MarshalEnvelope(openaiapi.NewError("", openaiapi.CodeInternalError, "internal"))
 	want := `{"error":{"message":"internal","type":"server_error","code":"internal_error","param":null,"request_id":""}}`
 	if string(got) != want {
-		t.Fatalf("mustJSON envelope = %s, want %s", got, want)
+		t.Fatalf("MarshalEnvelope = %s, want %s", got, want)
 	}
 }

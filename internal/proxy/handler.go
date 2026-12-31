@@ -953,12 +953,3 @@ func writeErrorBody(c fiber.Ctx, status int, env *openaiapi.Envelope) error {
 	c.Set("Content-Type", "application/json")
 	return c.Send(openaiapi.MarshalEnvelope(env))
 }
-
-// mustJSON marshals a non-envelope payload; envelopes use MarshalEnvelope.
-func mustJSON(v any) []byte {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return openaiapi.MarshalEnvelope(openaiapi.NewError("", openaiapi.CodeInternalError, "internal"))
-	}
-	return b
-}
