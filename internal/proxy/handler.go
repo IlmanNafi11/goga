@@ -30,8 +30,12 @@ const Endpoint = "/v1/chat/completions"
 // ModelsEndpoint is the O25 model listing path.
 const ModelsEndpoint = "/v1/models"
 
-// maxBodyBytes caps a client request body.
+// maxBodyBytes caps a client request body and one upstream response body.
 const maxBodyBytes = 32 << 20
+
+// errBodyTooLarge marks an upstream response past maxBodyBytes: the attempt
+// fails over like any other upstream error and ends as 502 if none succeed.
+var errBodyTooLarge = errors.New("upstream body exceeds maxBodyBytes")
 
 // defaults from O1: provider connect/header timeout 10 s, stream idle 120 s.
 const (
@@ -705,7 +709,8 @@ func (p *Proxy) attempt(c fiber.Ctx, st *requestState, body []byte, cand candida
 	firstByteAt := time.Time{}
 	buf := make([]byte, 0, 4096)
 	tmp := make([]byte, 4096)
-	limited := io.LimitReader(resp.Body, maxBodyBytes)
+	limited := io.LimitReader(resp.Body, maxBodyBytes+1)
+	truncated := false
 	for {
 		n, rerr := limited.Read(tmp)
 		if n > 0 {
@@ -721,9 +726,19 @@ func (p *Proxy) attempt(c fiber.Ctx, st *requestState, body []byte, cand candida
 			p.fo.fail(conn.ID)
 			return upstreamResult{conn: conn, status: resp.StatusCode, err: rerr}
 		}
-		if int64(len(buf)) >= maxBodyBytes {
+		if int64(len(buf)) > maxBodyBytes {
+			// One byte past the cap means the body was cut off: drain the
+			// rest so the connection is reusable, then report an error
+			// rather than relaying a truncated 200 (plan v13 E5).
+			truncated = true
 			break
 		}
+	}
+	if truncated {
+		buf = buf[:maxBodyBytes]
+		_, _ = io.Copy(io.Discard, resp.Body)
+		p.fo.fail(conn.ID)
+		return upstreamResult{conn: conn, status: resp.StatusCode, err: errBodyTooLarge}
 	}
 	if !firstByteAt.IsZero() {
 		ttft := int(firstByteAt.Sub(st.started).Milliseconds())
