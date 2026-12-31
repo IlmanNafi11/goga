@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"testing"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -130,18 +129,6 @@ type DB struct {
 func (d *DB) Close() error {
 	_, _ = d.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	return d.DB.Close()
-}
-
-// OpenTestDB opens a fresh temporary database for one test and closes it on
-// cleanup (R12-10). It is the single test fixture for every package.
-func OpenTestDB(t *testing.T) *DB {
-	t.Helper()
-	db, err := Open(Config{Path: filepath.Join(t.TempDir(), "goga.db")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	return db
 }
 
 // Path returns the database file path.

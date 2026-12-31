@@ -13,14 +13,14 @@ import (
 	"testing"
 	"time"
 
-	"goga/internal/platform"
+	"goga/internal/platform/platformtest"
 )
 
 var testKey = bytes.Repeat([]byte{7}, 32)
 
 func newStore(t *testing.T) *Store {
 	t.Helper()
-	db := platform.OpenTestDB(t)
+	db := platformtest.OpenDB(t)
 	s, err := New(db, testKey)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -211,7 +211,7 @@ func TestValidation(t *testing.T) {
 }
 
 func TestNewRejectsBadKey(t *testing.T) {
-	db := platform.OpenTestDB(t)
+	db := platformtest.OpenDB(t)
 	defer db.Close()
 	if _, err := New(db, []byte("short")); !errors.Is(err, ErrBadMasterKey) {
 		t.Fatalf("short key: %v, want ErrBadMasterKey", err)

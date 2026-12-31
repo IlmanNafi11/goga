@@ -629,9 +629,6 @@ func TestOAuthStateExpired(t *testing.T) {
 	}
 }
 
-
-
-
 // E9: when the configured redirect URI is HTTPS, the OAuth state and session
 // cookies must be Secure; a local http:// setup must stay non-Secure.
 func TestCookiesSecureFromHTTPSConfig(t *testing.T) {

@@ -15,6 +15,7 @@ import (
 
 	"goga/internal/access"
 	"goga/internal/platform"
+	"goga/internal/platform/platformtest"
 	"goga/internal/registry"
 	"goga/internal/usagelog"
 )
@@ -49,7 +50,7 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	db := platform.OpenTestDB(t)
+	db := platformtest.OpenDB(t)
 	acc := access.New(db)
 	reg, err := registry.New(db, make([]byte, 32))
 	if err != nil {

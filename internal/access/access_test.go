@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"goga/internal/platform"
+	"goga/internal/platform/platformtest"
 )
 
 func newStore(t *testing.T) *Store {
 	t.Helper()
-	db := platform.OpenTestDB(t)
+	db := platformtest.OpenDB(t)
 	return New(db)
 }
 
@@ -193,7 +193,7 @@ func TestIssueForUnknownUser(t *testing.T) {
 
 // SQLite failure is a store outage (503), not an invalid key (401).
 func TestValidateStoreUnavailable(t *testing.T) {
-	db := platform.OpenTestDB(t)
+	db := platformtest.OpenDB(t)
 	s := New(db)
 	db.Close()
 	// Well-formed key so the lookup (not the format check) hits the dead DB.

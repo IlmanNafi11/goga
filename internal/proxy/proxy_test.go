@@ -19,6 +19,7 @@ import (
 
 	"goga/internal/access"
 	"goga/internal/platform"
+	"goga/internal/platform/platformtest"
 	"goga/internal/registry"
 	"goga/internal/usagelog"
 	"goga/pkg/openaiapi"
@@ -76,7 +77,7 @@ func newEnv(t *testing.T, timeouts ...Timeouts) *testEnv {
 // that need the async writer to hold a batch longer than the default.
 func newEnvWithLogConfig(t *testing.T, logCfg usagelog.Config, timeouts ...Timeouts) *testEnv {
 	t.Helper()
-	db := platform.OpenTestDB(t)
+	db := platformtest.OpenDB(t)
 
 	acc := access.New(db)
 	u, err := acc.CreateUser(context.Background(), "dev@example.com", "Dev")

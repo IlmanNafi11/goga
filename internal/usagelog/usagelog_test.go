@@ -6,12 +6,12 @@ import (
 	"testing"
 	"time"
 
-	"goga/internal/platform"
+	"goga/internal/platform/platformtest"
 )
 
 func newStore(t *testing.T, tune func(*Config)) *fixture {
 	t.Helper()
-	db := platform.OpenTestDB(t)
+	db := platformtest.OpenDB(t)
 	seed, err := db.Exec(`INSERT INTO users(email, created_at, updated_at) VALUES('a@example.com','2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`)
 	if err != nil {
 		t.Fatal(err)
@@ -513,4 +513,3 @@ func TestSummaryWindowZeroWindow(t *testing.T) {
 		t.Fatalf("zero window p95 = %d, want 200", sum.P95LatencyMS)
 	}
 }
-
