@@ -246,3 +246,4 @@ Checklist dari `plan.md §Routing v13`. Unit maju hanya bila proof command exit 
 - [x] **CP-V13-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...` (setelah E18)
 
 - [x] G1 — Hapus dead code `failover.order`, migrasi test/benchmark ke `orderEach` (XS, none)
+- [x] G2 — Satu helper `scanTopLevelKeys` menggantikan 3 scanner JSON top-level (M, none)

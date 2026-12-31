@@ -216,37 +216,9 @@ func (p *Proxy) Handler() fiber.Handler {
 func parseChatRequest(body []byte) (model string, stream bool, ok bool) {
 	// Top-level scan only (#E3): decoding a 4 MB prompt into a struct cost
 	// 4.2 MB and 8 ms per request; the proxy needs three fields.
-	i := skipJSONSpace(body, 0)
-	if i >= len(body) || body[i] != '{' {
-		return "", false, false
-	}
-	i++
 	var haveModel, haveMessages bool
 	var modelStart, modelEnd, messagesStart, messagesEnd int
-	for {
-		i = skipJSONSpace(body, i)
-		if i >= len(body) {
-			return "", false, false
-		}
-		if body[i] == '}' {
-			break
-		}
-		keyStart := i
-		keyEnd, ok := skipJSONString(body, i)
-		if !ok {
-			return "", false, false
-		}
-		i = skipJSONSpace(body, keyEnd)
-		if i >= len(body) || body[i] != ':' {
-			return "", false, false
-		}
-		i = skipJSONSpace(body, i+1)
-		valStart := i
-		valEnd, ok := skipJSONValue(body, i)
-		if !ok {
-			return "", false, false
-		}
-		raw := body[keyStart:keyEnd]
+	if !scanTopLevelKeys(body, func(raw []byte, valStart, valEnd int) bool {
 		switch {
 		case isModelKey(raw):
 			modelStart, modelEnd, haveModel = valStart, valEnd, true
@@ -259,27 +231,11 @@ func parseChatRequest(body []byte) (model string, stream bool, ok bool) {
 			case "false":
 				stream = false
 			default:
-				return "", false, false
+				return false
 			}
 		}
-		i = skipJSONSpace(body, valEnd)
-		if i >= len(body) {
-			return "", false, false
-		}
-		switch body[i] {
-		case ',':
-			i = skipJSONSpace(body, i+1)
-			if i >= len(body) || body[i] == '}' {
-				return "", false, false // trailing comma
-			}
-		case '}':
-			goto done
-		default:
-			return "", false, false
-		}
-	}
-done:
-	if !haveModel || !haveMessages {
+		return true
+	}) || !haveModel || !haveMessages {
 		return "", false, false
 	}
 	if err := json.Unmarshal(body[modelStart:modelEnd], &model); err != nil || strings.TrimSpace(model) == "" {
@@ -419,65 +375,77 @@ func rewriteModel(body []byte, model string) []byte {
 	return append(out, body[end:]...)
 }
 
-// modelValueSpan returns the byte span of the value of the top-level "model"
-// key in a JSON object. ok is false when the body is not a well-formed object
-// with a top-level model key; callers then forward the body as-is. The whole
-// object is scanned, so a malformed tail is never rewritten.
-func modelValueSpan(body []byte) (start, end int, ok bool) {
+// scanTopLevelKeys scans the top-level keys of a JSON object body and calls fn
+// with each raw key token (quotes included) and the [valStart, valEnd) span of
+// its value. fn returns false to abort; ok is true only when the whole object
+// is well-formed (a trailing comma, a malformed key/colon/value/separator or a
+// missing closing brace gives ok=false). It is the one top-level scanner shared
+// by parseChatRequest, modelValueSpan and topLevelValue (plan v14 G2).
+func scanTopLevelKeys(body []byte, fn func(raw []byte, valStart, valEnd int) bool) bool {
 	i := skipJSONSpace(body, 0)
 	if i >= len(body) || body[i] != '{' {
-		return 0, 0, false
+		return false
 	}
 	i++
-	found := false
 	for {
 		i = skipJSONSpace(body, i)
 		if i >= len(body) {
-			return 0, 0, false
+			return false
 		}
 		if body[i] == '}' {
-			if !found {
-				return 0, 0, false
-			}
-			return start, end, true
+			return true
 		}
 		keyStart := i
 		keyEnd, ok := skipJSONString(body, i)
 		if !ok {
-			return 0, 0, false
+			return false
 		}
 		i = skipJSONSpace(body, keyEnd)
 		if i >= len(body) || body[i] != ':' {
-			return 0, 0, false
+			return false
 		}
 		i = skipJSONSpace(body, i+1)
 		valStart := i
 		valEnd, ok := skipJSONValue(body, i)
 		if !ok {
-			return 0, 0, false
+			return false
 		}
-		if isModelKey(body[keyStart:keyEnd]) {
-			start, end, found = valStart, valEnd, true
+		if !fn(body[keyStart:keyEnd], valStart, valEnd) {
+			return false
 		}
 		i = skipJSONSpace(body, valEnd)
 		if i >= len(body) {
-			return 0, 0, false
+			return false
 		}
 		switch body[i] {
 		case ',':
 			i = skipJSONSpace(body, i+1)
 			if i >= len(body) || body[i] == '}' {
-				return 0, 0, false // trailing comma
+				return false // trailing comma
 			}
 		case '}':
-			if !found {
-				return 0, 0, false
-			}
-			return start, end, true
+			return true
 		default:
-			return 0, 0, false
+			return false
 		}
 	}
+}
+
+// modelValueSpan returns the byte span of the value of the top-level "model"
+// key in a JSON object. ok is false when the body is not a well-formed object
+// with a top-level model key; callers then forward the body as-is. The whole
+// object is scanned, so a malformed tail is never rewritten.
+func modelValueSpan(body []byte) (start, end int, ok bool) {
+	found := false
+	if !scanTopLevelKeys(body, func(raw []byte, valStart, valEnd int) bool {
+		if isModelKey(raw) {
+			start, end, found = valStart, valEnd, true
+		}
+		return true
+	}) || !found {
+		return 0, 0, false
+	}
+	return start, end, true
 }
 
 // isModelKey reports whether a raw JSON string token is the key "model".
@@ -852,60 +820,16 @@ func parseUsage(body []byte) (openaiapi.Usage, bool) {
 // object. The whole object is scanned for well-formedness; a malformed body
 // or a non-object returns ok=false.
 func topLevelValue(body []byte, key string) ([]byte, bool) {
-	i := skipJSONSpace(body, 0)
-	if i >= len(body) || body[i] != '{' {
-		return nil, false
-	}
-	i++
 	var found []byte
-	for {
-		i = skipJSONSpace(body, i)
-		if i >= len(body) {
-			return nil, false
-		}
-		if body[i] == '}' {
-			if found == nil {
-				return nil, false
-			}
-			return found, true
-		}
-		keyStart := i
-		keyEnd, ok := skipJSONString(body, i)
-		if !ok {
-			return nil, false
-		}
-		i = skipJSONSpace(body, keyEnd)
-		if i >= len(body) || body[i] != ':' {
-			return nil, false
-		}
-		i = skipJSONSpace(body, i+1)
-		valStart := i
-		valEnd, ok := skipJSONValue(body, i)
-		if !ok {
-			return nil, false
-		}
-		if isStringKey(body[keyStart:keyEnd], key) {
+	if !scanTopLevelKeys(body, func(raw []byte, valStart, valEnd int) bool {
+		if isStringKey(raw, key) {
 			found = body[valStart:valEnd]
 		}
-		i = skipJSONSpace(body, valEnd)
-		if i >= len(body) {
-			return nil, false
-		}
-		switch body[i] {
-		case ',':
-			i = skipJSONSpace(body, i+1)
-			if i >= len(body) || body[i] == '}' {
-				return nil, false // trailing comma
-			}
-		case '}':
-			if found == nil {
-				return nil, false
-			}
-			return found, true
-		default:
-			return nil, false
-		}
+		return true
+	}) || found == nil {
+		return nil, false
 	}
+	return found, true
 }
 
 // submitLog writes exactly one row per request, after auth, outside the
