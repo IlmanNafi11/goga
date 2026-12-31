@@ -67,7 +67,7 @@ func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, cands 
 				if u, ok := usageFromEvent(line); ok {
 					usage, hasUsage = u, true
 				}
-				if bytes.Contains(line, []byte("[DONE]")) {
+				if isDoneEvent(line) {
 					wroteDone = true
 				}
 				if _, werr := w.Write(line); werr != nil {
@@ -97,8 +97,9 @@ func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, cands 
 			}
 		}
 
-		if finalErr != nil && firstByteSent {
-			// Mid-stream: tell the client in-band, keep status 200.
+		if finalErr != nil {
+			// The upstream failed (before or after its first byte): tell the
+			// client in-band and keep status 200 per contract O4.
 			env := openaiapi.NewError(st.id, openaiapi.CodeProviderUnavailable, "stream provider terputus")
 			ev, _ := json.Marshal(env)
 			fmt.Fprintf(w, "data: %s\n\n", ev)
@@ -198,6 +199,17 @@ func (p *Proxy) streamAttempt(ctx context.Context, c fiber.Ctx, st *requestState
 		p.fo.succeed(conn.ID)
 	}
 	return resp, nil
+}
+
+// isDoneEvent reports whether an SSE line is the [DONE] terminator, matching
+// the payload exactly rather than by substring: a token whose content contains
+// "[DONE]" must not be mistaken for the end of the stream.
+func isDoneEvent(line []byte) bool {
+	payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+	if !ok {
+		return false
+	}
+	return bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]"))
 }
 
 // usageFromEvent extracts usage from one SSE data line when present.

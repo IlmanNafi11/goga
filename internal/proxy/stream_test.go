@@ -356,3 +356,74 @@ func TestSSEIdleTimerStartsAfterUpstreamResponse(t *testing.T) {
 		t.Fatalf("log row = %v, want clean 200", row)
 	}
 }
+
+// E6: an upstream that returns 200 then dies before its first byte must still
+// produce an in-band error event and [DONE] instead of an empty 200 stream.
+func TestSSEPreFirstByteErrorEmitsEvent(t *testing.T) {
+	up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		w.(http.Flusher).Flush()
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("stub cannot hijack")
+			return
+		}
+		conn, _, _ := hj.Hijack()
+		conn.Close() // close before any body byte
+	}}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	e := newEnv(t)
+	e.addProvider(localURL(srv.URL)+"/v1", "sk-up-123456789")
+	base := e.serve()
+
+	resp := ssePost(t, base, streamBody, e.bearer())
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200 (contract O4)", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), `"error"`) || !strings.Contains(string(body), "data: [DONE]") {
+		t.Fatalf("pre-first-byte error body = %q, want an error event and [DONE]", body)
+	}
+	row := e.waitLog(1)[0]
+	if row["error_code"] != "provider_unavailable" {
+		t.Fatalf("log row = %v, want error_code provider_unavailable", row)
+	}
+}
+
+// E6: a token whose content literally contains "[DONE]" must not be treated
+// as the stream terminator; the real data: [DONE] must still be written.
+func TestSSEDoneTextInsideTokenNotTerminator(t *testing.T) {
+	ev := "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"see [DONE] here\"},\"finish_reason\":null}]}\n\n"
+	up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+		writeSSE(w, ev)
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("stub cannot hijack")
+			return
+		}
+		conn, _, _ := hj.Hijack()
+		conn.Close() // abrupt close: proxy must add its own [DONE]
+	}}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	e := newEnv(t)
+	e.addProvider(localURL(srv.URL)+"/v1", "sk-up-123456789")
+	base := e.serve()
+
+	resp := ssePost(t, base, streamBody, e.bearer())
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	lines := strings.Split(string(body), "\n")
+	hasDone := false
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "data: [DONE]" {
+			hasDone = true
+		}
+	}
+	if !hasDone {
+		t.Fatalf("stream body = %q, want a real data: [DONE] terminator", body)
+	}
+}
