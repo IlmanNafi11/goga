@@ -1,6 +1,8 @@
 # Data — Goga
 
-Skema: [schema.sql](schema.sql) (v8, 2026-12-29 — indeks p95 `idx_rl_latency_started` di `request_log`, di atas v7 [ADR-11](decisions/ADR-11-log-enrichment-dashboard-logs.md), v6 [ADR-10](decisions/ADR-10-virtual-keys.md), v5 [ADR-9](decisions/ADR-9-routing-rules.md), v4 [ADR-8](decisions/ADR-8-provider-models-weight-probe.md) dan v3 [ADR-7](decisions/ADR-7-google-signin-only.md)). Kontrak bentuk: [contracts.md](contracts.md). Semua keputusan di file ini mengikuti constraint stack (SQLite tunggal, tanpa service lain).
+Skema: [schema.sql](schema.sql) (v9, 2027-01-01 — partial index status_group `idx_rl_error`/`idx_rl_success` di `request_log`, di atas v8 `idx_rl_latency_started`, v7 [ADR-11](decisions/ADR-11-log-enrichment-dashboard-logs.md), v6 [ADR-10](decisions/ADR-10-virtual-keys.md), v5 [ADR-9](decisions/ADR-9-routing-rules.md), v4 [ADR-8](decisions/ADR-8-provider-models-weight-probe.md) dan v3 [ADR-7](decisions/ADR-7-google-signin-only.md)). Kontrak bentuk: [contracts.md](contracts.md). Semua keputusan di file ini mengikuti constraint stack (SQLite tunggal, tanpa service lain).
+
+Perubahan v8 → v9: dua partial index baru di `request_log` — `idx_rl_error ON request_log (started_at, request_id) WHERE status <> 200 OR error_code <> ''` dan `idx_rl_success ON request_log (started_at, request_id) WHERE status = 200 AND error_code = ''` — agar filter `status_group` (O8) dilayani langsung oleh index, bukan `SCAN` + temp b-tree (17–25 ms pada 100k baris). Tidak ada kolom/tabel yang berubah, tanpa backfill; backup `.bak-9` dibuat sebelum langkah.
 
 Perubahan v7 → v8: satu indeks baru `idx_rl_latency_started ON request_log (latency_ms, started_at)` agar `SummaryWindow` menghitung p95 nearest-rank (`ORDER BY latency_ms LIMIT 1 OFFSET n`) dalam urutan indeks, bukan sortir+OFFSET seluruh window (~1 s pada 1 juta baris). Tidak ada kolom/tabel yang berubah, tanpa backfill; backup `.bak-8` dibuat sebelum langkah.
 
@@ -109,6 +111,17 @@ sinkronisasi, bukan per baris.
 ## ADR-12: no schema change
 
 Provider model discovery (O34) reads provider `/models` and writes only existing `provider_models` rows in one transaction: insert new ids with NULL manual columns, delete stale ids, leave rows present on both sides untouched. Schema v7 is unchanged; no migration or rollback step is added.
+
+## Migration v8 → v9
+
+Perubahan additive: dua partial index di `request_log` untuk filter `status_group` (O8, plan v14 G7). `platform.Open` menyalin DB ke `goga.db.bak-9` sebelum langkah pertama bila versi 9 belum tercatat, lalu menjalankan langkah ini (idempoten):
+
+| Step | Ships alone | What it does | Verified by | Rollback |
+|---|---|---|---|---|
+| 1 expand index | ya | `CREATE INDEX IF NOT EXISTS idx_rl_error ON request_log (started_at, request_id) WHERE status <> 200 OR error_code <> ''` dan `idx_rl_success ... WHERE status = 200 AND error_code = ''` | `sqlite_master` punya kedua indeks; baris lama tidak berubah; `EXPLAIN QUERY PLAN` memakai `idx_rl_error`/`idx_rl_success` | `DROP INDEX idx_rl_error; DROP INDEX idx_rl_success` atau restore `.bak-9` |
+| 2 record | ya | `schema_migrations` versi 9 dicatat (`v9-log-status-partial-index`) | `SELECT COUNT(*) FROM schema_migrations WHERE version = 9` = 1 | hapus row versi 9 (lalu ulangi) atau restore `.bak-9` |
+
+Rehearsal: `scripts/data-check.sh` (bagian `v8 -> v9 migration rehearsal`) dan `internal/platform/platform_test.go` `TestMigrateV8toV9`.
 
 ## Migration v7 → v8
 

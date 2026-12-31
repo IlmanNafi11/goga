@@ -62,8 +62,8 @@ func TestOpenAppliesSchemaV3(t *testing.T) {
 			t.Errorf("missing table %s", name)
 		}
 	}
-	if v := count(t, db, `SELECT COUNT(*) FROM schema_migrations WHERE version IN (1,2,3,4,5,6,7,8) AND name != '' AND applied_at LIKE '%Z'`); v != 8 {
-		t.Errorf("schema_migrations v1..v8 rows = %d, want 8", v)
+	if v := count(t, db, `SELECT COUNT(*) FROM schema_migrations WHERE version IN (1,2,3,4,5,6,7,8,9) AND name != '' AND applied_at LIKE '%Z'`); v != 9 {
+		t.Errorf("schema_migrations v1..v9 rows = %d, want 9", v)
 	}
 	// ADR-10: virtual key columns on api_keys; expires_at nullable.
 	for _, col := range []string{"name", "max_tokens", "max_tokens_period", "max_requests", "max_requests_period", "max_ips", "max_ips_period", "allowed_ips_json"} {
@@ -200,8 +200,8 @@ func TestOpenIdempotent(t *testing.T) {
 
 	db := open(t, path)
 	defer db.Close()
-	if n := count(t, db, `SELECT COUNT(*) FROM schema_migrations`); n != 8 {
-		t.Fatalf("migration rows = %d, want 8 (v1..v8)", n)
+	if n := count(t, db, `SELECT COUNT(*) FROM schema_migrations`); n != 9 {
+		t.Fatalf("migration rows = %d, want 9 (v1..v9)", n)
 	}
 	if n := count(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`); n != 12 {
 		t.Fatalf("tables = %d, want 12", n)
@@ -224,7 +224,7 @@ func TestBackupBeforeMigrationAndRestore(t *testing.T) {
 	if _, err := raw.Exec(`INSERT INTO admins(email, created_at, updated_at) VALUES('a@example.com',?,?)`, ts, ts); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := raw.Exec(`DELETE FROM schema_migrations WHERE version = 8`); err != nil {
+	if _, err := raw.Exec(`DELETE FROM schema_migrations WHERE version = 9`); err != nil {
 		t.Fatal(err)
 	}
 	raw.Close()
@@ -232,7 +232,7 @@ func TestBackupBeforeMigrationAndRestore(t *testing.T) {
 	db := open(t, path) // pending schema over existing data -> backup, then idempotent apply
 	db.Close()
 
-	bak := path + ".bak-8"
+	bak := path + ".bak-9"
 	if _, err := os.Stat(bak); err != nil {
 		t.Fatalf("backup file missing: %v", err)
 	}
@@ -338,8 +338,8 @@ func TestMigrateV2toV3(t *testing.T) {
 	if n := count(t, db, `SELECT COUNT(*) FROM users WHERE email = 'dev@example.com'`); n != 1 {
 		t.Errorf("users rows after migration = %d, want 1", n)
 	}
-	if _, err := os.Stat(path + ".bak-8"); err != nil {
-		t.Fatalf("backup .bak-8 missing: %v", err)
+	if _, err := os.Stat(path + ".bak-9"); err != nil {
+		t.Fatalf("backup .bak-9 missing: %v", err)
 	}
 }
 
@@ -389,8 +389,8 @@ func TestMigrateV3toV4(t *testing.T) {
 	if n := count(t, db, `SELECT COUNT(*) FROM connections WHERE api_key_prefix = 'sk-or-v1-RED'`); n != 1 {
 		t.Fatalf("existing connection lost during migration")
 	}
-	if _, err := os.Stat(path + ".bak-8"); err != nil {
-		t.Fatalf("backup .bak-8 missing: %v", err)
+	if _, err := os.Stat(path + ".bak-9"); err != nil {
+		t.Fatalf("backup .bak-9 missing: %v", err)
 	}
 	if n := count(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('routing_rules','routing_rule_hops')`); n != 2 {
 		t.Fatalf("routing tables after migration = %d, want 2", n)
@@ -452,15 +452,15 @@ func TestMigrateV4toV5(t *testing.T) {
 	if n := count(t, db, `SELECT COUNT(*) FROM request_log WHERE request_id = 'req_OLD' AND routing_rule_id IS NULL AND resolved_model IS NULL`); n != 1 {
 		t.Errorf("existing request_log row not preserved with NULL routing columns")
 	}
-	if _, err := os.Stat(path + ".bak-8"); err != nil {
-		t.Fatalf("backup .bak-8 missing: %v", err)
+	if _, err := os.Stat(path + ".bak-9"); err != nil {
+		t.Fatalf("backup .bak-9 missing: %v", err)
 	}
 }
 
 // A v5 database (api_keys with NOT NULL expires_at and no virtual key
 // columns) migrates to v6: api_keys is rebuilt with name/limits/allowed IPs
 // and nullable expires_at, existing keys keep id/prefix/hash/expiry, grant
-// tables are created, and a .bak-8 backup is written (ADR-10).
+// tables are created, and a .bak-9 backup is written (ADR-10).
 func TestMigrateV5toV6(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "goga.db")
@@ -517,15 +517,15 @@ func TestMigrateV5toV6(t *testing.T) {
 			t.Errorf("table %s missing after v5->v6 migration", tbl)
 		}
 	}
-	if _, err := os.Stat(path + ".bak-8"); err != nil {
-		t.Fatalf("backup .bak-8 missing: %v", err)
+	if _, err := os.Stat(path + ".bak-9"); err != nil {
+		t.Fatalf("backup .bak-9 missing: %v", err)
 	}
 }
 
 // A v6 database (request_log without client_ip/ttft_ms) migrates to v7 and v8: the
 // two nullable columns are added, existing rows keep their values and read
 // NULL for the new columns, the CHECK on ttft_ms rejects negative values, and
-// a .bak-8 backup is written (ADR-11, v8 adds the p95 index).
+// a .bak-9 backup is written (ADR-11, v8 adds the p95 index).
 func TestMigrateV6toV7(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "goga.db")
@@ -574,14 +574,14 @@ func TestMigrateV6toV7(t *testing.T) {
 	if _, err := db.Exec(`INSERT INTO request_log(request_id,user_id,api_key_id,provider_id,connection_id,endpoint,model,status,error_code,attempts,latency_ms,started_at,ttft_ms) VALUES ('req_BAD',1,1,1,1,'/v1/chat/completions','m',200,'',1,1,'2026-12-21T09:00:00.000Z',-1)`); err == nil {
 		t.Errorf("ttft_ms = -1 was accepted, want CHECK rejection")
 	}
-	if _, err := os.Stat(path + ".bak-8"); err != nil {
-		t.Fatalf("backup .bak-8 missing: %v", err)
+	if _, err := os.Stat(path + ".bak-9"); err != nil {
+		t.Fatalf("backup .bak-9 missing: %v", err)
 	}
 }
 
 // A v7 database (request_log without the p95 index) migrates to v8: the
 // composite index idx_rl_latency_started is created, existing rows are
-// untouched, and a .bak-8 backup is written.
+// untouched, and a .bak-9 backup is written.
 func TestMigrateV7toV8(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "goga.db")
@@ -627,8 +627,52 @@ func TestMigrateV7toV8(t *testing.T) {
 	if n := count(t, db, `SELECT COUNT(*) FROM request_log WHERE request_id = 'req_OLD' AND latency_ms = 412`); n != 1 {
 		t.Errorf("existing request_log row not preserved")
 	}
-	if _, err := os.Stat(path + ".bak-8"); err != nil {
-		t.Fatalf("backup .bak-8 missing: %v", err)
+	if _, err := os.Stat(path + ".bak-9"); err != nil {
+		t.Fatalf("backup .bak-9 missing: %v", err)
+	}
+}
+
+// A v8 database (request_log without the partial status_group indexes)
+// migrates to v9: idx_rl_error and idx_rl_success are created, existing rows
+// are untouched, and a .bak-9 backup is written (plan v14 G7).
+func TestMigrateV8toV9(t *testing.T) {
+	path := tempDBPath(t)
+	open(t, path).Close()
+
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{
+		`DROP INDEX idx_rl_error`,
+		`DROP INDEX idx_rl_success`,
+		`DELETE FROM schema_migrations WHERE version = 9`,
+		`INSERT INTO users(email,name,is_active,created_at,updated_at) VALUES ('dev@example.com','Dev',1,'2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`,
+		`INSERT INTO api_keys(user_id,name,key_hash,key_prefix,status,expires_at,created_at,updated_at) VALUES (1,'laptop','` + strings.Repeat("b", 64) + `','sk-goga-8Qm2','active',NULL,'2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`,
+		`INSERT INTO request_log(request_id,user_id,api_key_id,provider_id,connection_id,endpoint,model,status,error_code,attempts,latency_ms,started_at) VALUES ('req_V8OLD',1,1,1,1,'/v1/chat/completions','gpt-4o',502,'provider_unavailable',1,412,'2026-12-21T09:00:00.000Z')`,
+	} {
+		if _, err := raw.Exec(s); err != nil {
+			t.Fatalf("build v8 db: %v", err)
+		}
+	}
+	raw.Close()
+
+	db := open(t, path)
+	defer db.Close()
+
+	if n := count(t, db, `SELECT COUNT(*) FROM schema_migrations WHERE version = 9`); n != 1 {
+		t.Fatalf("schema_migrations v9 = %d, want 1", n)
+	}
+	for _, name := range []string{"idx_rl_error", "idx_rl_success"} {
+		if n := count(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?`, name); n != 1 {
+			t.Fatalf("%s missing after v8->v9 migration", name)
+		}
+	}
+	if n := count(t, db, `SELECT COUNT(*) FROM request_log WHERE request_id = 'req_V8OLD' AND latency_ms = 412`); n != 1 {
+		t.Errorf("existing request_log row not preserved")
+	}
+	if _, err := os.Stat(path + ".bak-9"); err != nil {
+		t.Fatalf("backup .bak-9 missing: %v", err)
 	}
 }
 

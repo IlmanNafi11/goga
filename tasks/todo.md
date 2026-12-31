@@ -252,4 +252,5 @@ Checklist dari `plan.md §Routing v13`. Unit maju hanya bila proof command exit 
 - [x] **CP-V14-1** — `make verify && ./scripts/verify.sh && go test -race ./...` (setelah G1–G4, G13)
 - [x] G5 — Cache `ValidateAPIKey` (hash → Principal, TTL 30 s) (S, none)
 - [x] G6 — Cache `ListAvailableModels` per generasi registry (S, G3)
+- [x] G7 — Partial index `request_log` untuk `status_group` (migrasi v9) (M, none)
 - [x] G13 — `candidates` rule path: hapus alokasi per hop + filter tanpa subset (S, G1)

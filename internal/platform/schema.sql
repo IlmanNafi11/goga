@@ -166,6 +166,10 @@ CREATE INDEX IF NOT EXISTS idx_rl_user_started ON request_log (user_id, started_
 -- p95 baca window (SummaryWindow): urutan latency_ms untuk window started_at
 -- dilayani langsung oleh indeks ini, tanpa sortir+OFFSET penuh (v8).
 CREATE INDEX IF NOT EXISTS idx_rl_latency_started ON request_log (latency_ms, started_at);
+-- Filter status_group (O8) pada window started_at: partial index agar
+-- status_group=error / success tidak memindai seluruh tabel (v9, plan v14 G7).
+CREATE INDEX IF NOT EXISTS idx_rl_error   ON request_log (started_at, request_id) WHERE status <> 200 OR error_code <> '';
+CREATE INDEX IF NOT EXISTS idx_rl_success ON request_log (started_at, request_id) WHERE status = 200 AND error_code = '';
 
 -- Purge retensi 1 hari (Usage Log, tiap menit, batch):
 -- DELETE FROM request_log WHERE request_id IN

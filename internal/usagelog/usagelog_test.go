@@ -378,6 +378,46 @@ func TestQueryStatusGroup(t *testing.T) {
 	}
 }
 
+// The status_group filter is served by the v9 partial indexes (plan v14 G7):
+// error reads idx_rl_error, success reads idx_rl_success, no table scan.
+func TestQueryStatusGroupIndex(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	cases := []struct{ group, index string }{
+		{"error", "idx_rl_error"},
+		{"success", "idx_rl_success"},
+	}
+	for _, c := range cases {
+		// The query shape Query builds for a status_group filter over a window.
+		where := "(status <> 200 OR error_code <> '')"
+		if c.group == "success" {
+			where = "status = 200 AND error_code = ''"
+		}
+		rows, err := s.db.Query(`EXPLAIN QUERY PLAN SELECT request_id FROM request_log
+			WHERE ` + where + ` AND started_at <= ?
+			ORDER BY started_at DESC, request_id DESC LIMIT 51`, "2026-12-21T09:00:00.000Z")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan string
+		for rows.Next() {
+			var a, b, cc int
+			var detail string
+			if err := rows.Scan(&a, &b, &cc, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan += detail + "\n"
+		}
+		rows.Close()
+		if !strings.Contains(plan, c.index) {
+			t.Fatalf("%s plan = %q, want %s", c.group, plan, c.index)
+		}
+		if strings.Contains(plan, "TEMP B-TREE") {
+			t.Fatalf("%s plan sorts instead of using %s: %q", c.group, c.index, plan)
+		}
+	}
+}
+
 // Enrichment columns (ADR-11): client IP, TTFT and user agent persist and read
 // back; zero/negative values are NULL.
 func TestQueryEnrichmentColumns(t *testing.T) {

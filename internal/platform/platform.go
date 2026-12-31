@@ -27,7 +27,7 @@ var schemaSQL string
 // Keep internal/platform/schema.sql byte-identical to docs/architecture/schema.sql
 // (TestSchemaMatchesDesign); a change there bumps this constant and ships as a
 // new migration step, never as an edit of an applied one.
-const schemaVersion = 8
+const schemaVersion = 9
 
 // SeedAdmin is called once after Open by the composition root: it seeds the
 // admin allowlist row from GOGA_BOOTSTRAP_ADMIN (email only, google_sub NULL).
@@ -215,6 +215,7 @@ func (d *DB) migrate() error {
 		{6, "v6-virtual-keys", d.migrateV5toV6},
 		{7, "v7-log-enrichment", d.migrateV6toV7},
 		{8, "v8-log-p95-index", d.migrateV7toV8},
+		{9, "v9-log-status-partial-index", d.migrateV8toV9},
 	}
 	if !hasData {
 		// Empty file: schema.sql already is the current shape; record every
@@ -525,6 +526,24 @@ CREATE TABLE IF NOT EXISTS api_key_routing_rules (
 func (d *DB) migrateV7toV8() error {
 	_, err := d.Exec(`CREATE INDEX IF NOT EXISTS idx_rl_latency_started ON request_log (latency_ms, started_at)`)
 	return err
+}
+
+// migrateV8toV9 adds the two partial indexes behind O8's status_group filter.
+// Filtering errors or successes over a started_at window used to scan the
+// whole index and build a temp b-tree (#plan v14 G7: 17-25 ms at 100k rows);
+// each partial index serves only its own predicate. Idempotent: CREATE INDEX
+// IF NOT EXISTS.
+func (d *DB) migrateV8toV9() error {
+	steps := []string{
+		`CREATE INDEX IF NOT EXISTS idx_rl_error ON request_log (started_at, request_id) WHERE status <> 200 OR error_code <> ''`,
+		`CREATE INDEX IF NOT EXISTS idx_rl_success ON request_log (started_at, request_id) WHERE status = 200 AND error_code = ''`,
+	}
+	for _, s := range steps {
+		if _, err := d.Exec(s); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (d *DB) migrateV6toV7() error {
