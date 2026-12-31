@@ -427,3 +427,25 @@ func TestSSEDoneTextInsideTokenNotTerminator(t *testing.T) {
 		t.Fatalf("stream body = %q, want a real data: [DONE] terminator", body)
 	}
 }
+
+// E7: a line longer than the 4 KB read buffer must be forwarded intact, so
+// the ReadSlice fast path needs a fallback for bufio.ErrBufferFull.
+func TestSSELongLineForwardedIntact(t *testing.T) {
+	long := "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"" +
+		strings.Repeat("y", 12<<10) + "\"}}]}\n\n"
+	up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+		writeSSE(w, long, "data: [DONE]\n\n")
+	}}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	e := newEnv(t)
+	e.addProvider(localURL(srv.URL)+"/v1", "sk-up-123456789")
+	base := e.serve()
+
+	resp := ssePost(t, base, streamBody, e.bearer())
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != long+"data: [DONE]\n\n" {
+		t.Fatalf("streamed %d bytes, want %d bytes byte-identical", len(body), len(long)+len("data: [DONE]\n\n"))
+	}
+}

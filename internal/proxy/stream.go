@@ -61,7 +61,20 @@ func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, cands 
 
 		reader := bufio.NewReaderSize(resp.Body, sseBuf)
 		for {
-			line, err := reader.ReadBytes('\n')
+			// ReadSlice returns a slice into the reader's buffer (no
+			// allocation per line); w.Write copies it before the next read,
+			// so the slice stays valid. A line longer than the buffer falls
+			// back to ReadBytes, which owns its bytes (plan v13 E7).
+			line, err := reader.ReadSlice('\n')
+			if err == bufio.ErrBufferFull {
+				// ReadSlice consumed the buffer prefix; copy it out (it
+				// aliases the reader's buffer) and append the rest read to
+				// the delimiter.
+				prefix := append([]byte(nil), line...)
+				rest, rerr := reader.ReadBytes('\n')
+				line = append(prefix, rest...)
+				err = rerr
+			}
 			timer.Reset(p.idleTimeout)
 			if len(line) > 0 {
 				if u, ok := usageFromEvent(line); ok {
