@@ -31,7 +31,7 @@ func BenchmarkLimiterTake(b *testing.B) {
 	}
 }
 
-// #30: order() should not allocate per request.
+// #30: orderEach() should not allocate per request.
 func BenchmarkFailoverOrder(b *testing.B) {
 	for _, n := range []int{4, 64} {
 		b.Run(fmt.Sprintf("conns=%d", n), func(b *testing.B) {
@@ -43,7 +43,7 @@ func BenchmarkFailoverOrder(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				_ = f.order(conns, conns)
+				f.orderEach(conns, conns, func(registry.Connection) {})
 			}
 		})
 	}

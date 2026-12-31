@@ -642,6 +642,14 @@ func TestRequestIDNotCorruptedByReuse(t *testing.T) {
 	}
 }
 
+// ordered collects orderEach's candidates for the tests that assert on the
+// returned slice.
+func ordered(f *failover, conns []registry.Connection, live []registry.Connection) []registry.Connection {
+	var out []registry.Connection
+	f.orderEach(conns, live, func(c registry.Connection) { out = append(out, c) })
+	return out
+}
+
 // Selection state for connections that no longer exist must not be retained
 // forever: after ordering with connections 1,2 then 1,3, id 2 is pruned from
 // f.weights and the weighted distribution over 1,3 stays correct.
@@ -651,12 +659,12 @@ func TestFailoverPrunesWeightsForRemovedConnections(t *testing.T) {
 	c2 := registry.Connection{ID: 2, Weight: 20}
 	c3 := registry.Connection{ID: 3, Weight: 30}
 
-	f.order([]registry.Connection{c1, c2}, []registry.Connection{c1, c2})
+	ordered(f, []registry.Connection{c1, c2}, []registry.Connection{c1, c2})
 	if _, ok := f.weights[2]; !ok {
 		t.Fatal("connection 2 missing from weights before removal")
 	}
 	// Connection 2 is removed; ordering the new set must prune it.
-	f.order([]registry.Connection{c1, c3}, []registry.Connection{c1, c3})
+	ordered(f, []registry.Connection{c1, c3}, []registry.Connection{c1, c3})
 	if _, ok := f.weights[2]; ok {
 		t.Fatalf("weights still retain removed connection 2: %v", f.weights)
 	}
@@ -666,7 +674,7 @@ func TestFailoverPrunesWeightsForRemovedConnections(t *testing.T) {
 	f = newFailover(time.Minute)
 	counts := map[int64]int{}
 	for range 400 {
-		got := f.order([]registry.Connection{c1, c3}, []registry.Connection{c1, c3})
+		got := ordered(f, []registry.Connection{c1, c3}, []registry.Connection{c1, c3})
 		counts[got[0].ID]++
 	}
 	if counts[1] != 100 || counts[3] != 300 {
@@ -685,8 +693,8 @@ func TestFailoverWeightsKeptAcrossHopSubsets(t *testing.T) {
 		{ID: 3, Weight: 10},
 	}
 	// A hop subset of provider A, then a hop subset of provider B.
-	f.order([]registry.Connection{live[0], live[1]}, live)
-	f.order([]registry.Connection{live[2]}, live)
+	ordered(f, []registry.Connection{live[0], live[1]}, live)
+	ordered(f, []registry.Connection{live[2]}, live)
 	for _, id := range []int64{1, 2} {
 		if _, ok := f.weights[id]; !ok {
 			t.Fatalf("hop-subset pruning dropped weight state for connection %d: %v", id, f.weights)
@@ -696,13 +704,13 @@ func TestFailoverWeightsKeptAcrossHopSubsets(t *testing.T) {
 	// Distribution over 300 calls on the first hop stays 100/200.
 	var hits [2]int
 	for range 300 {
-		ordered := f.order([]registry.Connection{live[0], live[1]}, live)
-		if ordered[0].ID == 1 {
+		got := ordered(f, []registry.Connection{live[0], live[1]}, live)
+		if got[0].ID == 1 {
 			hits[0]++
 		} else {
 			hits[1]++
 		}
-		f.order([]registry.Connection{live[2]}, live)
+		ordered(f, []registry.Connection{live[2]}, live)
 	}
 	if hits[0] != 100 || hits[1] != 200 {
 		t.Fatalf("hits = %d/%d, want 100/200 (weight 10:20)", hits[0], hits[1])

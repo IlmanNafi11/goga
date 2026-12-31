@@ -42,25 +42,15 @@ func newFailover(cooldown time.Duration) *failover {
 		outScratch: make([]registry.Connection, 0, 64)}
 }
 
-// order returns the candidate connections for one request: the first candidate
-// is chosen by smooth weighted round-robin proportional to connection weight
-// (ADR-8; weight <= 0 is treated as 1), the rest follow in input order, and
-// cooled-down connections go last (kept as a last resort so traffic never stops
-// entirely when every connection is cooling). Cooled-down connections are
-// skipped before weight is accumulated, so a dead connection cannot earn a
-// turn while it is out of rotation.
-func (f *failover) order(conns []registry.Connection, live []registry.Connection) []registry.Connection {
-	var out []registry.Connection
-	f.orderEach(conns, live, func(c registry.Connection) {
-		out = append(out, c)
-	})
-	return out
-}
-
-// orderEach is order with a callback instead of a returned slice: the two
-// production call sites only build candidates from the result, so this
-// removes the per-request slice allocation (plan v13 E8). fn runs while the
-// lock is held and must not call back into f.
+// orderEach yields the candidate connections for one request: the first
+// candidate is chosen by smooth weighted round-robin proportional to
+// connection weight (ADR-8; weight <= 0 is treated as 1), the rest follow in
+// input order, and cooled-down connections go last (kept as a last resort so
+// traffic never stops entirely when every connection is cooling). Cooled-down
+// connections are skipped before weight is accumulated, so a dead connection
+// cannot earn a turn while it is out of rotation.
+//
+// fn runs while the lock is held and must not call back into f.
 func (f *failover) orderEach(conns []registry.Connection, live []registry.Connection, fn func(registry.Connection)) {
 	n := len(conns)
 	if n == 0 {
