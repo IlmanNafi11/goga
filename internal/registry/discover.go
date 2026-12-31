@@ -187,16 +187,16 @@ func (s *Store) DiscoverModels(ctx context.Context, providerID int64) (ModelDisc
 	}
 	added := len(toAdd)
 	if len(toAdd) > 0 {
-		placeholders := make([]string, len(toAdd))
-		args := make([]any, 0, 3*len(toAdd))
+		valueGroups := make([]string, len(toAdd))
+		args := make([]any, 0, 4*len(toAdd))
 		for i, id := range toAdd {
-			placeholders[i] = "(?,?,NULL,NULL,NULL,NULL,NULL,?,?)"
+			valueGroups[i] = "(?,?,NULL,NULL,NULL,NULL,NULL,?,?)"
 			args = append(args, providerID, id, ts, ts)
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO provider_models
 				(provider_id, model, context_tokens, input_cost_usd, output_cost_usd, cache_read_usd, cache_write_usd, created_at, updated_at)
-			VALUES `+strings.Join(placeholders, ","), args...); err != nil {
+			VALUES `+strings.Join(valueGroups, ","), args...); err != nil {
 			return ModelDiscovery{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 	}
@@ -209,14 +209,9 @@ func (s *Store) DiscoverModels(ctx context.Context, providerID int64) (ModelDisc
 	}
 	removed := len(toRemove)
 	if len(toRemove) > 0 {
-		placeholders := make([]string, len(toRemove))
-		args := make([]any, 0, len(toRemove)+1)
-		args = append(args, providerID)
-		for i, model := range toRemove {
-			placeholders[i] = "?"
-			args = append(args, model)
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM provider_models WHERE provider_id = ? AND model IN (`+strings.Join(placeholders, ",")+`)`, args...); err != nil {
+		in, args := platform.InClause(toRemove)
+		args = append([]any{providerID}, args...)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM provider_models WHERE provider_id = ? AND model IN (`+in+`)`, args...); err != nil {
 			return ModelDiscovery{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 	}

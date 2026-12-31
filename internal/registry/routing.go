@@ -190,13 +190,8 @@ func (s *Store) existingProviderIDs(ctx context.Context, ids []int64) (map[int64
 	if len(ids) == 0 {
 		return out, nil
 	}
-	placeholders := make([]string, len(ids))
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		placeholders[i] = "?"
-		args[i] = id
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM providers WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	in, args := platform.InClause(ids)
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM providers WHERE id IN (`+in+`)`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
@@ -229,13 +224,12 @@ func (s *Store) registeredModelPairs(ctx context.Context, pairs []modelPair) (ma
 	if len(pairs) == 0 {
 		return out, nil
 	}
-	placeholders := make([]string, len(pairs))
+	placeholders := platform.InClauseRows(len(pairs), 2)
 	args := make([]any, 0, 2*len(pairs))
-	for i, pr := range pairs {
-		placeholders[i] = "(?, ?)"
+	for _, pr := range pairs {
 		args = append(args, pr.providerID, pr.model)
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT provider_id, model FROM provider_models WHERE (provider_id, model) IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT provider_id, model FROM provider_models WHERE (provider_id, model) IN (`+placeholders+`)`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
@@ -306,20 +300,19 @@ func (s *Store) ListRules(ctx context.Context, page, pageSize int) (RoutingRules
 	rows.Close()
 
 	if len(rules) > 0 {
-		placeholders := make([]string, len(rules))
-		args := make([]any, len(rules))
+		ruleIDs := make([]int64, len(rules))
 		index := make(map[int64]int, len(rules))
 		for i, rule := range rules {
-			placeholders[i] = "?"
-			args[i] = rule.ID
+			ruleIDs[i] = rule.ID
 			index[rule.ID] = i
 			rules[i].Fallbacks = make([]RoutingHopView, 0)
 		}
+		in, args := platform.InClause(ruleIDs)
 		hopRows, err := s.db.QueryContext(ctx, `
 			SELECT h.rule_id, h.provider_id, COALESCE(p.name, ''), p.id IS NULL, h.model
 			FROM routing_rule_hops h
 			LEFT JOIN providers p ON p.id = h.provider_id
-			WHERE h.rule_id IN (`+strings.Join(placeholders, ",")+`)
+			WHERE h.rule_id IN (`+in+`)
 			ORDER BY h.rule_id, h.position`, args...)
 		if err != nil {
 			return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)

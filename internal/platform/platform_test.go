@@ -728,3 +728,20 @@ func TestOpenRelativePath(t *testing.T) {
 		}
 	}
 }
+
+// E11: InClause builds the placeholder list for "IN (...)" and the matching
+// args; it replaces the hand-rolled placeholders/args loops duplicated across
+// access and registry.
+func TestInClause(t *testing.T) {
+	if got, args := InClause([]int64{}); got != "" || len(args) != 0 {
+		t.Fatalf("InClause(empty) = (%q, %v), want (\"\", nil)", got, args)
+	}
+	got, args := InClause([]int64{1, 2, 3})
+	if got != "?,?,?" || len(args) != 3 || args[0] != int64(1) || args[2] != int64(3) {
+		t.Fatalf("InClause([1 2 3]) = (%q, %v)", got, args)
+	}
+	got, args = InClause([]string{"a", "b"})
+	if got != "?,?" || len(args) != 2 || args[1] != "b" {
+		t.Fatalf("InClause([a b]) = (%q, %v)", got, args)
+	}
+}

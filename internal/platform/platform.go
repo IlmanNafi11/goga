@@ -83,6 +83,37 @@ func ParseTS(s string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("platform: bad timestamp %q", s)
 }
 
+// InClause builds the placeholder list and arguments for an SQL IN (...) list:
+// InClause(ids) returns "?,?,?" and []any{ids...}. An empty input yields ""
+// and nil; callers short-circuit before the query (E11).
+func InClause[T any](vals []T) (placeholders string, args []any) {
+	if len(vals) == 0 {
+		return "", nil
+	}
+	args = make([]any, len(vals))
+	var b strings.Builder
+	b.Grow(2*len(vals) - 1)
+	for i, v := range vals {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteByte('?')
+		args[i] = v
+	}
+	return b.String(), args
+}
+
+// InClauseRows builds a row-value placeholder list: n groups of arity
+// placeholders, e.g. InClauseRows(2, 2) = "(?, ?),(?, ?)". Used for
+// "(a, b) IN (...)" queries.
+func InClauseRows(n, arity int) string {
+	if n <= 0 || arity <= 0 {
+		return ""
+	}
+	unit := "(" + strings.Repeat("?, ", arity-1) + "?)"
+	return strings.Repeat(unit+",", n-1) + unit
+}
+
 // Config is what Open needs. No defaults are silent: Path is required.
 type Config struct {
 	Path string // database file; created if missing

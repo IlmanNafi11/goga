@@ -322,14 +322,9 @@ func (s *Store) saveConnections(ctx context.Context, tx *platform.Tx, providerID
 		}
 	}
 	if len(drop) > 0 {
-		placeholders := make([]string, len(drop))
-		args := make([]any, len(drop))
-		for i, cid := range drop {
-			placeholders[i] = "?"
-			args[i] = cid
-		}
+		in, args := platform.InClause(drop)
 		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM connections WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...); err != nil {
+			`DELETE FROM connections WHERE id IN (`+in+`)`, args...); err != nil {
 			return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 	}
@@ -471,18 +466,17 @@ func (s *Store) ProviderNames(ctx context.Context, ids []int64) (map[int64]strin
 		return out, nil
 	}
 	seen := make(map[int64]struct{}, len(ids))
-	placeholders := make([]string, 0, len(ids))
-	args := make([]any, 0, len(ids))
+	unique := make([]int64, 0, len(ids))
 	for _, id := range ids {
 		if _, dup := seen[id]; dup {
 			continue
 		}
 		seen[id] = struct{}{}
-		placeholders = append(placeholders, "?")
-		args = append(args, id)
+		unique = append(unique, id)
 	}
+	in, args := platform.InClause(unique)
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name FROM providers WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+		`SELECT id, name FROM providers WHERE id IN (`+in+`)`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
