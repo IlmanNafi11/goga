@@ -527,44 +527,10 @@ func (s *Store) RuleIdentifiers(ids []int64) map[int64]string {
 }
 
 func (s *Store) RoutingSnapshot() ([]RoutingRule, uint64) {
-	s.mu.RLock()
-	fresh, gen, snap := !s.routingDirty, s.generation, s.routingSnapshot
-	s.mu.RUnlock()
-	if !fresh {
-		s.reloadRoutingOnce()
-		s.mu.RLock()
-		gen, snap = s.generation, s.routingSnapshot
-		s.mu.RUnlock()
-	}
 	// Copy-on-write: rules and their hop slices are shared and read-only;
-	// reload builds new slices and swaps them under the lock (O3).
-	return snap, gen
-}
-
-// reloadRoutingOnce is the single-flight routing snapshot reload.
-func (s *Store) reloadRoutingOnce() {
-	s.routingReload.Lock()
-	defer s.routingReload.Unlock()
-
-	s.mu.RLock()
-	stillDirty := s.routingDirty
-	s.mu.RUnlock()
-	if !stillDirty {
-		return // someone reloaded while we waited
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), s.reloadTimeout)
-	defer cancel()
-	rules, err := s.loadRouting(ctx)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err != nil {
-		s.routingDirty = false // keep the last valid snapshot; next Invalidate retries
-		return
-	}
-	s.routingSnapshot = rules
-	s.routingDirty = false
+	// reload builds new slices and swaps them (O3).
+	gen := s.generationNow()
+	return s.rules.get(gen), gen
 }
 
 // loadRouting reads all rules and their hops joined to provider names. A hop

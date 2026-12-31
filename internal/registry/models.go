@@ -288,26 +288,10 @@ func (s *Store) FindModelID(ctx context.Context, providerID int64, model string)
 // read-only, like Snapshot(): a reload builds a new slice and swaps it, so
 // callers must not mutate it (#32).
 func (s *Store) ProviderModelRefs() []ModelRef {
-	s.mu.RLock()
-	fresh, gen, cached := !s.modelRefsDirty, s.generation, s.modelRefs
-	s.mu.RUnlock()
-	if fresh {
-		return cached
-	}
-	out, err := s.loadModelRefs()
-	if err != nil {
-		return nil
-	}
-	s.mu.Lock()
-	if s.generation == gen {
-		s.modelRefs = out
-		s.modelRefsDirty = false
-	}
-	s.mu.Unlock()
-	return out
+	return s.refs.get(s.generationNow())
 }
 
-func (s *Store) loadModelRefs() ([]ModelRef, error) {
+func (s *Store) loadModelRefs(context.Context) ([]ModelRef, error) {
 	rows, err := s.db.Query(`SELECT id, provider_id, model FROM provider_models ORDER BY id`)
 	if err != nil {
 		return nil, err

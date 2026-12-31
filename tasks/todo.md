@@ -247,3 +247,4 @@ Checklist dari `plan.md §Routing v13`. Unit maju hanya bila proof command exit 
 
 - [x] G1 — Hapus dead code `failover.order`, migrasi test/benchmark ke `orderEach` (XS, none)
 - [x] G2 — Satu helper `scanTopLevelKeys` menggantikan 3 scanner JSON top-level (M, none)
+- [x] G3 — Satu generic snapshot cache di Registry (M, none)

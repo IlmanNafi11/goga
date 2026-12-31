@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
@@ -71,17 +70,12 @@ type Store struct {
 	db   *platform.DB
 	aead *aead
 
-	mu              sync.RWMutex
-	snapshot        []Connection
-	routingSnapshot []RoutingRule
-	modelRefs       []ModelRef
-	generation      uint64
-	dirty           bool
-	routingDirty    bool
-	modelRefsDirty  bool
-	reloadTimeout   time.Duration
-	reload          sync.Mutex // single-flight: one reload at a time
-	routingReload   sync.Mutex // single-flight: one routing reload at a time
+	mu            sync.RWMutex
+	generation    uint64
+	conns         *snapshot[[]Connection]
+	rules         *snapshot[[]RoutingRule]
+	refs          *snapshot[[]ModelRef]
+	reloadTimeout time.Duration // read through the snapshots' timeout func
 
 	probeTimeout time.Duration
 	probeMu      sync.Mutex
@@ -94,7 +88,11 @@ func New(db *platform.DB, key []byte) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, aead: a, dirty: true, routingDirty: true, modelRefsDirty: true, reloadTimeout: defaultReloadTimeout, probeTimeout: defaultProbeTimeout}, nil
+	s := &Store{db: db, aead: a, reloadTimeout: defaultReloadTimeout, probeTimeout: defaultProbeTimeout}
+	s.conns = &snapshot[[]Connection]{load: s.load, timeout: s.reloadTimeoutValue, failLog: "registry: snapshot reload failed, keeping last snapshot"}
+	s.rules = &snapshot[[]RoutingRule]{load: s.loadRouting, timeout: s.reloadTimeoutValue}
+	s.refs = &snapshot[[]ModelRef]{load: s.loadModelRefs, timeout: s.reloadTimeoutValue, nilOnFail: true}
+	return s, nil
 }
 
 // Invalidate marks the snapshot stale and bumps the generation. Called by the
@@ -102,9 +100,6 @@ func New(db *platform.DB, key []byte) (*Store, error) {
 func (s *Store) Invalidate() {
 	s.mu.Lock()
 	s.generation++
-	s.dirty = true
-	s.routingDirty = true
-	s.modelRefsDirty = true
 	s.mu.Unlock()
 }
 
@@ -112,47 +107,10 @@ func (s *Store) Invalidate() {
 // connection enabled) plus the cache generation. It never returns an error:
 // on reload failure it serves the last valid snapshot and records the error.
 func (s *Store) Snapshot() ([]Connection, uint64) {
-	s.mu.RLock()
-	fresh, gen, snap := !s.dirty, s.generation, s.snapshot
-	s.mu.RUnlock()
-	if !fresh {
-		s.reloadOnce()
-		s.mu.RLock()
-		gen, snap = s.generation, s.snapshot
-		s.mu.RUnlock()
-	}
 	// Copy-on-write: the slice is shared and read-only; reload builds a new
-	// one and swaps it under the lock (O3).
-	return snap, gen
-}
-
-// reloadOnce is single-flight: concurrent callers that need a reload wait for
-// the one in progress and then use its result.
-func (s *Store) reloadOnce() {
-	s.reload.Lock()
-	defer s.reload.Unlock()
-
-	s.mu.RLock()
-	stillDirty := s.dirty
-	s.mu.RUnlock()
-	if !stillDirty {
-		return // someone reloaded while we waited
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), s.reloadTimeout)
-	defer cancel()
-	conns, err := s.load(ctx)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err != nil {
-		// Keep the last valid snapshot.
-		slog.Warn("registry: snapshot reload failed, keeping last snapshot", "err", err)
-		s.dirty = false // do not retry on every request; next Invalidate retries
-		return
-	}
-	s.snapshot = conns
-	s.dirty = false
+	// one and swaps it (O3).
+	gen := s.generationNow()
+	return s.conns.get(gen), gen
 }
 
 // load reads enabled connections joined to enabled providers and decrypts
