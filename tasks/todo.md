@@ -243,4 +243,4 @@ Checklist dari `plan.md §Routing v13`. Unit maju hanya bila proof command exit 
 - [x] E16 — UI DRY: `useAdminList`, toast probe, timer copy (L, E11)
 - [x] E17 — Observability: `slog` di titik kegagalan tak terlihat (S, E16)
 - [x] E18 — Docs sinkron + final gate (S, E17)
-- [ ] **CP-V13-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...` (setelah E18)
+- [x] **CP-V13-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...` (setelah E18)
