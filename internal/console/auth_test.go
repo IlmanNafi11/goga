@@ -706,3 +706,26 @@ func TestCookiesSecureFromHTTPSConfig(t *testing.T) {
 		}
 	})
 }
+
+// E10: a backslash in the return path is normalized to "/" by browsers, so
+// "/\evil.com" would become a protocol-relative redirect; reject it.
+func TestSafeReturnPathRejectsBackslash(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{`/ok`, `/ok`},
+		{`/admin/#/logs`, `/admin/#/logs`},
+		{`//evil.com`, `/admin/`},
+		{`/\evil.com`, `/admin/`},
+		{`\\evil.com`, `/admin/`},
+		{`/a\b`, `/admin/`},
+		{`https://evil.com/x`, `/admin/`},
+		{``, `/admin/`},
+	}
+	for _, tc := range cases {
+		if got := safeReturnPath(tc.in); got != tc.want {
+			t.Errorf("safeReturnPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

@@ -307,6 +307,11 @@ func safeReturnPath(p string) string {
 	if p == "" || !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
 		return "/admin/"
 	}
+	// Browsers normalize "\" to "/", so "/\evil.com" would become the
+	// protocol-relative "//evil.com". Reject any backslash (E10).
+	if strings.ContainsRune(p, '\\') {
+		return "/admin/"
+	}
 	return p
 }
 
