@@ -1665,6 +1665,226 @@ Urutan sengaja: unit termurah dan paling aman dulu (p95, envelope, weighted), he
 - Plan v11 sudah seluruhnya tercentang sebelum bagian ini ditambahkan; tidak ada unit incomplete yang tertimpa.
 - #14 adalah indeks gabungan: semua itemnya tercakup oleh unit #10/#11/#12 di atas; tidak ada unit khusus #14.
 
+## Routing v13 (2026-12-31) — Penutupan seluruh temuan code review 2026-12-31
+
+Restated request: seluruh temuan code review 2026-12-31 (dead code, memory leak/cache, duplikasi DRY, performa hot path, kejujuran status error, security kecil) harus ditutup tuntas tanpa sisa — tidak ada temuan yang ditunda, dikecualikan, atau ditandai "follow-up" — dengan `./scripts/verify.sh` hijau di setiap unit.
+
+Primary skill: `se-plan-verifiable-units` untuk urutan unit, `se-test-first` untuk tiap unit (karakterisasi dulu, lalu perbaikan), `se-review-change` untuk review diff sebelum unit ditutup, dan `se-harden-security` untuk unit cookie/redirect. Tidak ada ADR baru: tidak ada kontrak API, skema DB, atau perilaku pengguna yang berubah — hanya perbaikan internal, ekstraksi helper, dan pengetatan security yang tidak mengubah alur sukses.
+
+Konteks pemetaan kode: verifikasi ulang pada HEAD `5c8f8a2` (worktree bersih) dengan `grep`, pembacaan source langsung, dan dua repro test sementara (sudah dihapus): LRU eviction (`policies=1024 order=1024` → setelah burst 8 goroutine pada satu key + satu load baru: `policies=1 order=1`) dan `SummaryWindow` zero-window (`usagelog: store unavailable: SQL logic error: incomplete input (1)`). Nomor baris di bawah mengacu pada simbol/fungsi, bukan baris, karena baris bisa bergeser.
+
+### Bukti temuan (terukur, 2026-12-31, HEAD 5c8f8a2)
+
+| # | Temuan | Bukti | Akar masalah |
+|---|---|---|---|
+| E1 | `SummaryWindow`/`SummaryWindowWithP95` dengan window nol menghasilkan SQL invalid | `internal/usagelog/usagelog.go:552` `FROM request_log WHERE `+`where` kosong; repro: `SQL logic error: incomplete input (1)`; `Count` di `:589-593` sudah menangani `where == ""` → `1=1` | `SummaryWindowWithP95` tidak punya fallback `1=1` seperti `Count` |
+| E2 | LRU policy cache: concurrent miss burst menghapus seluruh cache | `internal/access/virtual_keys.go:435-465`: miss di-append tanpa cek duplikat; eviction `for len(s.policyOrder) >= policyCacheMax { delete(s.policies, oldest) }` menghapus 1024 entri; repro: `policies=1024` → burst 8 goroutine pada satu key → load baru: `policies=1` | Duplikat di `policyOrder` (setiap goroutine miss yang lolos generation check meng-append id yang sama) |
+| E3 | `parseChatRequest` mem-parse seluruh body 4 MB | `internal/proxy/handler.go:211-230` `json.Unmarshal(body, &req)` dengan `Messages []map[string]json.RawMessage`; 8.0 ms + 4.2 MB alokasi per 4 MB body (benchmark sementara sesi review) | Decode penuh padahal proxy hanya butuh `model`, ada tidaknya `messages` non-kosong, dan `stream`; `modelValueSpan`/`skipJSONValue` sudah ada di file yang sama |
+| E4 | `parseUsage` mem-parse seluruh body respons lagi | `internal/proxy/handler.go:712-720` `json.Unmarshal(body, &v)`; 5.96 ms + 4 MB alokasi untuk respons 4 MB | Decode penuh untuk satu field top-level |
+| E5 | Body upstream > 32 MB dipotong diam-diam lalu dikirim 200 utuh | `internal/proxy/handler.go:604-622` `io.LimitReader(resp.Body, maxBodyBytes)` + `if int64(len(buf)) >= maxBodyBytes { break }`; sisa body tidak di-drain, status tetap 200, `error_code` kosong, JSON terpotong ke client | Tidak ada penanda truncation/error setelah batas tercapai |
+| E6 | Stream yang gagal sebelum byte pertama mengirim 200 kosong | `internal/proxy/stream.go:100-120`: `if finalErr != nil && firstByteSent` — bila upstream 200 lalu putus sebelum byte pertama, client menerima `200` body 0 byte tanpa event error/`[DONE]` | Kondisi error mid-stream mensyaratkan `firstByteSent`; kasus pre-first-byte tidak ditangani |
+| E7 | `bytes.Contains(line, []byte("[DONE]"))` false positive | `internal/proxy/stream.go:70`: konten token yang memuat teks `[DONE]` menandai `wroteDone=true` sehingga `data: [DONE]` tidak ditulis saat stream error | Pencocokan substring, bukan payload exact setelah `data:` |
+| E8 | Alokasi per line di stream | `internal/proxy/stream.go:64` `reader.ReadBytes('\n')`; 500 chunk: 2014 alloc / 207 KB; `ReadSlice` 1012 alloc / 150 KB (benchmark sementara sesi review) | `ReadBytes` mengalokasikan buffer baru tiap baris; `w.Write` menyalin byte sebelum buffer berubah, jadi `ReadSlice` aman selama line < `sseBuf` |
+| E9 | `failover.order` mengalokasikan slice `out` per request | `internal/proxy/failover.go:76-96` `out := make([]registry.Connection, n)`; `liveScratch`/`idsScratch`/`weightScratch` sudah di-pool | `out` tidak di-pool padahal pola scratch sudah ada |
+| E10 | Cookie sesi tidak pernah `Secure` | `internal/console/auth.go:200,231,454,462`: hanya `HTTPOnly` + `SameSite`; `grep Secure` → 0 hasil; deployment HTTPS (`GOGA_PUBLIC_URL=https://…`) tetap mengirim cookie lewat HTTP | Tidak ada penurunan dari konfigurasi publik HTTPS |
+| E11 | `safeReturnPath` menerima `/\evil.com` | `internal/console/auth.go:293-298`: hanya menolak `//`, tidak menolak `\`; Chromium/WebKit menormalisasi `\` ke `/` sehingga menjadi protocol-relative redirect | Tidak ada penolakan backslash / validasi `url.Parse` |
+| E12 | Query `IN (...)` dibangun ulang di 8+ tempat | `internal/registry/discover.go:190,212`, `registry.go:325`, `routing.go:193,232,309`, `routing_probe.go:188,225`, `access/virtual_keys.go:302`; 10 site `strings.Join(placeholders` | Tidak ada helper `platform.InClause(n)` / arg builder |
+| E13 | `clonePolicy` + `cloneI64` + `cloneStr` duplikat | `internal/access/virtual_keys.go:536-565`: tiga helper dengan pola sama `if v == nil { return nil }; out := *v; return &out` | Tidak ada generic `clonePtr[T any]` |
+| E14 | `OpenTestDB` membawa `testing` ke binary production | `internal/platform/platform.go:106`; `go run deadcode ./...` → unreachable func `OpenTestDB`; binary 25,008,822 → 24,975,716 bytes tanpa import (~33 KB) | Fixture test didefinisikan di file production tanpa build tag |
+| E15 | Dead code: `mustJSON`, `periods.Valid/Codes/SQLList/join` | `go run deadcode ./...` → `mustJSON` (`internal/proxy/handler.go:776`, hanya dipakai `proxy_test.go:707`), `periods.Valid/Codes/SQLList/join` (`pkg/periods/periods.go:43-70`, tanpa caller di `internal/`/`cmd/`); `scripts/source-truth-check.sh` meng-hardcode CHECK string | Deklarasi tidak dipakai produksi |
+| E16 | `openaiapi.ChatRequest` tidak direferensikan | `grep -rn ChatRequest --include=*.go` → hanya deklarasi di `pkg/openaiapi/types.go:24` (dokumen sebagai "published minimal wire example") | Dead type yang diklaim publik tanpa pemakai; perlu diputuskan: hapus atau dipakai |
+| E17 | Duplikasi UI: `useAdminList` + `Pagination` + probe toast + copy timer | `Dashboard.tsx:190-283` vs `Logs.tsx:110-235` (cursors + `goToPage` + `onRefresh`); `Providers.tsx:299` vs `RuleDialog.tsx:261` (toast probe identik); `DetailSheet.tsx:32-43` vs `SecretBlock.tsx:11-25` (timer copy identik) | Tidak ada hook/helper bersama |
+| E18 | Observability tipis: `slog` hanya 1 tempat | `grep -rn "slog\." internal --include=*.go` (non-test) → 1 hasil (`usagelog.go:187`); `internal/registry/registry.go:152` `s.dirty = false` tanpa log; `internal/proxy` tidak mencatat drop/error | Kegagalan reload snapshot dan drop tidak terlihat di log |
+
+### Asumsi dan keputusan
+
+| # | Asumsi / keputusan | Bila owner menolak |
+|---|---|---|
+| P1 | Semua perbaikan bersifat internal: tidak ada perubahan response schema, status code, urutan error, teks UI, atau perilaku pengguna pada jalur sukses. | Unit yang mengubah perilaku (E5/E6) perlu keputusan kontrak terpisah. |
+| P2 | E6: kasus gagal sebelum byte pertama tetap `200` sesuai kontrak O4, tetapi tulis event error + `[DONE]` (bukan 200 kosong). Alternatifnya mengubah status menjadi 502 — itu perubahan kontrak dan butuh ADR. | Tetap tulis event error + `[DONE]`; jangan ubah status. |
+| P3 | E5: setelah batas 32 MB tercapai, drain sisa body (`io.Copy(io.Discard, resp.Body)`) dan tandai `error_code`/502 bila truncated — memilih kejujuran status (502) daripada 200 terpotong. | Bila owner ingin tetap 200, minimal drain + log warning. |
+| P4 | E16: `openaiapi.ChatRequest` dihapus karena tidak ada pemakai produksi (pola yang sama dengan A40). | Pertahankan sebagai contoh wire bila memang bagian published language; tambahkan test yang memakainya. |
+| P5 | E17: ekstraksi `useAdminList` hanya untuk state list/delete, bukan seluruh halaman; toast probe disatukan ke `lib/probe.ts`; timer copy menjadi `useCopyToClipboard`. | — |
+| P6 | E18: menambah `slog` di titik kegagalan yang tidak terlihat (reload snapshot, drop, error failover) tanpa mengubah perilaku. | — |
+
+### Units
+
+### E1: `SummaryWindow` zero-window fallback `1=1`
+
+- Does: `SummaryWindowWithP95` memakai `1=1` saat `where` kosong (sama seperti `Count`), sehingga window nol mengembalikan agregat seluruh tabel, bukan SQL invalid.
+- Done when: test baru `SummaryWindow(zero, zero)` mengembalikan hasil tanpa error; test yang ada hijau.
+- Proof: `go test ./internal/usagelog/ -count=1`
+- Touches: `internal/usagelog/usagelog.go`, `internal/usagelog/usagelog_test.go`
+- Depends on: none. Size: XS.
+
+### E2: LRU policy cache: miss duplicate guard + eviction aman
+
+- Does: miss hanya meng-append id bila belum ada di `policyOrder`; eviction menghapus id yang masih ada di `policies` dan berhenti saat `len(s.policies) < policyCacheMax` (atau memakai `container/list` + map). Burst 8 goroutine pada satu key tidak lagi menghapus seluruh cache.
+- Done when: test karakterisasi (1024 key, burst 8 goroutine, load baru) menunjukkan `policies` tetap ≥ 1023 setelah eviction; test akses yang ada hijau.
+- Proof: `go test ./internal/access/ -count=1`
+- Touches: `internal/access/virtual_keys.go`, `internal/access/access_test.go`
+- Depends on: none. Size: S.
+
+### CP-V13-1: Checkpoint setelah E1–E2
+
+- Proof: `make verify && ./scripts/verify.sh && go test -race ./...`
+
+### E3: `parseChatRequest` scanner top-level
+
+- Does: ganti `json.Unmarshal` dengan scanner top-level yang memakai `modelValueSpan` + `skipJSONValue` (1 alloc): cari `model` (string non-kosong), `messages` (array non-kosong), `stream` (bool opsional); parity dengan 9 bentuk message yang ada.
+- Done when: test parity (content string, content parts, null, tool_calls, stream true/false, model kosong, messages kosong, invalid JSON) hijau; `go test ./internal/proxy/ -count=1` hijau; body 4 MB memakai ≤ 1 KB alokasi (dibuktikan dengan test `testing.AllocsPerRun` atau benchmark).
+- Proof: `go test ./internal/proxy/ -count=1 -run 'TestParseChatRequest|TestChat'`
+- Touches: `internal/proxy/handler.go`, `internal/proxy/proxy_test.go`
+- Depends on: none. Size: M.
+
+### E4: `parseUsage` scanner streaming
+
+- Does: ganti `json.Unmarshal` dengan `json.Decoder.Token()` atau scan byte-level sampai key `usage` top-level; nilai `choices` dilewati tanpa decode ke struct besar.
+- Done when: test parity (usage ada/tidak, body invalid, nested usage di choices) hijau; respons 4 MB memakai ≤ 1 KB alokasi.
+- Proof: `go test ./internal/proxy/ -count=1 -run 'TestParseUsage'`
+- Touches: `internal/proxy/handler.go`, `internal/proxy/proxy_test.go`
+- Depends on: E3. Size: S.
+
+### E5: Body upstream > 32 MB: drain + error jujur
+
+- Does: setelah batas `maxBodyBytes` tercapai, drain sisa body dengan `io.Copy(io.Discard, resp.Body)` (memori tetap terbatas) dan tandai hasil sebagai truncated; handler menolak dengan 502 `provider_unavailable` + `error_code` (sesuai P3), bukan 200 terpotong.
+- Done when: test dengan body > `maxBodyBytes` menunjukkan client menerima 502 + error envelope, log mencatat `error_code`; test body ≤ batas tidak berubah.
+- Proof: `go test ./internal/proxy/ -count=1 -run 'TestBodyCap|TestForwardNonStream'`
+- Touches: `internal/proxy/handler.go`, `internal/proxy/proxy_test.go`
+- Depends on: none. Size: S.
+
+### E6: Stream pre-first-byte error + `[DONE]` exact match
+
+- Does: (1) saat `finalErr != nil` dan `!firstByteSent`, tetap tulis event error + `data: [DONE]` (status 200 sesuai O4, P2); (2) ganti `bytes.Contains(line, []byte("[DONE]"))` dengan exact payload check setelah `CutPrefix("data:")` + `TrimSpace` (pola yang sudah ada di `usageFromEvent`).
+- Done when: test stream putus sebelum byte pertama menerima event error + `[DONE]`; test konten token yang memuat `[DONE]` tidak menandai `wroteDone`.
+- Proof: `go test ./internal/proxy/ -count=1 -run 'TestStream'`
+- Touches: `internal/proxy/stream.go`, `internal/proxy/stream_test.go`
+- Depends on: none. Size: S.
+
+### E7: Stream `ReadSlice` dengan fallback
+
+- Does: ganti `reader.ReadBytes('\n')` dengan `reader.ReadSlice('\n')`; bila `err == bufio.ErrBufferFull`, fallback ke `ReadBytes`/`ReadString` untuk line panjang; `w.Write` tetap menyalin byte sebelum buffer berubah.
+- Done when: test stream 500 chunk: alokasi turun (test `testing.AllocsPerRun`/benchmark) dan hasil byte-identik dengan sebelumnya; line > `sseBuf` tetap benar.
+- Proof: `go test ./internal/proxy/ -count=1 -run 'TestStream' && go test ./internal/proxy/ -bench BenchmarkStream -benchtime=1x`
+- Touches: `internal/proxy/stream.go`, `internal/proxy/stream_test.go`
+- Depends on: E6. Size: S.
+
+### E8: `failover.order` scratch buffer
+
+- Does: `out` slice dipool di `failover` (field scratch seperti `idsScratch`), dikembalikan dengan menyalin ke caller sebelum unlock; tidak ada alokasi per request.
+- Done when: test `order` tetap benar (distribusi bobot, cooldown di tail, semua cooling); alokasi per request turun (benchmark).
+- Proof: `go test ./internal/proxy/ -count=1 -run 'TestFailover|TestOrder'`
+- Touches: `internal/proxy/failover.go`, `internal/proxy/proxy_test.go`
+- Depends on: none. Size: S.
+
+### CP-V13-2: Checkpoint setelah E3–E8
+
+- Proof: `make verify && ./scripts/verify.sh && go test -race ./...`
+
+### E9: Cookie `Secure` dari konfigurasi HTTPS
+
+- Does: set `Secure: true` pada `goga_session` dan state cookie saat `GOGA_PUBLIC_URL`/`RedirectURI` ber-skema `https://`; HTTP lokal tetap `Secure: false` agar dev berfungsi.
+- Done when: test dengan konfigurasi https menghasilkan cookie `Secure`; konfigurasi http tetap tidak.
+- Proof: `go test ./internal/console/ -count=1 -run 'TestCookie|TestAuth'`
+- Touches: `internal/console/auth.go`, `internal/console/auth_test.go`
+- Depends on: none. Size: S.
+
+### E10: `safeReturnPath` menolak backslash
+
+- Does: tolak `\` di path (atau validasi via `url.Parse` sehingga `Host == ""`); `/\evil.com` kembali ke `/admin/`.
+- Done when: test `safeReturnPath` untuk `/ok`, `//evil`, `/\evil`, `\\evil`, `http://evil` sesuai.
+- Proof: `go test ./internal/console/ -count=1 -run 'TestSafeReturnPath'`
+- Touches: `internal/console/auth.go`, `internal/console/auth_test.go`
+- Depends on: E9. Size: XS.
+
+### E11: Helper `IN (...)` bersama
+
+- Does: ekstrak builder placeholder `IN (...)` + args ke `platform` (atau `pkg/paging`) dan ganti 8–10 site `strings.Join(placeholders` di `registry`/`access`; perilaku query identik.
+- Done when: semua test `registry`/`access` hijau; `grep -rn 'strings.Join(placeholders' internal` → 0.
+- Proof: `go test ./internal/registry/ ./internal/access/ -count=1 && ! grep -rn 'strings.Join(placeholders' internal`
+- Touches: `internal/platform/platform.go`, `internal/registry/*.go`, `internal/access/virtual_keys.go`
+- Depends on: none. Size: M.
+
+### E12: `clonePtr[T any]` menggantikan `cloneI64`/`cloneStr`
+
+- Does: satu generic `clonePtr[T any]` (atau inline `out := *v; return &out`); `clonePolicy` memakainya.
+- Done when: test `access` hijau; helper lama hilang.
+- Proof: `go test ./internal/access/ -count=1`
+- Touches: `internal/access/virtual_keys.go`
+- Depends on: E11. Size: XS.
+
+### E13: `OpenTestDB` keluar dari binary production
+
+- Does: pindahkan `OpenTestDB` ke file test helper (build tag `//go:build test` atau `platform/testdb_test.go` + helper per-package) sehingga `testing` tidak lagi di-import file production; 6+ pemanggil diperbarui.
+- Done when: `go build ./...` sukses tanpa `testing` di binary (dibuktikan dengan `go version -m`/`strings` atau `go list -deps`), `go test ./...` hijau.
+- Proof: `go test ./... -count=1 && go build -o /tmp/goga ./cmd/goga && ! strings /tmp/goga | grep -q 'testing\.'`
+- Touches: `internal/platform/platform.go`, `internal/platform/testdb_test.go` (baru), 6 test files
+- Depends on: none. Size: S.
+
+### E14: Hapus dead code `mustJSON` + `periods.Valid/Codes/SQLList/join`
+
+- Does: hapus `mustJSON` (assert dipindah ke `MarshalEnvelope` di `proxy_test.go`); hapus `Valid`/`Codes`/`SQLList`/`join` dari `pkg/periods` bila tidak ada pemakai produksi (cek ulang `grep`); `scripts/source-truth-check.sh` tidak bergantung padanya (hardcoded CHECK string).
+- Done when: `go run deadcode ./...` tidak lagi melaporkan symbol-symbol itu; test hijau; `./scripts/source-truth-check.sh` hijau.
+- Proof: `go test ./pkg/periods/ ./internal/proxy/ -count=1 && ./scripts/source-truth-check.sh`
+- Touches: `pkg/periods/periods.go`, `pkg/periods/periods_test.go`, `internal/proxy/handler.go`, `internal/proxy/proxy_test.go`
+- Depends on: none. Size: S.
+
+### E15: Putuskan `openaiapi.ChatRequest`
+
+- Does: sesuai P4 — hapus `ChatRequest` bila tidak ada pemakai (atau tambahkan test yang memakainya sebagai published example); jangan biarkan deklarasi tanpa pemakai.
+- Done when: `grep -rn ChatRequest` hanya mengembalikan pemakai nyata atau kosong; test `openaiapi` hijau.
+- Proof: `go test ./pkg/openaiapi/ -count=1`
+- Touches: `pkg/openaiapi/types.go`, `pkg/openaiapi/errors_test.go`
+- Depends on: E14. Size: XS.
+
+### CP-V13-3: Checkpoint setelah E9–E15
+
+- Proof: `make verify && ./scripts/verify.sh && go test -race ./...`
+
+### E16: UI DRY: `useAdminList`, toast probe, timer copy
+
+- Does: (1) ekstrak `useAdminList` dari `RoutingRules.tsx` dan `VirtualKeys.tsx` (state list/loading/deleting/deleteTarget + `confirmDelete` dengan guard `!deleting`); (2) satukan toast probe `Providers.tsx:299` dan `RuleDialog.tsx:261` ke helper di `lib/probe.ts`; (3) satukan timer copy `DetailSheet.tsx` dan `SecretBlock.tsx` menjadi `useCopyToClipboard`; rebuild bundle `internal/console/static/`.
+- Done when: `bun run build` hijau; `bun test tests` hijau; `ui_test.go` + `ui-parity-check.sh` hijau; tidak ada lagi `setTimeout` copy tanpa cleanup di dua dialog; toast probe hanya satu implementasi.
+- Proof: `(cd internal/console/ui && bun run build && bun test tests) && go test ./internal/console/ -run UI -count=1 && ./scripts/ui-parity-check.sh`
+- Touches: `internal/console/ui/src/hooks/useAdminList.ts` (baru), `ui/src/lib/probe.ts`, `ui/src/pages/RoutingRules.tsx`, `ui/src/pages/VirtualKeys.tsx`, `ui/src/pages/Providers.tsx`, `ui/src/pages/dialogs/RuleDialog.tsx`, `ui/src/pages/dialogs/DetailSheet.tsx`, `ui/src/pages/dialogs/SecretBlock.tsx`, `internal/console/static/`
+- Depends on: E11. Size: L.
+
+### E17: Observability: `slog` di titik kegagalan tak terlihat
+
+- Does: tambah log `slog` di (1) reload snapshot gagal (`registry.go:152` `s.dirty = false`), (2) drop/error failover di proxy, (3) error store di `usagelog` yang selama ini ditelan; tanpa mengubah perilaku.
+- Done when: `go vet ./...` bersih; test proxy/registry/usagelog hijau; log muncul di test yang memicu kegagalan.
+- Proof: `go test ./internal/registry/ ./internal/proxy/ ./internal/usagelog/ -count=1`
+- Touches: `internal/registry/registry.go`, `internal/proxy/failover.go`/`handler.go`, `internal/usagelog/usagelog.go`
+- Depends on: E16. Size: S.
+
+### E18: Docs sinkron + final gate
+
+- Does: sinkronkan `docs/architecture/building-blocks.md` (helper baru `clonePtr`, `InClause`, `useAdminList`, `useCopyToClipboard`), `docs/architecture/fitness.md` bila gate berubah, `docs/architecture/data.md` bila klaim berubah; centang `tasks/todo.md` v13.
+- Done when: docs tidak menyebut pola lama; `tasks/todo.md` v13 tercentang; final gate hijau.
+- Proof: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...`
+- Touches: `docs/architecture/building-blocks.md`, `docs/architecture/fitness.md`, `docs/architecture/data.md`, `tasks/todo.md`
+- Depends on: E17. Size: S.
+
+### Risiko dan mitigasi
+
+| Risiko | Mitigasi |
+|---|---|
+| Scanner top-level `parseChatRequest` salah parse bentuk message baru | Parity test 9 bentuk message sebelum refactor; body invalid → 400 sama seperti sebelumnya |
+| `parseUsage` scanner gagal menemukan `usage` di respons aneh (whitespace, urutan key) | Test parity dengan JSON compact/pretty/urutan berbeda; fallback ke `json.Unmarshal` bila scan gagal |
+| E5 mengubah 200→502 untuk body >32 MB | Sesuai P3; bila owner menolak, minimal drain + warning log, status tetap 200 |
+| E6 menambah `[DONE]` pada 200 kosong | Sesuai O4 dan P2; test stream putus sebelum byte pertama |
+| LRU eviction mengubah semantik cache | Test karakterisasi: 1024 key + burst + load baru; `policies` tetap ≥ 1023, hot key tetap ada |
+| `ReadSlice` rusak untuk line > `sseBuf` | Fallback eksplisit ke `ReadBytes` saat `ErrBufferFull`; test line panjang |
+| `out` scratch di `failover.order` bocor/race | Copy ke caller sebelum unlock; `go test -race ./...` |
+| Cookie `Secure` mematahkan dev HTTP | Hanya aktif bila konfigurasi https; test dua konfigurasi |
+| UI extraction mengubah perilaku guard delete | `!deleting` guard di hook; `bun test` + `ui-parity-check` |
+| Docs drift | `source-truth-check.sh` tetap gate; E18 sinkronkan |
+
+### Catatan
+- Semua unit v12 sudah tercentang sebelum bagian ini ditambahkan; tidak ada unit incomplete yang tertimpa.
+- Tidak ada unit yang mengubah kontrak API, skema DB, atau ADR; semua perbaikan internal + pengetatan security.
+- Urutan: correctness/stability (E1–E2), hot path (E3–E8), security (E9–E10), DRY/dead code (E11–E15), UI (E16), observability (E17), docs (E18).
+
 ## Routing v14 (2027-01-01) — Penutupan seluruh temuan review 2027-01-01 (dead code, DRY, performa, stabilitas)
 
 Restated request: seluruh temuan review 2027-01-01 (dead code `failover.order`, duplikasi scanner JSON/cache snapshot/hook pagination, performa `ValidateAPIKey`/`ListAvailableModels`/`Query`/`scopeDecision`/`clonePolicy`/stream SSE, race window `ScopeDecision`, celah validasi `allowed_ips` saat load) harus ditutup tuntas tanpa sisa — tidak ada temuan yang ditunda, dikecualikan, atau ditandai "follow-up" — dengan `./scripts/verify.sh` hijau di setiap unit.
