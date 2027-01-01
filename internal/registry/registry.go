@@ -92,7 +92,7 @@ func New(db *platform.DB, key []byte) (*Store, error) {
 	s := &Store{db: db, aead: a, reloadTimeout: defaultReloadTimeout, probeTimeout: defaultProbeTimeout}
 	s.conns = &snapshot[[]Connection]{load: s.load, timeout: s.reloadTimeoutValue, failLog: "registry: snapshot reload failed, keeping last snapshot"}
 	s.rules = &snapshot[[]RoutingRule]{load: s.loadRouting, timeout: s.reloadTimeoutValue}
-	s.refs = &snapshot[map[int64]ModelRef]{load: s.loadModelRefs, timeout: s.reloadTimeoutValue, nilOnFail: true}
+	s.refs = &snapshot[map[int64]ModelRef]{load: s.loadModelRefs, timeout: s.reloadTimeoutValue}
 	s.available = &snapshot[[]string]{load: s.loadAvailableModels, timeout: s.reloadTimeoutValue}
 	return s, nil
 }

@@ -793,8 +793,8 @@ func TestProviderModelRefsCacheInvalidated(t *testing.T) {
 	s := newStore(t)
 	ctx := context.Background()
 	p := mustProvider(t, s, "models", conn("sk-models-123456789"))
-	if refs := s.ProviderModelRefsByID(); len(refs) != 0 {
-		t.Fatalf("initial refs = %d, want 0", len(refs))
+	if refs, err := s.ProviderModelRefsByID(); err != nil || len(refs) != 0 {
+		t.Fatalf("initial refs = %v, err = %v, want 0", refs, err)
 	}
 	m1, err := s.AddModel(ctx, p.ID, ModelInput{Model: "gpt-4o"})
 	if err != nil {
@@ -804,19 +804,19 @@ func TestProviderModelRefsCacheInvalidated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	refs := s.ProviderModelRefsByID()
-	if len(refs) != 2 || refs[m1.ID].Model != "gpt-4o" || refs[m2.ID].Model != "gpt-4o-mini" {
+	refs, err := s.ProviderModelRefsByID()
+	if err != nil || len(refs) != 2 || refs[m1.ID].Model != "gpt-4o" || refs[m2.ID].Model != "gpt-4o-mini" {
 		t.Fatalf("refs after add = %+v, want ids %d,%d", refs, m1.ID, m2.ID)
 	}
 	if err := s.DeleteModel(ctx, p.ID, m1.ID); err != nil {
 		t.Fatal(err)
 	}
-	refs = s.ProviderModelRefsByID()
-	if len(refs) != 1 || refs[m2.ID].Model != "gpt-4o-mini" {
+	refs, err = s.ProviderModelRefsByID()
+	if err != nil || len(refs) != 1 || refs[m2.ID].Model != "gpt-4o-mini" {
 		t.Fatalf("refs after delete = %+v, want only %d", refs, m2.ID)
 	}
 	// The map is shared read-only like Snapshot(): no copy per call.
-	if again := s.ProviderModelRefsByID(); reflect.ValueOf(again).UnsafePointer() != reflect.ValueOf(refs).UnsafePointer() {
+	if again, err := s.ProviderModelRefsByID(); err != nil || reflect.ValueOf(again).UnsafePointer() != reflect.ValueOf(refs).UnsafePointer() {
 		t.Fatalf("ProviderModelRefsByID copied the map on a fresh cache call")
 	}
 	// A reload after Invalidate swaps in a new map, so an old map keeps its
@@ -825,18 +825,48 @@ func TestProviderModelRefsCacheInvalidated(t *testing.T) {
 	if _, err := s.AddModel(ctx, p.ID, ModelInput{Model: "gpt-4o"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.ProviderModelRefsByID(); len(got) != 2 || len(old) != 1 {
+	if got, err := s.ProviderModelRefsByID(); err != nil || len(got) != 2 || len(old) != 1 {
 		t.Fatalf("reload = %+v, old = %+v; want a new map, old untouched", got, old)
 	}
-	byID := s.ProviderModelRefsByID()
-	if len(byID) != 2 || byID[m2.ID].Model != "gpt-4o-mini" {
+	byID, err := s.ProviderModelRefsByID()
+	if err != nil || len(byID) != 2 || byID[m2.ID].Model != "gpt-4o-mini" {
 		t.Fatalf("by-id map = %+v, want the two current models", byID)
 	}
 	if _, stale := byID[m1.ID]; stale {
 		t.Fatalf("by-id map kept deleted model %d", m1.ID)
 	}
-	if again := s.ProviderModelRefsByID(); len(again) != len(byID) {
+	if again, err := s.ProviderModelRefsByID(); err != nil || len(again) != len(byID) {
 		t.Fatalf("by-id map changed without a write")
+	}
+}
+
+// K2: a refs reload that fails must keep the last valid map and report the
+// error, so the proxy can answer 503 instead of treating every grant as
+// dangling (403 model_not_allowed).
+func TestProviderModelRefsKeepsLastValidOnError(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	p := mustProvider(t, s, "models", conn("sk-models-123456789"))
+	m, err := s.AddModel(ctx, p.ID, ModelInput{Model: "gpt-4o"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs, err := s.ProviderModelRefsByID()
+	if err != nil || len(refs) != 1 || refs[m.ID].Model != "gpt-4o" {
+		t.Fatalf("refs = %v, err = %v, want one model", refs, err)
+	}
+
+	// Break the loader: a dropped table makes the next reload fail.
+	if _, err := s.db.Exec(`DROP TABLE provider_models`); err != nil {
+		t.Fatalf("DROP TABLE: %v", err)
+	}
+	s.Invalidate()
+	got, err := s.ProviderModelRefsByID()
+	if err == nil {
+		t.Fatal("ProviderModelRefs = nil error on a failed reload, want an error")
+	}
+	if len(got) != 1 || got[m.ID].Model != "gpt-4o" {
+		t.Fatalf("refs after failed reload = %v, want the last valid map kept", got)
 	}
 }
 

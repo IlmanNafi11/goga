@@ -24,9 +24,6 @@ type snapshot[T any] struct {
 	timeout func() time.Duration
 	// failLog is the message logged when load fails, empty to stay silent.
 	failLog string
-	// nilOnFail makes a failed load return the zero value instead of the last
-	// valid one (ProviderModelRefs returns nil when the DB read fails).
-	nilOnFail bool
 }
 
 // get returns the value for generation gen, reloading first when the cached
@@ -75,18 +72,10 @@ func (c *snapshot[T]) getErr(gen uint64) (T, error) {
 		// not stick until Invalidate bumps the generation. The last valid
 		// value is kept, and the next request tries the loader again (plan
 		// v15 H1).
-		if c.nilOnFail {
-			return zeroValue[T](), loadErr
-		}
 		return c.value, loadErr
 	}
 	c.value, c.gen, c.loaded = next, gen, true
 	return next, nil
-}
-
-func zeroValue[T any]() T {
-	var v T
-	return v
 }
 
 // reloadTimeoutValue returns the store's configured bound for a snapshot reload.

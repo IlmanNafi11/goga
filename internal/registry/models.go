@@ -287,8 +287,8 @@ func (s *Store) FindModelID(ctx context.Context, providerID int64, model string)
 // model as dangling. The map is cached per registry generation (loaded once
 // until Invalidate) and shared read-only, like Snapshot(): a reload builds a
 // new map and swaps it, so callers must not mutate it (#32, plan v14 G8).
-func (s *Store) ProviderModelRefsByID() map[int64]ModelRef {
-	return s.refs.get(s.generationNow())
+func (s *Store) ProviderModelRefsByID() (map[int64]ModelRef, error) {
+	return s.refs.getErr(s.generationNow())
 }
 
 func (s *Store) loadModelRefs(ctx context.Context) (map[int64]ModelRef, error) {

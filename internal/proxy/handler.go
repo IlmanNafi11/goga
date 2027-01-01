@@ -179,7 +179,13 @@ func (p *Proxy) Handler() fiber.Handler {
 		}
 		rules, _ := p.registry.RoutingSnapshot()
 		if st.policy.Scope.Restricted {
-			allowed, matchedRule, providers := p.scopeDecision(st.policy, st.model, p.registry.ProviderModelRefsByID(), rules)
+			refs, err := p.registry.ProviderModelRefsByID()
+			if err != nil {
+				st.status, st.errCode = 503, string(openaiapi.CodeAPIKeyStoreUnavailable)
+				p.submitLog(st)
+				return writeError(c, st.id, openaiapi.CodeAPIKeyStoreUnavailable, "penyimpanan apikey tidak tersedia")
+			}
+			allowed, matchedRule, providers := p.scopeDecision(st.policy, st.model, refs, rules)
 			if !allowed {
 				st.status, st.errCode = 403, string(openaiapi.CodeModelNotAllowed)
 				p.submitLog(st)
@@ -552,7 +558,11 @@ func (p *Proxy) ModelsHandler() fiber.Handler {
 		var ids []string
 		if pol.Scope.Restricted {
 			rules, _ := p.registry.RoutingSnapshot()
-			ids = p.scopedModelIDs(pol, p.registry.ProviderModelRefsByID(), rules)
+			refs, err := p.registry.ProviderModelRefsByID()
+			if err != nil {
+				return writeError(c, id, openaiapi.CodeAPIKeyStoreUnavailable, "penyimpanan apikey tidak tersedia")
+			}
+			ids = p.scopedModelIDs(pol, refs, rules)
 		} else {
 			ids, err = p.registry.ListAvailableModels()
 			if err != nil {

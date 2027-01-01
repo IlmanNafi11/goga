@@ -253,11 +253,14 @@ func (l *virtualKeyLookup) providers(providerIDs []int64) map[int64]string {
 }
 
 // refs returns the provider_models.id -> ref map from the registry's cached
-// by-id index, loaded on first use.
+// by-id index, loaded on first use. A failed load is remembered as an empty
+// map for this request only (every grant then reads as dangling); the console
+// is a read path and has no 503 envelope to return here.
 func (l *virtualKeyLookup) refs() map[int64]registry.ModelRef {
 	if l.loaded&lookupLoadedRefs == 0 {
 		l.loaded |= lookupLoadedRefs
-		l.refByID = l.registry.ProviderModelRefsByID()
+		refs, _ := l.registry.ProviderModelRefsByID()
+		l.refByID = refs
 	}
 	return l.refByID
 }

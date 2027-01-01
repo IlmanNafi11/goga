@@ -153,6 +153,41 @@ func TestModelsEndpointSkipsRateLimit(t *testing.T) {
 	}
 }
 
+// K2: when the registry refs map cannot be loaded, a scoped key must get 503
+// apikey_store_unavailable, not 403 model_not_allowed: an empty map is not the
+// same as a model with no grants.
+func TestScopeDecisionDBErrorReturns503(t *testing.T) {
+	up, srv := newModelStub(t, "gpt-4o")
+	e := newEnv(t)
+	_, m1 := e.addGrantedModel(localURL(srv.URL)+"/v1", "p1", "gpt-4o")
+	key := e.createVK(access.VirtualKeyInput{
+		Name:  "scoped",
+		Scope: access.VirtualKeyScopeInput{ProviderModelIDs: []int64{m1}},
+	})
+
+	// Break the refs loader: the next reload fails.
+	if _, err := e.db.Exec(`DROP TABLE provider_models`); err != nil {
+		t.Fatalf("DROP TABLE: %v", err)
+	}
+	e.registry.Invalidate()
+
+	resp := e.chat(chatBody("gpt-4o"), "Bearer "+key)
+	defer resp.Body.Close()
+	if resp.StatusCode != 503 || errorCodeOf(t, resp) != "apikey_store_unavailable" {
+		t.Fatalf("status=%d code=%s, want 503 apikey_store_unavailable", resp.StatusCode, errorCodeOf(t, resp))
+	}
+	if up.calls.Load() != 0 {
+		t.Fatalf("provider called %d times on a refs load failure", up.calls.Load())
+	}
+
+	// O25 for a scoped key is also 503 rather than an empty list.
+	resp = e.do(http.MethodGet, "/v1/models", "", "Bearer "+key)
+	defer resp.Body.Close()
+	if resp.StatusCode != 503 || errorCodeOf(t, resp) != "apikey_store_unavailable" {
+		t.Fatalf("models status=%d code=%s, want 503 apikey_store_unavailable", resp.StatusCode, errorCodeOf(t, resp))
+	}
+}
+
 // Empty list is a valid JSON array, not null.
 func TestModelsEndpointEmptyList(t *testing.T) {
 	e := newEnv(t)
