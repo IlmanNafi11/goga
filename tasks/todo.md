@@ -305,7 +305,7 @@ Checklist dari `plan.md §Routing v16`. Unit maju hanya bila proof command exit 
 - [x] K10 — Cache admin row di sesi console (S, none)
 - [x] K11 — Migrasi memakai satu koneksi ter-pin (S, none)
 - [x] K12 — Batch insert grant + hindari re-read key (S, none)
-- [ ] K13 — Dashboard refresh memakai agregat tunggal (S, none)
+- [x] K13 — Dashboard refresh memakai agregat tunggal (S, none)
 - [ ] **CP-V16-3** — `make verify && ./scripts/verify.sh && go test -race ./...` (setelah K9–K13)
 - [ ] K14 — Dokumentasi keputusan dan sinkronisasi docs (XS, K1–K13)
 - [ ] **CP-V16-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...` (setelah K14)

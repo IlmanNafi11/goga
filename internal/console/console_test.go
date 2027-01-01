@@ -514,6 +514,64 @@ func TestO7ConnectionWeight(t *testing.T) {
 	}
 }
 
+// K13: the dashboard reads both 24 h windows from one conditional aggregate
+// plus the current window's p95 and the recent page, so its own reads stay at
+// four statements before the enrich lookups.
+func TestDashboardQueryCount(t *testing.T) {
+	db := platformtest.OpenCountingDB(t)
+	acc := access.New(db)
+	reg, err := registry.New(db, make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ul := usagelog.New(db, usagelog.Config{FlushInterval: 10 * time.Millisecond})
+	t.Cleanup(ul.Close)
+	k, err := Mount(Deps{Access: acc, Registry: reg, UsageLog: ul, Session: &stubSession{}, Secret: make([]byte, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := fiber.New()
+	app.All("/admin/api/*", k.Handler())
+	app.All("/admin/api", k.Handler())
+	e := &env{t: t, app: app, access: acc, reg: reg, logs: ul, db: db}
+
+	ctx := context.Background()
+	u, err := acc.CreateUser(ctx, "dash@example.com", "Dash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := acc.IssueAPIKey(ctx, u.ID, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	for i, at := range []time.Time{now.Add(-time.Hour), now.Add(-time.Hour - time.Minute), now.Add(-30 * time.Hour)} {
+		if err := ul.Submit(usagelog.LogEvent{
+			RequestID: "req_DQ" + toJS(int64(i)), UserID: u.ID, APIKeyID: key.ID,
+			Endpoint: "/v1/chat/completions", Model: "gpt-4o",
+			Status: 200, Attempts: 1, PromptTokens: 4, CompletionTokens: 1, LatencyMS: 100,
+			StartedAt: at,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ul.Flush()
+
+	before := db.QueryCount()
+	resp, v := e.do(http.MethodGet, "/admin/api/dashboard", "", "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("dashboard = %d %v", resp.StatusCode, v)
+	}
+	used := db.QueryCount() - before
+	if used > 4 {
+		t.Fatalf("dashboard ran %d statements before enrich, want <= 4", used)
+	}
+	if v["total_requests"] != float64(2) || v["previous_total_requests"] != float64(1) {
+		t.Fatalf("dashboard windows = %v", v)
+	}
+}
+
 // O36 (plan v16 K6): one request returns every model of the listed providers,
 // in one query, ordered by provider then model id.
 func TestBatchModelsEndpoint(t *testing.T) {

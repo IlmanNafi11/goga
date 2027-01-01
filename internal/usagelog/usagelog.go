@@ -548,6 +548,105 @@ const summaryAggregateSQL = `
 		       COALESCE(SUM(COALESCE(completion_tokens, 0)), 0)
 		FROM request_log`
 
+// DashboardWindow is O12's dashboard read: the aggregate over [from, to) and
+// the aggregate over the equally long window before it, in one query. The
+// dashboard needs both for its comparison line; two SummaryWindow calls cost
+// two aggregate scans plus the p95 scan, and a conditional SUM(CASE …) returns
+// both aggregates from one pass (plan v16 K13).
+type DashboardWindow struct {
+	Current  Summary
+	Previous Summary
+}
+
+// dashboardAggregateSQL reads both windows in one pass over the covering
+// index: every column it touches is in idx_rl_cover (plan v15 H9).
+const dashboardAggregateSQL = `
+		SELECT
+		       COALESCE(SUM(CASE WHEN started_at >= ? THEN 1 ELSE 0 END), 0),
+		       COALESCE(SUM(CASE WHEN started_at >= ? AND status = 200 AND error_code = '' THEN 1 ELSE 0 END), 0),
+		       AVG(CASE WHEN started_at >= ? THEN latency_ms END),
+		       COALESCE(SUM(CASE WHEN started_at >= ? THEN COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0) ELSE 0 END), 0),
+		       COALESCE(SUM(CASE WHEN started_at >= ? THEN COALESCE(prompt_tokens, 0) ELSE 0 END), 0),
+		       COALESCE(SUM(CASE WHEN started_at >= ? THEN COALESCE(completion_tokens, 0) ELSE 0 END), 0),
+		       COALESCE(SUM(CASE WHEN started_at < ? THEN 1 ELSE 0 END), 0),
+		       COALESCE(SUM(CASE WHEN started_at < ? AND status = 200 AND error_code = '' THEN 1 ELSE 0 END), 0),
+		       AVG(CASE WHEN started_at < ? THEN latency_ms END),
+		       COALESCE(SUM(CASE WHEN started_at < ? THEN COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0) ELSE 0 END), 0)
+		FROM request_log
+		WHERE started_at >= ? AND started_at < ?`
+
+// DashboardSummary returns the aggregate for [from, to) and for the window
+// [from-window, from) in one query, plus the current window's p95 (nearest
+// rank) in a second. The previous window's p95 is not computed: O12's
+// comparison line only reads its aggregates.
+func (s *Store) DashboardSummary(ctx context.Context, from, to time.Time) (DashboardWindow, error) {
+	if !from.IsZero() && !to.IsZero() && from.After(to) {
+		return DashboardWindow{}, fmt.Errorf("%w: from is after to", ErrValidation)
+	}
+	if from.IsZero() || to.IsZero() {
+		return DashboardWindow{}, fmt.Errorf("%w: dashboard needs both bounds", ErrValidation)
+	}
+	prevFrom := from.Add(-(to.Sub(from)))
+	fromArg, toArg, prevArg := platform.FormatTS(from), platform.FormatTS(to), platform.FormatTS(prevFrom)
+
+	var out DashboardWindow
+	var curAvg, prevAvg *float64
+	err := s.db.QueryRowContext(ctx, dashboardAggregateSQL,
+		fromArg, fromArg, fromArg, fromArg, fromArg, fromArg,
+		fromArg, fromArg, fromArg, fromArg,
+		prevArg, toArg,
+	).Scan(
+		&out.Current.TotalRequests, &out.Current.SuccessRequests, &curAvg,
+		&out.Current.TotalTokens, &out.Current.PromptTokens, &out.Current.CompletionTokens,
+		&out.Previous.TotalRequests, &out.Previous.SuccessRequests, &prevAvg,
+		&out.Previous.TotalTokens,
+	)
+	if err != nil {
+		return DashboardWindow{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	if curAvg != nil {
+		out.Current.AvgLatencyMS = int64(*curAvg + 0.5)
+	}
+	if prevAvg != nil {
+		out.Previous.AvgLatencyMS = int64(*prevAvg + 0.5)
+	}
+	if out.Current.TotalRequests > 0 {
+		p95, err := s.p95Latency(ctx, from, to, out.Current.TotalRequests)
+		if err != nil {
+			return DashboardWindow{}, err
+		}
+		out.Current.P95LatencyMS = p95
+	}
+	return out, nil
+}
+
+// p95Latency is the nearest-rank p95 over [from, to): index ceil(0.95*n)-1 in
+// latency_ms order. INDEXED BY pins the read to the (latency_ms, started_at)
+// index: without ANALYZE, SQLite prefers idx_rl_started and sorts the whole
+// window (2.5 s at 1M rows vs 67 ms in index order). The index is created by
+// schema v8 and by migrateV7toV8 (#21).
+func (s *Store) p95Latency(ctx context.Context, from, to time.Time, total int64) (int64, error) {
+	where, args, err := windowWhere(from, to, false)
+	if err != nil {
+		return 0, err
+	}
+	if where == "" {
+		where = "1=1"
+	}
+	rank := (95*total + 99) / 100 // 1-based rank
+	if rank < 1 {
+		rank = 1
+	}
+	var p95 int64
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT latency_ms FROM request_log INDEXED BY idx_rl_latency_started WHERE `+where+`
+		ORDER BY latency_ms ASC LIMIT 1 OFFSET ?`, append(args, rank-1)...).
+		Scan(&p95); err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return p95, nil
+}
+
 // SummaryWindowWithP95 is SummaryWindow with the p95 latency scan optional;
 // callers that only need aggregates (e.g. the previous-window comparison)
 // pass false to skip the extra query and leave P95LatencyMS at 0.
@@ -570,21 +669,9 @@ func (s *Store) SummaryWindowWithP95(ctx context.Context, from, to time.Time, wi
 		out.AvgLatencyMS = int64(*avg + 0.5)
 	}
 	if withP95 && out.TotalRequests > 0 {
-		// Nearest-rank p95: index ceil(0.95*n)-1 in latency_ms order.
-		rank := (95*out.TotalRequests + 99) / 100 // 1-based rank
-		if rank < 1 {
-			rank = 1
-		}
-		var p95 int64
-		// INDEXED BY pins the p95 read to the (latency_ms, started_at) index:
-		// without ANALYZE, SQLite prefers idx_rl_started and sorts the whole
-		// window (2.5 s at 1M rows vs 67 ms in index order). The index is
-		// created by schema v8 and by migrateV7toV8 (#21).
-		if err := s.db.QueryRowContext(ctx, `
-			SELECT latency_ms FROM request_log INDEXED BY idx_rl_latency_started WHERE `+where+`
-			ORDER BY latency_ms ASC LIMIT 1 OFFSET ?`, append(args, rank-1)...).
-			Scan(&p95); err != nil {
-			return Summary{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		p95, err := s.p95Latency(ctx, from, to, out.TotalRequests)
+		if err != nil {
+			return Summary{}, err
 		}
 		out.P95LatencyMS = p95
 	}

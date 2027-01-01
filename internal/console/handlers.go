@@ -414,15 +414,13 @@ func (k *Console) putProvider(c fiber.Ctx, id int64) error {
 // is the single error envelope, never partial fake numbers.
 func (k *Console) handleDashboard(c fiber.Ctx) error {
 	now := time.Now().UTC()
-	sum, err := k.deps.UsageLog.SummaryWindow(c.Context(), now.Add(-24*time.Hour), now)
+	// Both 24 h windows come from one conditional aggregate; only the current
+	// window's p95 is computed (plan v16 K13).
+	win, err := k.deps.UsageLog.DashboardSummary(c.Context(), now.Add(-24*time.Hour), now)
 	if err != nil {
 		return k.failUsage(c, err)
 	}
-	// Previous window only feeds the comparison aggregates; skip its p95 scan.
-	prev, err := k.deps.UsageLog.SummaryWindowWithP95(c.Context(), now.Add(-48*time.Hour), now.Add(-24*time.Hour), false)
-	if err != nil {
-		return k.failUsage(c, err)
-	}
+	sum, prev := win.Current, win.Previous
 	page, err := k.deps.UsageLog.Query(c.Context(), usagelog.QueryFilter{Limit: 10})
 	if err != nil {
 		return k.failUsage(c, err)
