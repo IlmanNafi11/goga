@@ -128,6 +128,18 @@ func TestLogEnrichmentAndDashboardMetrics(t *testing.T) {
 			t.Fatalf("logs summary %s = %d %v, want 422 validation_failed", q, resp.StatusCode, v)
 		}
 	}
+	// Both log endpoints share one from/to parser and word the 422 the same.
+	for _, q := range []struct{ path, query, wantMsg string }{
+		{"/admin/api/logs/summary", "from=yesterday", "from harus RFC3339"},
+		{"/admin/api/logs/summary", "to=nope", "to harus RFC3339"},
+		{"/admin/api/logs", "from=yesterday", "from harus RFC3339"},
+		{"/admin/api/logs", "to=nope", "to harus RFC3339"},
+	} {
+		resp, v = e.do(http.MethodGet, q.path+"?"+q.query, "", "ok")
+		if resp.StatusCode != 422 || v["error"].(map[string]any)["message"] != q.wantMsg {
+			t.Fatalf("%s?%s = %d %v, want 422 %q", q.path, q.query, resp.StatusCode, v, q.wantMsg)
+		}
+	}
 	resp, v = e.do(http.MethodGet, "/admin/api/logs/summary", "", "")
 	if resp.StatusCode != 401 || errorCode(t, v) != "unauthorized_admin" {
 		t.Fatalf("logs summary without session = %d %v", resp.StatusCode, v)

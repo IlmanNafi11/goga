@@ -7,6 +7,7 @@ package console
 import (
 	"errors"
 	"strconv"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 
@@ -63,6 +64,29 @@ func (k *Console) parseIDOrFail(c fiber.Ctx, raw, msg string, allowZero bool) (i
 		return 0, false, failCode(c, 422, openaiapi.CodeValidationFailed, msg)
 	}
 	return id, true, nil
+}
+
+// parseTimeRange reads the optional RFC3339 "from" and "to" query bounds into
+// from and to; an absent bound leaves the caller's default in place. ok=false
+// means the 422 answer is already written and the caller must return err.
+// O8 and O32 share it, so both word the validation error the same (plan v15
+// H7).
+func parseTimeRange(c fiber.Ctx, from, to *time.Time) (bool, error) {
+	for _, b := range []struct {
+		name string
+		dst  *time.Time
+	}{{"from", from}, {"to", to}} {
+		v := c.Query(b.name)
+		if v == "" {
+			continue
+		}
+		ts, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			return false, failCode(c, 422, openaiapi.CodeValidationFailed, b.name+" harus RFC3339")
+		}
+		*b.dst = ts
+	}
+	return true, nil
 }
 
 // notFound answers 404 not_found for an unknown admin resource.

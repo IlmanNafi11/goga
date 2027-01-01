@@ -482,17 +482,8 @@ func (k *Console) handleLogs(c fiber.Ctx) error {
 		}
 		f.Limit = n
 	}
-	for _, p := range []struct {
-		name string
-		dst  *time.Time
-	}{{"from", &f.From}, {"to", &f.To}} {
-		if v, ok := parse(p.name); ok {
-			ts, err := time.Parse(time.RFC3339, v)
-			if err != nil {
-				return failCode(c, 422, openaiapi.CodeValidationFailed, p.name+" harus RFC3339")
-			}
-			*p.dst = ts
-		}
+	if ok, err := parseTimeRange(c, &f.From, &f.To); !ok {
+		return err
 	}
 	page, err := k.deps.UsageLog.Query(c.Context(), f)
 	if err != nil {

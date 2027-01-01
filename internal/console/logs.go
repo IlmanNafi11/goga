@@ -84,17 +84,8 @@ func (k *Console) enrichLogRows(ctx context.Context, rows []usagelog.LogRow) {
 func (k *Console) handleLogsSummary(c fiber.Ctx) error {
 	now := time.Now().UTC()
 	from, to := now.Add(-24*time.Hour), now
-	for _, p := range []struct {
-		name string
-		dst  *time.Time
-	}{{"from", &from}, {"to", &to}} {
-		if v := c.Query(p.name); v != "" {
-			ts, err := time.Parse(time.RFC3339, v)
-			if err != nil {
-				return failCode(c, 422, openaiapi.CodeValidationFailed, p.name+" harus RFC3339")
-			}
-			*p.dst = ts
-		}
+	if ok, err := parseTimeRange(c, &from, &to); !ok {
+		return err
 	}
 	if from.After(to) {
 		return failCode(c, 422, openaiapi.CodeValidationFailed, "from tidak boleh setelah to")
