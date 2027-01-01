@@ -44,40 +44,18 @@ func discoveryFailure(providerID int64, total int, code, message string) ModelDi
 	}
 }
 
-func classifyDiscoveryStatus(status int) (string, string) {
-	switch status {
-	case http.StatusUnauthorized:
-		return "invalid_api_key", "API key rejected."
-	case http.StatusNotFound:
-		return "not_found", "Model list not found at this provider."
-	case http.StatusTooManyRequests:
-		return "rate_limited", "Rate limited by provider."
-	default:
-		return "provider_unavailable", fmt.Sprintf("Upstream returned %d.", status)
-	}
-}
-
-func modelTotal(ctx context.Context, s *Store, providerID int64) (int, error) {
-	var n int64
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM provider_models WHERE provider_id = ?`, providerID).Scan(&n)
-	if err != nil {
-		return 0, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-	}
-	return int(n), nil
-}
-
 // DiscoverModels fetches one provider's /models through one enabled connection
 // and fully synchronises provider_models in one transaction. Rows present on
 // both sides are untouched, so manual context/costs survive. It never writes
 // request_log and never changes proxy cooldown state.
 func (s *Store) DiscoverModels(ctx context.Context, providerID int64) (ModelDiscovery, error) {
-	if err := s.providerExists(ctx, providerID); err != nil {
-		return ModelDiscovery{}, err
-	}
-	total, err := modelTotal(ctx, s, providerID)
+	// The provider's existence and its model count come back from one
+	// statement (plan v16 K8); a missing provider is ErrNotFound.
+	total64, err := s.providerModelTotal(ctx, providerID)
 	if err != nil {
 		return ModelDiscovery{}, err
 	}
+	total := int(total64)
 
 	conns, err := s.probeConnections(ctx, providerID)
 	if err != nil {
@@ -109,7 +87,7 @@ func (s *Store) DiscoverModels(ctx context.Context, providerID int64) (ModelDisc
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		code, message := classifyDiscoveryStatus(resp.StatusCode)
+		code, message := classifyUpstreamStatus(resp.StatusCode, "Model list not found at this provider.")
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
 		return discoveryFailure(providerID, total, code, message), nil
 	}
@@ -187,16 +165,16 @@ func (s *Store) DiscoverModels(ctx context.Context, providerID int64) (ModelDisc
 	}
 	added := len(toAdd)
 	if len(toAdd) > 0 {
-		placeholders := make([]string, len(toAdd))
-		args := make([]any, 0, 3*len(toAdd))
+		valueGroups := make([]string, len(toAdd))
+		args := make([]any, 0, 4*len(toAdd))
 		for i, id := range toAdd {
-			placeholders[i] = "(?,?,NULL,NULL,NULL,NULL,NULL,?,?)"
+			valueGroups[i] = "(?,?,NULL,NULL,NULL,NULL,NULL,?,?)"
 			args = append(args, providerID, id, ts, ts)
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO provider_models
 				(provider_id, model, context_tokens, input_cost_usd, output_cost_usd, cache_read_usd, cache_write_usd, created_at, updated_at)
-			VALUES `+strings.Join(placeholders, ","), args...); err != nil {
+			VALUES `+strings.Join(valueGroups, ","), args...); err != nil {
 			return ModelDiscovery{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 	}
@@ -209,14 +187,9 @@ func (s *Store) DiscoverModels(ctx context.Context, providerID int64) (ModelDisc
 	}
 	removed := len(toRemove)
 	if len(toRemove) > 0 {
-		placeholders := make([]string, len(toRemove))
-		args := make([]any, 0, len(toRemove)+1)
-		args = append(args, providerID)
-		for i, model := range toRemove {
-			placeholders[i] = "?"
-			args = append(args, model)
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM provider_models WHERE provider_id = ? AND model IN (`+strings.Join(placeholders, ",")+`)`, args...); err != nil {
+		in, args := platform.InClause(toRemove)
+		args = append([]any{providerID}, args...)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM provider_models WHERE provider_id = ? AND model IN (`+in+`)`, args...); err != nil {
 			return ModelDiscovery{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 	}

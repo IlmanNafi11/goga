@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"goga/internal/access"
 	"goga/internal/registry"
 )
 
@@ -113,6 +114,77 @@ func TestModelsEndpoint(t *testing.T) {
 	// /v1/models never writes request_log.
 	if rows := e.logRows(); len(rows) != 0 {
 		t.Fatalf("request_log rows = %d, want 0", len(rows))
+	}
+}
+
+// G12: O25 does not pass checkVirtualKey. A key whose request limit is already
+// exhausted (429 on chat) still lists models: the endpoint enforces auth and
+// scope only, per the documented contract.
+func TestModelsEndpointSkipsRateLimit(t *testing.T) {
+	_, srv := newModelStub(t, "gpt-4o")
+	e := newEnv(t)
+	_, m1 := e.addGrantedModel(localURL(srv.URL)+"/v1", "p1", "gpt-4o")
+	key := e.createVK(access.VirtualKeyInput{
+		Name:  "limited",
+		Scope: access.VirtualKeyScopeInput{ProviderModelIDs: []int64{m1}},
+		Limits: access.VirtualKeyLimitsInput{
+			MaxRequests: new(int64(1)), MaxRequestsPeriod: new("1m"),
+		},
+	})
+	// First chat uses the one allowed request.
+	resp := e.chat(chatBody("gpt-4o"), "Bearer "+key)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("first chat = %d, want 200", resp.StatusCode)
+	}
+	// Second chat is rate limited.
+	resp = e.chat(chatBody("gpt-4o"), "Bearer "+key)
+	resp.Body.Close()
+	if resp.StatusCode != 429 {
+		t.Fatalf("second chat = %d, want 429", resp.StatusCode)
+	}
+	// /v1/models is not rate limited.
+	for range 3 {
+		resp := e.do(http.MethodGet, "/v1/models", "", "Bearer "+key)
+		resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("GET /v1/models = %d, want 200 (no rate limit on O25)", resp.StatusCode)
+		}
+	}
+}
+
+// K2: when the registry refs map cannot be loaded, a scoped key must get 503
+// apikey_store_unavailable, not 403 model_not_allowed: an empty map is not the
+// same as a model with no grants.
+func TestScopeDecisionDBErrorReturns503(t *testing.T) {
+	up, srv := newModelStub(t, "gpt-4o")
+	e := newEnv(t)
+	_, m1 := e.addGrantedModel(localURL(srv.URL)+"/v1", "p1", "gpt-4o")
+	key := e.createVK(access.VirtualKeyInput{
+		Name:  "scoped",
+		Scope: access.VirtualKeyScopeInput{ProviderModelIDs: []int64{m1}},
+	})
+
+	// Break the refs loader: the next reload fails.
+	if _, err := e.db.Exec(`DROP TABLE provider_models`); err != nil {
+		t.Fatalf("DROP TABLE: %v", err)
+	}
+	e.registry.Invalidate()
+
+	resp := e.chat(chatBody("gpt-4o"), "Bearer "+key)
+	defer resp.Body.Close()
+	if resp.StatusCode != 503 || errorCodeOf(t, resp) != "apikey_store_unavailable" {
+		t.Fatalf("status=%d code=%s, want 503 apikey_store_unavailable", resp.StatusCode, errorCodeOf(t, resp))
+	}
+	if up.calls.Load() != 0 {
+		t.Fatalf("provider called %d times on a refs load failure", up.calls.Load())
+	}
+
+	// O25 for a scoped key is also 503 rather than an empty list.
+	resp = e.do(http.MethodGet, "/v1/models", "", "Bearer "+key)
+	defer resp.Body.Close()
+	if resp.StatusCode != 503 || errorCodeOf(t, resp) != "apikey_store_unavailable" {
+		t.Fatalf("models status=%d code=%s, want 503 apikey_store_unavailable", resp.StatusCode, errorCodeOf(t, resp))
 	}
 }
 

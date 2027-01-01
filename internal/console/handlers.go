@@ -414,15 +414,13 @@ func (k *Console) putProvider(c fiber.Ctx, id int64) error {
 // is the single error envelope, never partial fake numbers.
 func (k *Console) handleDashboard(c fiber.Ctx) error {
 	now := time.Now().UTC()
-	sum, err := k.deps.UsageLog.SummaryWindow(c.Context(), now.Add(-24*time.Hour), now)
+	// Both 24 h windows come from one conditional aggregate; only the current
+	// window's p95 is computed (plan v16 K13).
+	win, err := k.deps.UsageLog.DashboardSummary(c.Context(), now.Add(-24*time.Hour), now)
 	if err != nil {
 		return k.failUsage(c, err)
 	}
-	// Previous window only feeds the comparison aggregates; skip its p95 scan.
-	prev, err := k.deps.UsageLog.SummaryWindowWithP95(c.Context(), now.Add(-48*time.Hour), now.Add(-24*time.Hour), false)
-	if err != nil {
-		return k.failUsage(c, err)
-	}
+	sum, prev := win.Current, win.Previous
 	page, err := k.deps.UsageLog.Query(c.Context(), usagelog.QueryFilter{Limit: 10})
 	if err != nil {
 		return k.failUsage(c, err)
@@ -482,17 +480,8 @@ func (k *Console) handleLogs(c fiber.Ctx) error {
 		}
 		f.Limit = n
 	}
-	for _, p := range []struct {
-		name string
-		dst  *time.Time
-	}{{"from", &f.From}, {"to", &f.To}} {
-		if v, ok := parse(p.name); ok {
-			ts, err := time.Parse(time.RFC3339, v)
-			if err != nil {
-				return failCode(c, 422, openaiapi.CodeValidationFailed, p.name+" harus RFC3339")
-			}
-			*p.dst = ts
-		}
+	if ok, err := parseTimeRange(c, &f.From, &f.To); !ok {
+		return err
 	}
 	page, err := k.deps.UsageLog.Query(c.Context(), f)
 	if err != nil {
@@ -500,6 +489,33 @@ func (k *Console) handleLogs(c fiber.Ctx) error {
 	}
 	k.enrichLogRows(c.Context(), page.Rows)
 	return c.JSON(page)
+}
+
+// handleModelsBatch is O36: GET /admin/api/models?provider_ids=1,2 returns
+// every model of the listed providers in one query, so a dialog that needs the
+// model list of every provider costs one request instead of one per provider
+// (plan v16 K6).
+func (k *Console) handleModelsBatch(c fiber.Ctx) error {
+	raw := strings.TrimSpace(c.Query("provider_ids"))
+	ids := make([]int64, 0)
+	if raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			id, err := strconv.ParseInt(part, 10, 64)
+			if err != nil || id <= 0 {
+				return failCode(c, 422, openaiapi.CodeValidationFailed, "provider_ids harus daftar id provider yang valid")
+			}
+			ids = append(ids, id)
+		}
+	}
+	models, err := k.deps.Registry.ListModelsBatch(c.Context(), ids)
+	if err != nil {
+		return k.failRegistry(c, err)
+	}
+	return c.JSON(fiber.Map{"models": models})
 }
 
 // handleProviderModels is O14-O17: list, add, update, delete provider models.

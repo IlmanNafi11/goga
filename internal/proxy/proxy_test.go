@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 
 	"goga/internal/access"
 	"goga/internal/platform"
+	"goga/internal/platform/platformtest"
 	"goga/internal/registry"
 	"goga/internal/usagelog"
 	"goga/pkg/openaiapi"
@@ -76,7 +78,7 @@ func newEnv(t *testing.T, timeouts ...Timeouts) *testEnv {
 // that need the async writer to hold a batch longer than the default.
 func newEnvWithLogConfig(t *testing.T, logCfg usagelog.Config, timeouts ...Timeouts) *testEnv {
 	t.Helper()
-	db := platform.OpenTestDB(t)
+	db := platformtest.OpenDB(t)
 
 	acc := access.New(db)
 	u, err := acc.CreateUser(context.Background(), "dev@example.com", "Dev")
@@ -212,6 +214,43 @@ func completionJSON(w http.ResponseWriter, model string) {
 }
 
 // --- tests ----------------------------------------------------------------
+
+// K1: an upstream that flushes headers then stalls the body must not hang the
+// non-stream path: the read is bounded by the idle timeout, the attempt fails
+// over to the next candidate, and the request finishes fast.
+func TestNonStreamBodyStallFailsOver(t *testing.T) {
+	stall := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(200)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done() // header sent, body never arrives
+	}}
+	stallSrv := httptest.NewServer(stall)
+	defer stallSrv.Close()
+	good := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) { completionJSON(w, "m") }}
+	goodSrv := httptest.NewServer(good)
+	defer goodSrv.Close()
+
+	e := newEnv(t, Timeouts{Connect: 300 * time.Millisecond, Idle: 300 * time.Millisecond})
+	e.addProvider(localURL(stallSrv.URL)+"/v1", "sk-stall-123456789")
+	e.addProvider(localURL(goodSrv.URL)+"/v1", "sk-good-123456789")
+
+	start := time.Now()
+	resp := e.chat(goodBody, e.bearer())
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatalf("stalled body was not bounded: %v", elapsed)
+	}
+	if resp.StatusCode != 200 || !strings.Contains(string(body), `"chat.completion"`) {
+		t.Fatalf("status=%d body=%s, want failover to the good provider", resp.StatusCode, body)
+	}
+	row := e.waitLog(1)[0]
+	if row["attempts"] != float64(2) {
+		t.Fatalf("attempts = %v, want 2", row["attempts"])
+	}
+}
 
 func TestNonStreamSuccess(t *testing.T) {
 	up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) { completionJSON(w, "m") }}
@@ -419,9 +458,16 @@ func TestExhaustedFailover(t *testing.T) {
 	for i, srv := range servers {
 		e.addProvider(localURL(srv.URL)+"/v1", strings.Repeat("sk-"+string(rune('a'+i))+"-", 2)+"12345")
 	}
+	var logged strings.Builder
+	restore := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(restore)
 	resp := e.chat(goodBody, e.bearer())
 	if resp.StatusCode != 502 || decodeError(t, resp)["code"] != "provider_unavailable" {
 		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	if !strings.Contains(logged.String(), "all connections failed") {
+		t.Errorf("failover exhaustion was not logged; got %q", logged.String())
 	}
 	var total int64
 	for _, srv := range servers {
@@ -633,6 +679,14 @@ func TestRequestIDNotCorruptedByReuse(t *testing.T) {
 	}
 }
 
+// ordered collects orderEach's candidates for the tests that assert on the
+// returned slice.
+func ordered(f *failover, conns []registry.Connection, live []registry.Connection) []registry.Connection {
+	var out []registry.Connection
+	f.orderEach(conns, live, nil, func(c registry.Connection) { out = append(out, c) })
+	return out
+}
+
 // Selection state for connections that no longer exist must not be retained
 // forever: after ordering with connections 1,2 then 1,3, id 2 is pruned from
 // f.weights and the weighted distribution over 1,3 stays correct.
@@ -642,12 +696,12 @@ func TestFailoverPrunesWeightsForRemovedConnections(t *testing.T) {
 	c2 := registry.Connection{ID: 2, Weight: 20}
 	c3 := registry.Connection{ID: 3, Weight: 30}
 
-	f.order([]registry.Connection{c1, c2}, []registry.Connection{c1, c2})
+	ordered(f, []registry.Connection{c1, c2}, []registry.Connection{c1, c2})
 	if _, ok := f.weights[2]; !ok {
 		t.Fatal("connection 2 missing from weights before removal")
 	}
 	// Connection 2 is removed; ordering the new set must prune it.
-	f.order([]registry.Connection{c1, c3}, []registry.Connection{c1, c3})
+	ordered(f, []registry.Connection{c1, c3}, []registry.Connection{c1, c3})
 	if _, ok := f.weights[2]; ok {
 		t.Fatalf("weights still retain removed connection 2: %v", f.weights)
 	}
@@ -657,7 +711,7 @@ func TestFailoverPrunesWeightsForRemovedConnections(t *testing.T) {
 	f = newFailover(time.Minute)
 	counts := map[int64]int{}
 	for range 400 {
-		got := f.order([]registry.Connection{c1, c3}, []registry.Connection{c1, c3})
+		got := ordered(f, []registry.Connection{c1, c3}, []registry.Connection{c1, c3})
 		counts[got[0].ID]++
 	}
 	if counts[1] != 100 || counts[3] != 300 {
@@ -676,8 +730,8 @@ func TestFailoverWeightsKeptAcrossHopSubsets(t *testing.T) {
 		{ID: 3, Weight: 10},
 	}
 	// A hop subset of provider A, then a hop subset of provider B.
-	f.order([]registry.Connection{live[0], live[1]}, live)
-	f.order([]registry.Connection{live[2]}, live)
+	ordered(f, []registry.Connection{live[0], live[1]}, live)
+	ordered(f, []registry.Connection{live[2]}, live)
 	for _, id := range []int64{1, 2} {
 		if _, ok := f.weights[id]; !ok {
 			t.Fatalf("hop-subset pruning dropped weight state for connection %d: %v", id, f.weights)
@@ -687,26 +741,25 @@ func TestFailoverWeightsKeptAcrossHopSubsets(t *testing.T) {
 	// Distribution over 300 calls on the first hop stays 100/200.
 	var hits [2]int
 	for range 300 {
-		ordered := f.order([]registry.Connection{live[0], live[1]}, live)
-		if ordered[0].ID == 1 {
+		got := ordered(f, []registry.Connection{live[0], live[1]}, live)
+		if got[0].ID == 1 {
 			hits[0]++
 		} else {
 			hits[1]++
 		}
-		f.order([]registry.Connection{live[2]}, live)
+		ordered(f, []registry.Connection{live[2]}, live)
 	}
 	if hits[0] != 100 || hits[1] != 200 {
 		t.Fatalf("hits = %d/%d, want 100/200 (weight 10:20)", hits[0], hits[1])
 	}
 }
 
-// R12-0 characterization: mustJSON marshals envelopes exactly as the
-// internal_error fallback literal in handler.go (empty request id); R12-2
-// moves both behind openaiapi.MarshalEnvelope without changing bytes.
+// R12-0 characterization: MarshalEnvelope serializes envelopes exactly as the
+// internal_error fallback literal in handler.go (empty request id).
 func TestMustJSONEnvelopeBytes(t *testing.T) {
-	got := mustJSON(openaiapi.NewError("", openaiapi.CodeInternalError, "internal"))
+	got := openaiapi.MarshalEnvelope(openaiapi.NewError("", openaiapi.CodeInternalError, "internal"))
 	want := `{"error":{"message":"internal","type":"server_error","code":"internal_error","param":null,"request_id":""}}`
 	if string(got) != want {
-		t.Fatalf("mustJSON envelope = %s, want %s", got, want)
+		t.Fatalf("MarshalEnvelope = %s, want %s", got, want)
 	}
 }

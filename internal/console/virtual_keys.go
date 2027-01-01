@@ -161,10 +161,20 @@ func (k *Console) createVirtualKey(c fiber.Ctx) error {
 	if err != nil {
 		return k.failAccess(c, err)
 	}
-	view, err := k.getVirtualKey(c, issued.ID)
-	if err != nil {
-		return k.failAccess(c, err)
-	}
+	// CreateVirtualKey already returns the created row, so the response is
+	// built from it: no second GetVirtualKey after the write (plan v16 K12).
+	view := k.buildVirtualKeyView(access.VirtualKeyView{
+		ID:           issued.ID,
+		UserID:       issued.UserID,
+		Name:         issued.Name,
+		APIKeyPrefix: issued.APIKeyPrefix,
+		Status:       issued.Status,
+		ExpiresAt:    issued.ExpiresAt,
+		Scope:        issued.Scope,
+		Limits:       issued.Limits,
+		AllowedIPs:   issued.AllowedIPs,
+		CreatedAt:    issued.CreatedAt,
+	}, k.newVirtualKeyLookup(c))
 	c.Status(201)
 	return c.JSON(issuedVirtualKeyView{
 		ID:           view.ID,
@@ -252,17 +262,15 @@ func (l *virtualKeyLookup) providers(providerIDs []int64) map[int64]string {
 	return l.providerNames
 }
 
-// refs returns the provider_models.id -> ref map, loading it on first use.
+// refs returns the provider_models.id -> ref map from the registry's cached
+// by-id index, loaded on first use. A failed load is remembered as an empty
+// map for this request only (every grant then reads as dangling); the console
+// is a read path and has no 503 envelope to return here.
 func (l *virtualKeyLookup) refs() map[int64]registry.ModelRef {
 	if l.loaded&lookupLoadedRefs == 0 {
 		l.loaded |= lookupLoadedRefs
-		refs := l.registry.ProviderModelRefs()
-		if len(refs) > 0 {
-			l.refByID = make(map[int64]registry.ModelRef, len(refs))
-			for _, r := range refs {
-				l.refByID[r.ID] = r
-			}
-		}
+		refs, _ := l.registry.ProviderModelRefsByID()
+		l.refByID = refs
 	}
 	return l.refByID
 }
@@ -370,7 +378,8 @@ func (k *Console) buildVirtualKeyView(kv access.VirtualKeyView, lookup *virtualK
 	}
 }
 
-// appendUniqueInt64 appends id unless already present (small grant lists).
+// appendUniqueInt64 appends id unless already present. Call lists are small
+// (grant lists, one log page), so a linear scan beats a set allocation.
 func appendUniqueInt64(list []int64, id int64) []int64 {
 	for _, v := range list {
 		if v == id {
@@ -464,20 +473,51 @@ func decodeVirtualKeyBody(raw []byte, allowUser bool) (virtualKeyBody, error) {
 func (k *Console) resolveVirtualKeyInput(c fiber.Ctx, body virtualKeyBody) (access.VirtualKeyInput, error) {
 	ctx := c.Context()
 	scope := access.VirtualKeyScopeInput{}
-	seenPM := make(map[int64]struct{})
+
+	// Shape errors first, in input order, before any query: the same answer a
+	// per-item lookup would give.
 	for _, pair := range body.pmPairs {
 		if pair.ProviderID <= 0 {
 			return access.VirtualKeyInput{}, fmt.Errorf("%w: provider_id wajib diisi", access.ErrValidation)
 		}
-		if _, err := k.deps.Registry.GetProvider(ctx, pair.ProviderID); err != nil {
-			if errors.Is(err, registry.ErrNotFound) {
-				return access.VirtualKeyInput{}, registryError{err: registry.ErrNotFound}
-			}
-			return access.VirtualKeyInput{}, err
+	}
+	for _, id := range body.ruleIDs {
+		if id <= 0 {
+			return access.VirtualKeyInput{}, fmt.Errorf("%w: routing rule id tidak valid", access.ErrValidation)
 		}
-		modelID, err := k.findProviderModelID(c, pair.ProviderID, pair.Model)
-		if err != nil {
-			return access.VirtualKeyInput{}, err
+	}
+
+	// One batched validation for every target: at most one query per category
+	// instead of two or more per grant (plan v16 K4).
+	providerIDs := make([]int64, 0, len(body.pmPairs))
+	pairs := make([]registry.GrantPair, 0, len(body.pmPairs))
+	for _, pair := range body.pmPairs {
+		providerIDs = appendUniqueInt64(providerIDs, pair.ProviderID)
+		pairs = append(pairs, registry.GrantPair{ProviderID: pair.ProviderID, Model: strings.TrimSpace(pair.Model)})
+	}
+	ruleIDs := make([]int64, 0, len(body.ruleIDs))
+	for _, id := range body.ruleIDs {
+		ruleIDs = appendUniqueInt64(ruleIDs, id)
+	}
+	refs, err := k.deps.Registry.ValidateGrants(ctx, providerIDs, pairs, ruleIDs)
+	if err != nil {
+		return access.VirtualKeyInput{}, err
+	}
+
+	// The answer for a missing target still names the first offending entry,
+	// in the same order the per-item lookups reported them.
+	seenPM := make(map[int64]struct{})
+	for _, pair := range body.pmPairs {
+		if !refs.Providers[pair.ProviderID] {
+			return access.VirtualKeyInput{}, registryError{err: registry.ErrNotFound}
+		}
+		model := strings.TrimSpace(pair.Model)
+		if model == "" {
+			return access.VirtualKeyInput{}, fmt.Errorf("%w: Model not found for this provider.", access.ErrValidation)
+		}
+		modelID, ok := refs.Models[registry.GrantPair{ProviderID: pair.ProviderID, Model: strings.ToLower(model)}]
+		if !ok {
+			return access.VirtualKeyInput{}, fmt.Errorf("%w: Model not found for this provider.", access.ErrValidation)
 		}
 		if _, dup := seenPM[modelID]; dup {
 			continue
@@ -487,14 +527,8 @@ func (k *Console) resolveVirtualKeyInput(c fiber.Ctx, body virtualKeyBody) (acce
 	}
 	seenRule := make(map[int64]struct{})
 	for _, id := range body.ruleIDs {
-		if id <= 0 {
-			return access.VirtualKeyInput{}, fmt.Errorf("%w: routing rule id tidak valid", access.ErrValidation)
-		}
-		if _, err := k.deps.Registry.GetRule(ctx, id); err != nil {
-			if errors.Is(err, registry.ErrRuleNotFound) {
-				return access.VirtualKeyInput{}, registryError{err: registry.ErrRuleNotFound}
-			}
-			return access.VirtualKeyInput{}, err
+		if !refs.Rules[id] {
+			return access.VirtualKeyInput{}, registryError{err: registry.ErrRuleNotFound}
 		}
 		if _, dup := seenRule[id]; dup {
 			continue
@@ -514,27 +548,6 @@ func (k *Console) resolveVirtualKeyInput(c fiber.Ctx, body virtualKeyBody) (acce
 		in.UserID = *body.userID
 	}
 	return in, nil
-}
-
-// findProviderModelID resolves a model name under a provider to
-// provider_models.id (case-insensitive, like the table's NOCASE unique).
-func (k *Console) findProviderModelID(c fiber.Ctx, providerID int64, model string) (int64, error) {
-	ctx := c.Context()
-	model = strings.TrimSpace(model)
-	if model == "" {
-		return 0, fmt.Errorf("%w: Model not found for this provider.", access.ErrValidation)
-	}
-	id, err := k.deps.Registry.FindModelID(ctx, providerID, model)
-	if err != nil {
-		if errors.Is(err, registry.ErrNotFound) {
-			return 0, registryError{err: registry.ErrNotFound}
-		}
-		if errors.Is(err, registry.ErrModelNotFound) {
-			return 0, fmt.Errorf("%w: Model not found for this provider.", access.ErrValidation)
-		}
-		return 0, err
-	}
-	return id, nil
 }
 
 // registryError carries a Registry sentinel so renderVirtualKeyError maps it

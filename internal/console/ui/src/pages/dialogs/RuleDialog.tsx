@@ -1,9 +1,10 @@
 import * as React from "react"
 import { GripVertical, Play, Plus, Trash2, X } from "lucide-react"
 import { api, ApiError } from "@/lib/api"
-import type { ModelsPage, ProviderView, ProbeResult, RoutingRuleView } from "@/lib/types"
-import { formatProbeLatency, hostOf } from "@/lib/format"
-import { probeReason, useProbe } from "@/lib/probe"
+import type { ProviderView, ProbeResult, RoutingRuleView } from "@/lib/types"
+import { loadRuleOptions, loadModelsBatch, modelNames } from "@/lib/modelsCache"
+import { hostOf } from "@/lib/format"
+import { singleProbeOutcome, useProbe } from "@/lib/probe"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -77,22 +78,25 @@ export function RoutingRuleDialog({
   const targetModelRef = React.useRef<HTMLDivElement>(null)
   const fallbackRefs = React.useRef<Array<HTMLLIElement | null>>([])
 
-  // Load providers whenever the dialog opens.
+  // Load providers and their model lists (one O36 batch request, cached).
   React.useEffect(() => {
     if (!open) return
     setProvidersLoading(true)
-    void api<{ providers: ProviderView[] }>("/providers")
-      .then((out) => setProviders(out.providers ?? []))
+    void loadRuleOptions()
+      .then((opts) => {
+        setProviders(opts.providers)
+        setModelsByProvider(opts.models)
+      })
       .catch(() => setProviders([]))
       .finally(() => setProvidersLoading(false))
   }, [open])
 
-  // Load models for a provider once, caching the result (O14, page_size 100).
+  // Load one provider's models through the shared cache (O36 batch endpoint).
   const loadModelsFor = React.useCallback(async (providerId: number) => {
     setModelsLoading((s) => ({ ...s, [providerId]: true }))
     try {
-      const out = await api<ModelsPage>(`/providers/${providerId}/models?page=1&page_size=100`)
-      setModelsByProvider((s) => ({ ...s, [providerId]: (out.models ?? []).map((m) => m.model) }))
+      const out = await loadModelsBatch([providerId])
+      setModelsByProvider((s) => ({ ...s, [providerId]: modelNames(out[providerId] ?? []) }))
     } catch {
       setModelsByProvider((s) => ({ ...s, [providerId]: [] }))
     } finally {
@@ -254,17 +258,7 @@ export function RoutingRuleDialog({
           body: { model: hop.model },
           signal,
         }),
-      onResult: (res) =>
-        res.ok
-          ? {
-              title: `Probe passed — ${hop.model}`,
-              description: `TTFT ${Math.round(res.ttft_ms)} ms · Latency ${formatProbeLatency(res.latency_ms)} · OK`,
-            }
-          : {
-              kind: "error",
-              title: `Probe failed — ${hop.model}`,
-              description: `${probeReason(res)}. Check the provider and model.`,
-            },
+      onResult: (res) => singleProbeOutcome(res, "Check the provider and model."),
       errorTitle: `Probe failed — ${hop.model}`,
       errorDescription: (reason) => `${reason}. Check the provider and model.`,
     })

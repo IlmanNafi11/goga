@@ -3,6 +3,7 @@ package registry
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -508,6 +509,41 @@ func TestListAvailableModels(t *testing.T) {
 	}
 }
 
+// ListAvailableModels is cached per generation: a second call in the same
+// generation returns the same backing array without a query, and Invalidate
+// makes the next call reload (plan v14 G6).
+func TestListAvailableModelsCache(t *testing.T) {
+	s, p1, _, ctxFn := newRoutingStore(t)
+	ctx := ctxFn()
+	if _, err := s.AddModel(ctx, p1.ID, ModelInput{Model: "cache-model"}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.ListAvailableModels()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) == 0 {
+		t.Fatal("ListAvailableModels empty")
+	}
+	second, err := s.ListAvailableModels()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if &first[0] != &second[0] {
+		t.Fatal("ListAvailableModels copied the slice on a cache hit")
+	}
+	if _, err := s.AddModel(ctx, p1.ID, ModelInput{Model: "claude-3"}); err != nil {
+		t.Fatal(err)
+	}
+	third, err := s.ListAvailableModels()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(third) != len(first)+1 {
+		t.Fatalf("models after Invalidate = %v, want %v plus claude-3", third, first)
+	}
+}
+
 // DecodeRoutingInput: non-object body is ErrInvalidBody; missing fields become
 // zero values so validation reports 422; fallbacks decode in order.
 func TestDecodeRoutingRuleInput(t *testing.T) {
@@ -563,6 +599,29 @@ func TestListRulesMatchesGetRule(t *testing.T) {
 		}
 		if i > 0 && page.Rules[i-1].ID >= r.ID {
 			t.Fatalf("rules not ordered by id: %+v", page.Rules)
+		}
+	}
+}
+
+// BenchmarkListAvailableModels measures a cache hit: two SQL scans are gone
+// (plan v14 G6: 0.58 ms and 193 KB before the cache).
+func BenchmarkListAvailableModels(b *testing.B) {
+	t := &testing.T{}
+	s, p1, _, ctxFn := newRoutingStore(t)
+	ctx := ctxFn()
+	for i := 0; i < 1000; i++ {
+		if _, err := s.AddModel(ctx, p1.ID, ModelInput{Model: "model-" + strconv.Itoa(i)}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if _, err := s.ListAvailableModels(); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := s.ListAvailableModels(); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

@@ -68,6 +68,13 @@ func Mount(d Deps) (*Console, error) {
 	if len(d.Google.Secret) == 0 {
 		d.Google.Secret = d.Secret
 	}
+	// An admin row write (BindGoogleSub) drops the session's cached row, so
+	// the next request sees the bound Google sub (plan v16 K10).
+	if d.Google.OnAdminWrite == nil {
+		if cs, ok := d.Session.(*CookieSession); ok {
+			d.Google.OnAdminWrite = cs.invalidateAdmin
+		}
+	}
 	return &Console{deps: d, google: NewGoogleAuth(d.Google)}, nil
 }
 
@@ -84,7 +91,7 @@ func (k *Console) Handler() fiber.Handler {
 			return k.google.Callback(c)
 		}
 		if path == "/auth/logout" && c.Method() == fiber.MethodPost {
-			Clear(c)
+			k.google.Clear(c)
 			return c.SendStatus(204)
 		}
 		admin, err := k.deps.Session.Authenticate(c)
@@ -101,6 +108,8 @@ func (k *Console) Handler() fiber.Handler {
 			return k.handleAPIKeys(c, strings.TrimPrefix(path, "/apikeys"))
 		case strings.HasPrefix(path, "/providers"):
 			return k.handleProviders(c, strings.TrimPrefix(path, "/providers"))
+		case path == "/models" && c.Method() == fiber.MethodGet:
+			return k.handleModelsBatch(c)
 		case strings.HasPrefix(path, "/routing-rules"):
 			return k.handleRoutingRules(c, strings.TrimPrefix(path, "/routing-rules"))
 		case strings.HasPrefix(path, "/virtual-keys"):

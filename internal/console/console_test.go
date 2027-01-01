@@ -15,6 +15,7 @@ import (
 
 	"goga/internal/access"
 	"goga/internal/platform"
+	"goga/internal/platform/platformtest"
 	"goga/internal/registry"
 	"goga/internal/usagelog"
 )
@@ -49,7 +50,7 @@ type env struct {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	db := platform.OpenTestDB(t)
+	db := platformtest.OpenDB(t)
 	acc := access.New(db)
 	reg, err := registry.New(db, make([]byte, 32))
 	if err != nil {
@@ -511,6 +512,141 @@ func TestO7ConnectionWeight(t *testing.T) {
 	if c0["weight"] != float64(40) {
 		t.Fatalf("updated weight = %v, want 40", c0["weight"])
 	}
+}
+
+// K13: the dashboard reads both 24 h windows from one conditional aggregate
+// plus the current window's p95 and the recent page, so its own reads stay at
+// four statements before the enrich lookups.
+func TestDashboardQueryCount(t *testing.T) {
+	db := platformtest.OpenCountingDB(t)
+	acc := access.New(db)
+	reg, err := registry.New(db, make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ul := usagelog.New(db, usagelog.Config{FlushInterval: 10 * time.Millisecond})
+	t.Cleanup(ul.Close)
+	k, err := Mount(Deps{Access: acc, Registry: reg, UsageLog: ul, Session: &stubSession{}, Secret: make([]byte, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := fiber.New()
+	app.All("/admin/api/*", k.Handler())
+	app.All("/admin/api", k.Handler())
+	e := &env{t: t, app: app, access: acc, reg: reg, logs: ul, db: db}
+
+	ctx := context.Background()
+	u, err := acc.CreateUser(ctx, "dash@example.com", "Dash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := acc.IssueAPIKey(ctx, u.ID, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	for i, at := range []time.Time{now.Add(-time.Hour), now.Add(-time.Hour - time.Minute), now.Add(-30 * time.Hour)} {
+		if err := ul.Submit(usagelog.LogEvent{
+			RequestID: "req_DQ" + toJS(int64(i)), UserID: u.ID, APIKeyID: key.ID,
+			Endpoint: "/v1/chat/completions", Model: "gpt-4o",
+			Status: 200, Attempts: 1, PromptTokens: 4, CompletionTokens: 1, LatencyMS: 100,
+			StartedAt: at,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ul.Flush()
+
+	before := db.QueryCount()
+	resp, v := e.do(http.MethodGet, "/admin/api/dashboard", "", "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("dashboard = %d %v", resp.StatusCode, v)
+	}
+	used := db.QueryCount() - before
+	if used > 4 {
+		t.Fatalf("dashboard ran %d statements before enrich, want <= 4", used)
+	}
+	if v["total_requests"] != float64(2) || v["previous_total_requests"] != float64(1) {
+		t.Fatalf("dashboard windows = %v", v)
+	}
+}
+
+// O36 (plan v16 K6): one request returns every model of the listed providers,
+// in one query, ordered by provider then model id.
+func TestBatchModelsEndpoint(t *testing.T) {
+	db := platformtest.OpenCountingDB(t)
+	acc := access.New(db)
+	reg, err := registry.New(db, make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ul := usagelog.New(db, usagelog.Config{FlushInterval: 10 * time.Millisecond})
+	t.Cleanup(ul.Close)
+	sess := &stubSession{}
+	k, err := Mount(Deps{Access: acc, Registry: reg, UsageLog: ul, Session: sess, Secret: make([]byte, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := fiber.New()
+	app.All("/admin/api/*", k.Handler())
+	app.All("/admin/api", k.Handler())
+	e := &env{t: t, app: app, access: acc, reg: reg, logs: ul, sess: sess, db: db}
+
+	p1 := e.addModelProvider(t, "p1", "gpt-4o", "gpt-4o-mini")
+	p2 := e.addModelProvider(t, "p2", "claude-3")
+
+	before := db.QueryCount()
+	resp, v := e.do(http.MethodGet, "/admin/api/models?provider_ids="+toJS(p1.ID)+","+toJS(p2.ID), "", "ok")
+	if resp.StatusCode != 200 {
+		t.Fatalf("batch models = %d %v", resp.StatusCode, v)
+	}
+	if used := db.QueryCount() - before; used != 1 {
+		t.Fatalf("batch models ran %d statements, want 1", used)
+	}
+	models, _ := v["models"].([]any)
+	if len(models) != 3 {
+		t.Fatalf("models = %d, want 3", len(models))
+	}
+	want := []string{"gpt-4o", "gpt-4o-mini", "claude-3"}
+	for i, item := range models {
+		m, _ := item.(map[string]any)
+		if m["model"] != want[i] {
+			t.Fatalf("models[%d] = %v, want %s", i, m["model"], want[i])
+		}
+	}
+
+	// No provider ids: an empty list, not every model.
+	resp, v = e.do(http.MethodGet, "/admin/api/models", "", "ok")
+	if resp.StatusCode != 200 || len(v["models"].([]any)) != 0 {
+		t.Fatalf("empty provider_ids = %d %v, want empty list", resp.StatusCode, v)
+	}
+	// Unknown provider ids are skipped, not an error.
+	resp, v = e.do(http.MethodGet, "/admin/api/models?provider_ids=9999", "", "ok")
+	if resp.StatusCode != 200 || len(v["models"].([]any)) != 0 {
+		t.Fatalf("unknown provider = %d %v, want empty list", resp.StatusCode, v)
+	}
+	// Malformed ids are a validation failure.
+	resp, v = e.do(http.MethodGet, "/admin/api/models?provider_ids=abc", "", "ok")
+	if resp.StatusCode != 422 || errorCode(t, v) != "validation_failed" {
+		t.Fatalf("bad provider_ids = %d %v, want 422 validation_failed", resp.StatusCode, v)
+	}
+}
+
+// addModelProvider seeds a provider with the given model names.
+func (e *env) addModelProvider(t *testing.T, name string, models ...string) registry.ProviderView {
+	t.Helper()
+	ctx := context.Background()
+	p, err := e.reg.SaveProvider(ctx, 0, name, "https://"+name+".example.com/v1", nil)
+	if err != nil {
+		t.Fatalf("SaveProvider %s: %v", name, err)
+	}
+	for _, m := range models {
+		if _, err := e.reg.AddModel(ctx, p.ID, registry.ModelInput{Model: m}); err != nil {
+			t.Fatalf("AddModel %s: %v", m, err)
+		}
+	}
+	return p
 }
 
 // O14-O17: provider models CRUD through the console API (ADR-8).

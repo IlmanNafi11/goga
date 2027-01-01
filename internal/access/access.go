@@ -5,6 +5,7 @@
 package access
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -78,11 +79,24 @@ type IssuedAPIKey struct {
 type Store struct {
 	db *platform.DB
 
+	// keyCache holds validated principals keyed by the raw key's hash for a
+	// short TTL (plan v14 G5): authentication is the proxy's hottest DB read
+	// and a key's row changes only through console writes, which invalidate
+	// the cache explicitly. A revocation done by hand in SQL is seen within
+	// the TTL (P2).
+	keyMu    sync.RWMutex
+	keyCache map[[sha256.Size]byte]*list.Element // value: keyCacheEntry
+	keyOrder *list.List                          // LRU order, most recent first
+
 	polMu       sync.RWMutex
 	polGen      uint64
 	policies    map[int64]VirtualKeyPolicy
 	policyOrder []int64 // LRU order, oldest first
 }
+
+// keyCacheMax bounds the validated-principal cache; when full the least
+// recently used entry is evicted (plan v15 H8).
+const keyCacheMax = 1024
 
 // New builds the Access service. The database already carries the schema.
 func New(db *platform.DB) *Store { return &Store{db: db} }
@@ -207,12 +221,52 @@ func (s *Store) IssueAPIKey(ctx context.Context, userID int64, expiresAt time.Ti
 	return IssuedAPIKey{ID: id, UserID: userID, APIKey: raw, APIKeyPrefix: raw[:prefixLen], ExpiresAt: expiresAt.UTC()}, nil
 }
 
+// keyCacheTTL is how long a validated principal stays cached without a write
+// (plan v14 G5, assumption P2).
+const keyCacheTTL = 30 * time.Second
+
+type keyCacheEntry struct {
+	hash      [sha256.Size]byte
+	principal Principal
+	expires   time.Time
+}
+
 // ValidateAPIKey is O2: hash lookup, then active-status and expiry policy.
 // Every runtime query filters the soft-delete columns (status, is_active).
+// A successful validation is cached by key hash for keyCacheTTL; RevokeAPIKey,
+// RevokeVirtualKey and UpdateVirtualKey invalidate the cache explicitly.
 func (s *Store) ValidateAPIKey(ctx context.Context, rawKey string) (Principal, error) {
 	if rawKey == "" || len(rawKey) < 20 || len(rawKey) > 128 || !strings.HasPrefix(rawKey, KeyPrefix) {
 		return Principal{}, ErrInvalidKey
 	}
+	sum := sha256.Sum256([]byte(rawKey))
+	at := now()
+	s.keyMu.RLock()
+	el, cached := s.keyCache[sum]
+	var entry keyCacheEntry
+	if cached {
+		entry = el.Value.(keyCacheEntry)
+		fresh := entry.expires.After(at) &&
+			(entry.principal.ExpiresAt.IsZero() || entry.principal.ExpiresAt.After(at))
+		if !fresh {
+			cached = false
+		}
+	}
+	atFront := cached && s.keyOrder.Front() == el
+	s.keyMu.RUnlock()
+	if cached {
+		// Refresh the LRU position; the common case (already the newest) needs
+		// no write lock.
+		if !atFront {
+			s.keyMu.Lock()
+			if s.keyCache[sum] == el {
+				s.keyOrder.MoveToFront(el)
+			}
+			s.keyMu.Unlock()
+		}
+		return entry.principal, nil
+	}
+
 	var p Principal
 	var status string
 	var expires *string
@@ -221,7 +275,7 @@ func (s *Store) ValidateAPIKey(ctx context.Context, rawKey string) (Principal, e
 	err := s.db.QueryRowContext(ctx, `
 		SELECT k.id, k.user_id, k.status, k.expires_at, k.revoked_at, u.is_active
 		FROM api_keys k JOIN users u ON u.id = k.user_id
-		WHERE k.key_hash = ?`, hashKey(rawKey)).
+		WHERE k.key_hash = ?`, hex.EncodeToString(sum[:])).
 		Scan(&p.APIKeyID, &p.UserID, &status, &expires, &revokedAt, &userActive)
 	if errors.Is(err, errNoRows) {
 		return Principal{}, ErrInvalidKey
@@ -245,7 +299,47 @@ func (s *Store) ValidateAPIKey(ctx context.Context, rawKey string) (Principal, e
 		}
 		p.ExpiresAt = exp
 	}
+	s.cacheKey(sum, p)
 	return p, nil
+}
+
+// cacheKey stores a validated principal until its TTL; expired keys are never
+// cached (they must keep failing with ErrKeyExpired).
+func (s *Store) cacheKey(hash [sha256.Size]byte, p Principal) {
+	at := now()
+	ttl := at.Add(keyCacheTTL)
+	if !p.ExpiresAt.IsZero() && p.ExpiresAt.Before(ttl) {
+		ttl = p.ExpiresAt
+	}
+	if !ttl.After(at) {
+		return
+	}
+	s.keyMu.Lock()
+	if s.keyCache == nil {
+		s.keyCache = make(map[[sha256.Size]byte]*list.Element)
+		s.keyOrder = list.New()
+	}
+	entry := keyCacheEntry{hash: hash, principal: p, expires: ttl}
+	if el, ok := s.keyCache[hash]; ok {
+		el.Value = entry
+		s.keyOrder.MoveToFront(el)
+	} else {
+		for len(s.keyCache) >= keyCacheMax && s.keyOrder.Len() > 0 {
+			oldest := s.keyOrder.Back()
+			s.keyOrder.Remove(oldest)
+			delete(s.keyCache, oldest.Value.(keyCacheEntry).hash)
+		}
+		s.keyCache[hash] = s.keyOrder.PushFront(entry)
+	}
+	s.keyMu.Unlock()
+}
+
+// InvalidateKeyCache drops every cached principal; called by every key write.
+func (s *Store) InvalidateKeyCache() {
+	s.keyMu.Lock()
+	s.keyCache = make(map[[sha256.Size]byte]*list.Element)
+	s.keyOrder = list.New()
+	s.keyMu.Unlock()
 }
 
 // RevokeAPIKey is O6: one-way active -> revoked, idempotent (204 on repeat).
@@ -266,6 +360,7 @@ func (s *Store) RevokeAPIKey(ctx context.Context, id int64) error {
 		platform.FormatTS(now()), id); err != nil {
 		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
+	s.InvalidateKeyCache()
 	return nil
 }
 

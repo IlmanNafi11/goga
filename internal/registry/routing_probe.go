@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"goga/internal/platform"
 )
@@ -185,13 +184,8 @@ func (s *Store) probeProviderNames(ctx context.Context, hops []RoutingHopView) (
 	if len(ids) == 0 {
 		return out, nil
 	}
-	placeholders := make([]string, len(ids))
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		placeholders[i] = "?"
-		args[i] = id
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, name FROM providers WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	in, args := platform.InClause(ids)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, name FROM providers WHERE id IN (`+in+`)`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -222,16 +216,11 @@ func (s *Store) probeConnectionsByProvider(ctx context.Context, hops []RoutingHo
 	if len(ids) == 0 {
 		return out, nil
 	}
-	placeholders := make([]string, len(ids))
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		placeholders[i] = "?"
-		args[i] = id
-	}
+	in, args := platform.InClause(ids)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT c.id, c.provider_id, p.base_url, c.secret_enc, c.enabled, c.weight
 		FROM connections c JOIN providers p ON p.id = c.provider_id
-		WHERE p.id IN (`+strings.Join(placeholders, ",")+`) AND p.enabled = 1 AND c.enabled = 1
+		WHERE p.id IN (`+in+`) AND p.enabled = 1 AND c.enabled = 1
 		ORDER BY c.id`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)

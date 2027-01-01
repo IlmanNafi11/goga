@@ -93,7 +93,7 @@ Setiap operasi: 7 field wajib + satu contoh request dan satu contoh response.
 | **Output** | Non-stream: objek `chat.completion` OpenAI (id, object, created, model, choices[].message, usage.prompt_tokens/completion_tokens/total_tokens). Stream: `Content-Type: text/event-stream`, event `data: <chat.completion.chunk>`, diakhiri `data: [DONE]`. `X-Request-Id` selalu ada di response |
 | **Failures** | `invalid_api_key`/`api_key_expired` → 401 (jangan retry); `invalid_request`/`unsupported_endpoint` → 400/404 (perbaiki); `ip_not_allowed` → 403 (IP di luar Allowed IPs key; jangan retry, ADR-10); `model_not_allowed` → 403 (model/rule tidak di-grant scope key; jangan retry, ADR-10); `rate_limited` → 429 (rate limit virtual key max tokens/requests/IPs terlampaui, atau semua connection dibatasi upstream; retry backoff); `provider_unavailable` → 502 setelah failover habis (termasuk semua hop rule gagal) (retry backoff); `no_provider_configured` → 503 (retry setelah admin konfigurasi); `apikey_store_unavailable` → 503 (retry backoff); `internal_error` → 500; gagal setelah first byte → SSE error event + `[DONE]` (jangan retry otomatis) |
 | **Idempotency** | Tidak idempoten (biaya token); tidak ada idempotency key; caller tidak boleh retry setelah first byte; retry sebelum first byte aman dilakukan Goga sendiri (maks 3 percobaan) |
-| **Timeout & retry** | Client timeout milik client; Goga: connect/header timeout provider 10 s, idle stream 120 s; failover error-only pada 401/429/5xx/timeout ke connection/hop lain maks 3 percobaan total, hanya sebelum first byte; cooldown in-mem per connection, tanpa prober; untuk routing rule, hop dicoba target lalu fallback 1..N, hop yang provider/modelnya tidak ada/disabled dianggap gagal tanpa memakai percobaan upstream. Penegakan virtual key (allowed IP → rate limit → scope) berjalan sebelum snapshot/failover, < 1 ms (map lookup), tanpa retry; rate limit in-memory fixed-window per key (hilang saat restart, ADR-10) |
+| **Timeout & retry** | Client timeout milik client; Goga: connect/header timeout provider 10 s, idle stream 120 s, dan idle read 120 s untuk non-stream (tidak ada byte body selama itu → percobaan dibatalkan, failover, lalu 502 bila semua habis; plan v16 K1, [ADR-13](decisions/ADR-13-boundary-hardening-v16.md)); failover error-only pada 401/429/5xx/timeout ke connection/hop lain maks 3 percobaan total, hanya sebelum first byte; cooldown in-mem per connection, tanpa prober; untuk routing rule, hop dicoba target lalu fallback 1..N, hop yang provider/modelnya tidak ada/disabled dianggap gagal tanpa memakai percobaan upstream. Penegakan virtual key (allowed IP → rate limit → scope) berjalan sebelum snapshot/failover, < 1 ms (map lookup), tanpa retry; rate limit in-memory fixed-window per key (hilang saat restart, ADR-10) |
 | **Volume** | Puncak 50 SSE stream paralel + 20 rps non-stream; payload request ≥ 1 KB, response hingga beberapa MB (stream di-buffer per chunk, bukan per response) |
 
 Contoh request:
@@ -156,7 +156,7 @@ Contoh chunk stream (`data: <json>`, diakhiri `data: [DONE]`):
 | **Failures** | `ErrInvalidKey` → code `invalid_api_key` 401 (jangan retry); `ErrKeyExpired`/`ErrKeyRevoked` → `api_key_expired` 401 (jangan retry); `ErrStoreUnavailable` (SQLite error) → `apikey_store_unavailable` 503 (retry backoff) |
 | **Idempotency** | Aman di-retry (read-only, hash lookup) |
 | **Timeout & retry** | Budget 10 ms p99 di dalam proxy; tanpa retry internal; kegagalan DB = 503 tanpa failover |
-| **Volume** | ~70 rps puncak (satu lookup per Client request, hasil tidak di-cache) |
+| **Volume** | ~70 rps puncak; principal tervalidasi di-cache per sha-256 raw key selama 30 s (invalidate oleh setiap write key, LRU 1024 entri; plan v14 G5, v15 H8) |
 
 Contoh input (representasi kanonik argumen):
 
@@ -183,9 +183,9 @@ Contoh output:
 | **Intent** | Memberikan salinan read-only semua connection aktif (provider enabled, connection enabled) beserta generation cache untuk keputusan pemilihan connection di proxy; `Weight` dipakai proxy untuk membagi traffic antar key milik provider yang sama. Sejak ADR-9, Provider Registry juga menyediakan `RoutingSnapshot() ([]RoutingRule, uint64)` (semua rule + hop berurutan) yang di-invalidate oleh perubahan provider, model, maupun rule |
 | **Input** | Tidak ada (snapshot in-mem; generation di-bump oleh `Invalidate()` saat Admin Console mengubah provider/connection/model/rule) |
 | **Output** | `[]Connection{ID int64, ProviderID int64, BaseURL string, Secret string, Enabled bool, Weight int}` + `generation uint64`. Slice yang dikembalikan dipakai bersama dan **read-only**: pemanggil tidak boleh memutasi elemennya (copy-on-write, sisa temuan audit 3.6); reload membangun slice baru lalu menukar pointer di bawah lock, sehingga slice generasi lama tetap berisi nilai lama. Hal yang sama berlaku untuk `RoutingSnapshot()` (rule dan slice `Hops` ikut dipakai bersama). `Secret` hanya untuk header upstream, tidak pernah keluar ke response/log. `Weight` = integer 1..100 (default 10, `connections.weight`, ADR-8); selection memilih connection enabled secara proporsional terhadap weight. `RoutingSnapshot()` mengembalikan `[]RoutingRule{ID int64, Identifier string, Hops []RouteHop{Position int, ProviderID int64, Model string}}` urut `position` ascending |
-| **Failures** | Tidak ada error di hot path; snapshot kosong = proxy menjawab `no_provider_configured` 503; reload gagal setelah `Invalidate()` → proxy memakai snapshot terakhir dan mencatat `internal_error` di log (tidak memblokir traffic) |
+| **Failures** | Tidak ada error di hot path; snapshot kosong = proxy menjawab `no_provider_configured` 503; reload gagal setelah `Invalidate()` → proxy memakai snapshot terakhir dan mencatat `internal_error` di log (tidak memblokir traffic); kegagalan load tidak di-cache, request berikutnya mencoba lagi (plan v15 H1) |
 | **Idempotency** | Aman di-retry (read-only, snapshot immutable) |
-| **Timeout & retry** | In-mem, < 1 ms; tanpa retry; reload dari SQLite dijaga single-flight, timeout 2 s |
+| **Timeout & retry** | In-mem, < 1 ms; tanpa retry; reload dari SQLite dijaga single-flight, timeout 2 s dan query memakai context tersebut (plan v15 H2) |
 | **Volume** | ~70 rps puncak; ukuran snapshot kecil (puluhan connection), boleh di-cache per generation di proxy |
 
 Contoh output:
@@ -1126,10 +1126,11 @@ Contoh response (200, semua hop gagal):
 | **Intent** | Memberikan daftar model yang bisa dipanggil Client lewat API key: rule identifier (alias routing rule) dan model terdaftar di `provider_models`, dalam bentuk list OpenAI-compatible, **terfilter oleh scope virtual key** (ADR-10). Key tanpa grant (legacy) mendapat semua rule + semua model; key ber-scope hanya mendapat rule identifier yang di-grant dan model provider yang `(provider_id, model)`-nya di-grant — item yang tidak diizinkan tidak muncul |
 | **Input** | Header `Authorization: Bearer <goga-apikey>`; opsional `X-Request-Id` (sama dengan O1) |
 | **Output** | 200 `Content-Type: application/json`: `{"object": "list", "data": [{"id": string, "object": "model", "created": int64, "owned_by": "goga"}]}`. `id` = rule identifier yang diizinkan (urut ascending) diikuti `provider_models.model` yang diizinkan (urut ascending), deduplikasi (identifier yang sama dengan model id muncul sekali). Key tanpa grant = semua rule identifier + semua model (perilaku lama). Key ber-scope = hanya rule identifier yang `api_key_routing_rules`-nya ada dan model yang pasangan `(provider_id, model)`-nya di-grant (`api_key_provider_models` → `provider_models`); grant yatim (provider/model/rule sudah dihapus) tidak muncul. `created` = unix timestamp saat response dibuat. `X-Request-Id` selalu ada di response |
-| **Failures** | `invalid_api_key` 401 / `api_key_expired` 401 (sama dengan O1, jangan retry); `apikey_store_unavailable` 503 (retry backoff); `internal_error` 500; method selain GET → 405 dengan amplop `invalid_request` (konsisten dengan O1) |
+| **Failures** | `invalid_api_key` 401 / `api_key_expired` 401 (sama dengan O1, jangan retry); `apikey_store_unavailable` 503 (retry backoff; termasuk kegagalan memuat refs snapshot — bukan 403 `model_not_allowed`, plan v16 K2, [ADR-13](decisions/ADR-13-boundary-hardening-v16.md)); `internal_error` 500; method selain GET → 405 dengan amplop `invalid_request` (konsisten dengan O1) |
 | **Idempotency** | Read-only — aman di-retry; tidak menulis `request_log` (bukan traffic model) |
 | **Timeout & retry** | Goga: auth p99 ≤ 20 ms + baca daftar dari Registry (single query, < 10 ms); tanpa retry internal |
 | **Volume** | Puncak 20 rps; payload ≤ 100 KB (ratusan model + rule) |
+| **Rate limit & allowed IP** | O25 **tidak melewati checkVirtualKey**: allowed IP dan tiga rate limit virtual key (request / distinct IP / token) tidak ditegakkan di endpoint ini. Kontrak O25 tidak menyebut rate limit, dan client coding (opencode, claude code, codex) memanggilnya saat start tanpa memperlakukan 429 sebagai hal yang diharapkan. Endpoint tetap wajib auth API key dan scope-filter; hanya gerbang rate-limit/IP yang dikecualikan (keputusan plan v14 G12) |
 
 Contoh request:
 
@@ -1524,6 +1525,39 @@ Contoh response (200):
 }
 ```
 
+### O36 — `GET /admin/api/models` (Admin Console → Provider Registry)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Membaca daftar model untuk beberapa provider sekaligus dalam satu request, agar dialog virtual key/routing rule dan halaman Providers tidak memanggil O14 sekali per provider (N+1 request UI, plan v16 K6) |
+| **Input** | Sesi admin (`goga_session` cookie); query `provider_ids` = daftar id provider dipisahkan koma (opsional; kosong = daftar kosong) |
+| **Output** | 200: `{"models": [{"id": int64, "provider_id": int64, "model": string, "context_tokens": int \| null, "input_cost": number \| null, "output_cost": number \| null, "cache_read_cost": number \| null, "cache_write_cost": number \| null, "created_at": string, "updated_at": string}]}`. Urutan `provider_id` lalu `id` ascending. Id provider yang tidak ada diabaikan (bukan error), sehingga UI tetap bisa merender provider yang masih ada |
+| **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `validation_failed` 422 (`provider_ids` bukan daftar id positif); `internal_error` 500 |
+| **Idempotency** | Read-only — aman di-retry |
+| **Timeout & retry** | p95 ≤ 50 ms; satu query `IN (…)`; aman retry |
+| **Volume** | ≤ 5 rps; payload ≤ 200 KB (dibatasi jumlah model per provider) |
+
+Contoh response (200):
+
+```json
+{
+  "models": [
+    {
+      "id": 7,
+      "provider_id": 1,
+      "model": "gpt-4o",
+      "context_tokens": 128000,
+      "input_cost": 2.5,
+      "output_cost": 10,
+      "cache_read_cost": null,
+      "cache_write_cost": null,
+      "created_at": "2026-12-26T10:00:00Z",
+      "updated_at": "2026-12-26T10:00:00Z"
+    }
+  ]
+}
+```
+
 ## Aturan perubahan (breaking change)
 
 - **Additive only, tanpa nomor versi** untuk `/v1` dan `/admin/api`: producer menambah field hanya sebagai opsional; consumer JSON mengabaikan field tak dikenal (Go: jangan pakai `DisallowUnknownFields`); producer tidak pernah memakai ulang nama field dengan makna baru.
@@ -1545,6 +1579,7 @@ Contoh response (200):
   - **ADR-10 (2026-12-27)**: menambah ops baru O26–O30 (`GET/POST /admin/api/virtual-keys`, `GET/PUT/DELETE /admin/api/virtual-keys/{id}`) dan memperbarui O1 (penegakan allowed IP, rate limit, scope virtual key; `X-Forwarded-For` diabaikan), O2 (`VirtualKeyPolicy`), O25 (`/v1/models` terfilter scope per key), dan O5 (tetap, `expires_at` wajib, key tanpa scope = legacy unrestricted — dokumentasi sebagai O31). Kode error baru: `model_not_allowed` (403), `ip_not_allowed` (403); `rate_limited` dipakai ulang. Klasifikasi: **breaking** untuk daftar kode error (dua kode baru; caller yang switch ekshaustif melihat branch baru) dan untuk O25/O1 pada key ber-scope (key tanpa grant tetap melihat semua seperti sebelumnya — perilaku legacy dipertahankan), diizinkan karena belum ada consumer produksi (`/v1` hanya client OpenAI-compatible yang tidak switch kode Goga; admin API hanya UI bawaan) — sesuai [ADR-4](decisions/ADR-4-additive-contract-evolution.md) dan [ADR-10](decisions/ADR-10-virtual-keys.md). O26–O30 sendiri additive (operasi baru).
 
   - **ADR-12 (2026-12-28)**: menambah operasi baru O34 `POST /admin/api/providers/{id}/models/refresh` — sinkronisasi penuh id model (`added`, `removed`, `existing` tanpa menimpa context/biaya manual), satu connection enabled berbobot, timeout 10 s, body ≤ 2 MiB, ≤ 1000 id, kegagalan upstream 200 `ok:false` memakai kode tertutup O18. Klasifikasi: **non-breaking** (operasi baru, tanpa kode error baru, tanpa perubahan skema; caller lama mengabaikan operasi ini) — sesuai [ADR-4](decisions/ADR-4-additive-contract-evolution.md).
+  - **ADR-13 (2027-01-01)**: memperketat batas O1 (idle read 120 s untuk non-stream: tidak ada byte body selama itu → failover, lalu 502), memperbaiki pemetaan kode error route (404/405/413 ke `not_found`/`invalid_request` dengan `request_id`), dan memastikan kegagalan muat refs menjawab `503 apikey_store_unavailable` alih-alih `403 model_not_allowed`. Menambah operasi O36 `GET /admin/api/models?provider_ids=…` (satu request untuk beberapa provider). Klasifikasi: **non-breaking** (field/kode error yang sama, hanya pemetaan yang benar; O36 operasi baru; tanpa perubahan skema) — sesuai [ADR-4](decisions/ADR-4-additive-contract-evolution.md).
 
 ## Check
 

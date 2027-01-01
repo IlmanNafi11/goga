@@ -4,26 +4,19 @@ import { formatScopeSummary } from "@/lib/format"
 import { toast } from "sonner"
 import type { IssuedVirtualKey } from "@/lib/types"
 import { Button } from "@/components/ui/button"
+import { useCopyToClipboard } from "@/hooks/useCopyToClipboard"
 
 /** One-time secret block shown right after a virtual key is created. */
 export function SecretBlock({ issued }: { issued: IssuedVirtualKey }) {
-  const [copied, setCopied] = React.useState(false)
-  const copyTimer = React.useRef<number | null>(null)
+  const { copied, copy: copyText } = useCopyToClipboard()
   const copyRef = React.useRef<HTMLDivElement | null>(null)
-  React.useEffect(() => () => {
-    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
-  }, [])
   React.useEffect(() => {
     copyRef.current?.querySelector<HTMLButtonElement>("button")?.focus()
   }, [])
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(issued.api_key)
-      setCopied(true)
+    if (await copyText(issued.api_key)) {
       toast.success("Copied")
-      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
-      copyTimer.current = window.setTimeout(() => setCopied(false), 2000)
-    } catch {
+    } else {
       toast.error("Could not copy")
     }
   }

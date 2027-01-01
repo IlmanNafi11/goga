@@ -1,4 +1,3 @@
-import * as React from "react"
 import { Copy, X } from "lucide-react"
 import {
   formatLatency,
@@ -10,6 +9,7 @@ import {
 import type { LogRow } from "@/lib/types"
 import { rowTokens } from "@/lib/logs"
 import { Button } from "@/components/ui/button"
+import { useCopyToClipboard } from "@/hooks/useCopyToClipboard"
 import { Badge } from "@/components/ui/badge"
 import { StatusBadge } from "@/components/ui/status-badge"
 import {
@@ -28,22 +28,10 @@ function rowKey(r: LogRow): string {
 }
 
 export function DetailSheet({ row, onClose }: { row: LogRow | null; onClose: () => void }) {
-  const [copied, setCopied] = React.useState(false)
-  const copyTimer = React.useRef<number | null>(null)
-  React.useEffect(() => setCopied(false), [row])
-  React.useEffect(() => () => {
-    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
-  }, [])
+  const { copied, copy: copyText } = useCopyToClipboard(row?.request_id)
   const copyId = async () => {
     if (!row) return
-    try {
-      await navigator.clipboard.writeText(row.request_id)
-      setCopied(true)
-      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
-      copyTimer.current = window.setTimeout(() => setCopied(false), 2000)
-    } catch {
-      /* clipboard unavailable */
-    }
+    await copyText(row.request_id)
   }
   const tokens = row ? rowTokens(row) : null
   return (

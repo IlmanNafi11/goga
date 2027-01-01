@@ -1,13 +1,8 @@
 import * as React from "react"
 import { KeyRound } from "lucide-react"
 import { api, ApiError } from "@/lib/api"
-import type {
-  IssuedVirtualKey,
-  ModelsPage,
-  ProviderView,
-  RoutingRuleView,
-  VirtualKeyView,
-} from "@/lib/types"
+import type { IssuedVirtualKey, VirtualKeyView } from "@/lib/types"
+import { loadVirtualKeyOptions } from "@/lib/modelsCache"
 import { Button } from "@/components/ui/button"
 import { InlineError } from "@/components/ui/inline-error"
 import { Input } from "@/components/ui/input"
@@ -121,7 +116,7 @@ export function VirtualKeyDialog({
   const [issued, setIssued] = React.useState<IssuedVirtualKey | null>(null)
   const [loadingKey, setLoadingKey] = React.useState(false)
 
-  // Load providers + their models + routing rules whenever the dialog opens.
+  // Load providers + their models (one O36 batch request) + routing rules.
   React.useEffect(() => {
     if (!open) return
     let cancelled = false
@@ -129,24 +124,10 @@ export function VirtualKeyDialog({
     setOptionsError("")
     ;(async () => {
       try {
-        const [provRes, ruleRes] = await Promise.all([
-          api<{ providers: ProviderView[] }>("/providers"),
-          api<{ rules: RoutingRuleView[] }>("/routing-rules?page=1&page_size=100"),
-        ])
-        const providerList = provRes.providers ?? []
-        const modelPages = await Promise.all(
-          providerList.map((p) =>
-            api<ModelsPage>(`/providers/${p.id}/models?page=1&page_size=100`).catch(() => null),
-          ),
-        )
+        const opts = await loadVirtualKeyOptions()
         if (cancelled) return
-        const opts: ProviderOption[] = providerList.map((p, i) => ({
-          id: p.id,
-          name: p.name,
-          models: modelPages[i]?.models?.map((m) => m.model) ?? [],
-        }))
-        setProviders(opts)
-        setRules((ruleRes.rules ?? []).map((r) => ({ id: r.id, identifier: r.identifier })))
+        setProviders(opts.providers)
+        setRules(opts.rules)
       } catch {
         if (!cancelled) setOptionsError("Could not load providers or routing rules.")
       } finally {

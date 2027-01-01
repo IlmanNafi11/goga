@@ -3,15 +3,17 @@ package usagelog
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
-	"goga/internal/platform"
+	"goga/internal/platform/platformtest"
 )
 
 func newStore(t *testing.T, tune func(*Config)) *fixture {
 	t.Helper()
-	db := platform.OpenTestDB(t)
+	db := platformtest.OpenDB(t)
 	seed, err := db.Exec(`INSERT INTO users(email, created_at, updated_at) VALUES('a@example.com','2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`)
 	if err != nil {
 		t.Fatal(err)
@@ -153,11 +155,18 @@ func TestSubmitNeverFailsCallerOnStoreError(t *testing.T) {
 	if err := s.db.Close(); err != nil {
 		t.Fatal(err)
 	}
+	var logged strings.Builder
+	restore := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(restore)
 	if err := s.Submit(s.event("req_X", 200, "")); err != nil && !errors.Is(err, ErrStoreUnavailable) {
 		t.Fatalf("Submit error = %v, want nil or ErrStoreUnavailable", err)
 	}
 	s.Flush()
 	s.Close()
+	if !strings.Contains(logged.String(), "batch insert failed") {
+		t.Errorf("store failure was not logged; got %q", logged.String())
+	}
 }
 
 // Queue full -> the event is dropped and counted, never inserted synchronously
@@ -369,6 +378,124 @@ func TestQueryStatusGroup(t *testing.T) {
 	}
 }
 
+// The status_group filter is served by the v9 partial indexes (plan v14 G7):
+// error reads idx_rl_error, success reads idx_rl_success, no table scan.
+func TestQueryStatusGroupIndex(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	cases := []struct {
+		group   string
+		wantAny []string
+	}{
+		{"error", []string{"idx_rl_error"}},
+		// The v10 covering index (error_code, started_at, request_id) also
+		// serves the success predicate, so SQLite may pick it instead of the
+		// v9 partial index. Either is index-driven without a temp sort.
+		{"success", []string{"idx_rl_success", "idx_rl_error_code_started"}},
+	}
+	for _, c := range cases {
+		// The query shape Query builds for a status_group filter over a window.
+		where := "(status <> 200 OR error_code <> '')"
+		if c.group == "success" {
+			where = "status = 200 AND error_code = ''"
+		}
+		rows, err := s.db.Query(`EXPLAIN QUERY PLAN SELECT request_id FROM request_log
+			WHERE `+where+` AND started_at <= ?
+			ORDER BY started_at DESC, request_id DESC LIMIT 51`, "2026-12-21T09:00:00.000Z")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan string
+		for rows.Next() {
+			var a, b, cc int
+			var detail string
+			if err := rows.Scan(&a, &b, &cc, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan += detail + "\n"
+		}
+		rows.Close()
+		matched := false
+		for _, name := range c.wantAny {
+			if strings.Contains(plan, name) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Fatalf("%s plan = %q, want one of %v", c.group, plan, c.wantAny)
+		}
+		if strings.Contains(plan, "TEMP B-TREE") {
+			t.Fatalf("%s plan sorts instead of using an index: %q", c.group, plan)
+		}
+	}
+}
+
+// The model and error_code filters are served by composite indexes on
+// (model, started_at) and (error_code, started_at): the filter and the
+// started_at order come from one index, with no temp b-tree (plan v15 H10).
+func TestQueryPlanModelAndErrorCode(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	cases := []struct {
+		filter, arg, wantIndex string
+	}{
+		{"model = ?", "m", "idx_rl_model_started"},
+		{"error_code = ?", "provider_unavailable", "idx_rl_error_code_started"},
+	}
+	for _, c := range cases {
+		rows, err := s.db.Query(`EXPLAIN QUERY PLAN SELECT request_id, started_at FROM request_log
+			WHERE `+c.filter+` AND started_at <= ?
+			ORDER BY started_at DESC, request_id DESC LIMIT 51`, c.arg, "2026-12-21T09:00:00.000Z")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan string
+		for rows.Next() {
+			var a, b, cc int
+			var detail string
+			if err := rows.Scan(&a, &b, &cc, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan += detail + "\n"
+		}
+		rows.Close()
+		if !strings.Contains(plan, c.wantIndex) {
+			t.Fatalf("%s plan = %q, want index %s", c.filter, plan, c.wantIndex)
+		}
+		if strings.Contains(plan, "TEMP B-TREE") {
+			t.Fatalf("%s plan sorts instead of using %s: %q", c.filter, c.wantIndex, plan)
+		}
+	}
+}
+
+// The aggregate behind SummaryWindow is served by a covering index on
+// started_at: no table lookup per row (plan v15 H9). Without idx_rl_cover
+// SQLite falls back to idx_rl_started and reads every row.
+func TestSummaryAggregateUsesCoveringIndex(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	rows, err := s.db.Query(`EXPLAIN QUERY PLAN `+summaryAggregateSQL+
+		` WHERE started_at >= ? AND started_at < ?`,
+		"2026-12-21T09:00:00.000Z", "2026-12-21T10:00:00.000Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan string
+	for rows.Next() {
+		var a, b, c int
+		var detail string
+		if err := rows.Scan(&a, &b, &c, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan += detail + "\n"
+	}
+	rows.Close()
+	if !strings.Contains(plan, "USING COVERING INDEX idx_rl_cover") {
+		t.Fatalf("aggregate plan = %q, want USING COVERING INDEX idx_rl_cover", plan)
+	}
+}
+
 // Enrichment columns (ADR-11): client IP, TTFT and user agent persist and read
 // back; zero/negative values are NULL.
 func TestQueryEnrichmentColumns(t *testing.T) {
@@ -486,3 +613,30 @@ func TestSummaryWindowP95SplitAndCount(t *testing.T) {
 	}
 }
 
+// E1: a zero window (both bounds zero) is open-ended, so SummaryWindow must
+// aggregate the whole table instead of building an invalid WHERE clause.
+func TestSummaryWindowZeroWindow(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	for i, id := range []string{"req_Z1", "req_Z2"} {
+		e := s.event(id, 200, "")
+		e.StartedAt = time.Now().UTC().Add(-time.Duration(i) * time.Minute)
+		e.LatencyMS = 100 * (i + 1)
+		if err := s.Submit(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.Flush()
+
+	ctx := context.Background()
+	sum, err := s.SummaryWindow(ctx, time.Time{}, time.Time{})
+	if err != nil {
+		t.Fatalf("zero window summary: %v", err)
+	}
+	if sum.TotalRequests != 2 || sum.SuccessRequests != 2 {
+		t.Fatalf("zero window summary = %+v, want 2/2", sum)
+	}
+	if sum.P95LatencyMS != 200 {
+		t.Fatalf("zero window p95 = %d, want 200", sum.P95LatencyMS)
+	}
+}

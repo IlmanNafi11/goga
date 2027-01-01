@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"goga/internal/platform"
+	"goga/internal/platform/platformtest"
 )
 
 func newStore(t *testing.T) *Store {
 	t.Helper()
-	db := platform.OpenTestDB(t)
+	db := platformtest.OpenDB(t)
 	return New(db)
 }
 
@@ -93,6 +93,108 @@ func TestValidateAPIKeyAcceptsActiveKey(t *testing.T) {
 	}
 	if p.UserID != u.ID || p.APIKeyID != issued.ID || !p.ExpiresAt.Equal(exp) {
 		t.Fatalf("principal = %+v, want user %d key %d exp %v", p, u.ID, issued.ID, exp)
+	}
+}
+
+// A validated key is cached by hash: the second call does not touch the DB
+// (plan v14 G5, assumption P2). The cache is invalidated by every key write.
+func TestValidateAPIKeyCached(t *testing.T) {
+	s := newStore(t)
+	u := mustUser(t, s)
+	ctx := context.Background()
+	issued, err := s.IssueAPIKey(ctx, u.ID, future())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.ValidateAPIKey(ctx, issued.APIKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A closed DB proves the second call is served from memory.
+	s.db.Close()
+	second, err := s.ValidateAPIKey(ctx, issued.APIKey)
+	if err != nil {
+		t.Fatalf("cached ValidateAPIKey failed: %v", err)
+	}
+	if second != first {
+		t.Fatalf("cached principal = %+v, want %+v", second, first)
+	}
+}
+
+// The key cache is bounded by keyCacheMax and evicts the least recently used
+// entry, not the whole cache: a burst past the cap must not leave one entry
+// behind (plan v15 H8).
+func TestKeyCacheLRUEvictsOldest(t *testing.T) {
+	s := newStore(t)
+	u := mustUser(t, s)
+	ctx := context.Background()
+	raw := func(i int) string { return "sk-goga-lru-key-" + strconv.Itoa(i) + "-0123456789" }
+	// Seed rows directly; the raw key's sha-256 is what the cache looks up.
+	for i := 0; i <= keyCacheMax+1; i++ {
+		sum := sha256.Sum256([]byte(raw(i)))
+		if _, err := s.db.Exec(
+			`INSERT INTO api_keys(user_id, key_hash, key_prefix, status, created_at) VALUES(?, ?, ?, 'active', ?)`,
+			u.ID, hex.EncodeToString(sum[:]), raw(i)[:12], "2026-01-01T00:00:00.000Z"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// keyCacheMax+1 validations fill the cache and evict the oldest (key 0).
+	for i := 0; i <= keyCacheMax; i++ {
+		if _, err := s.ValidateAPIKey(ctx, raw(i)); err != nil {
+			t.Fatalf("ValidateAPIKey(%d): %v", i, err)
+		}
+	}
+	s.keyMu.RLock()
+	n := len(s.keyCache)
+	_, kept0 := s.keyCache[sha256.Sum256([]byte(raw(0)))]
+	_, kept1 := s.keyCache[sha256.Sum256([]byte(raw(1)))]
+	s.keyMu.RUnlock()
+	if n != keyCacheMax {
+		t.Fatalf("key cache holds %d entries, want %d (old code cleared it to 1)", n, keyCacheMax)
+	}
+	if kept0 {
+		t.Fatalf("oldest key 0 was not evicted")
+	}
+	if !kept1 {
+		t.Fatalf("key 1 missing from cache")
+	}
+	// Re-validating key 1 (a hit) makes it the most recent, so the next insert
+	// evicts key 2 instead of key 1.
+	if _, err := s.ValidateAPIKey(ctx, raw(1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ValidateAPIKey(ctx, raw(keyCacheMax+1)); err != nil {
+		t.Fatal(err)
+	}
+	s.keyMu.RLock()
+	_, kept1After := s.keyCache[sha256.Sum256([]byte(raw(1)))]
+	_, kept2After := s.keyCache[sha256.Sum256([]byte(raw(2)))]
+	_, keptNew := s.keyCache[sha256.Sum256([]byte(raw(keyCacheMax+1)))]
+	s.keyMu.RUnlock()
+	if !kept1After || kept2After || !keptNew {
+		t.Fatalf("LRU eviction wrong: key1=%v key2=%v new=%v, want key1 and new kept, key2 evicted",
+			kept1After, kept2After, keptNew)
+	}
+}
+
+// Revoking a key drops it from the cache, so the next validation sees the
+// revocation at once (plan v14 G5, P2: writes invalidate explicitly).
+func TestValidateAPIKeyCacheInvalidatedOnRevoke(t *testing.T) {
+	s := newStore(t)
+	u := mustUser(t, s)
+	ctx := context.Background()
+	issued, err := s.IssueAPIKey(ctx, u.ID, future())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ValidateAPIKey(ctx, issued.APIKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RevokeAPIKey(ctx, issued.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ValidateAPIKey(ctx, issued.APIKey); !errors.Is(err, ErrKeyRevoked) {
+		t.Fatalf("revoked key after cache: %v, want ErrKeyRevoked", err)
 	}
 }
 
@@ -193,7 +295,7 @@ func TestIssueForUnknownUser(t *testing.T) {
 
 // SQLite failure is a store outage (503), not an invalid key (401).
 func TestValidateStoreUnavailable(t *testing.T) {
-	db := platform.OpenTestDB(t)
+	db := platformtest.OpenDB(t)
 	s := New(db)
 	db.Close()
 	// Well-formed key so the lookup (not the format check) hits the dead DB.
@@ -622,6 +724,107 @@ func TestVirtualKeyPolicyCacheInvalidation(t *testing.T) {
 	}
 }
 
+// G11: a stored allowed_ips_json row that is not valid JSON, or holds an entry
+// that is not an IP or CIDR, is rejected when the policy loads (ErrStoreUnavailable)
+// instead of becoming a policy that matches nothing.
+func TestVirtualKeyAllowedIPsLoadInvalid(t *testing.T) {
+	s := newStore(t)
+	u := mustUser(t, s)
+	ctx := context.Background()
+	issued, err := s.IssueAPIKey(ctx, u.ID, future())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"not json", "not-json"},
+		{"not an array of strings", `{"a":1}`},
+		{"bad ip", `["203.0.113.1","not-an-ip"]`},
+		{"bad cidr", `["203.0.113.0/99"]`},
+		{"empty entry", `[""]`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if _, err := s.db.Exec(`UPDATE api_keys SET allowed_ips_json = ? WHERE id = ?`, c.raw, issued.ID); err != nil {
+				t.Fatal(err)
+			}
+			s.InvalidatePolicies()
+			if _, err := s.VirtualKeyPolicy(ctx, issued.ID); !errors.Is(err, ErrStoreUnavailable) {
+				t.Fatalf("VirtualKeyPolicy error = %v, want ErrStoreUnavailable", err)
+			}
+			if _, err := s.GetVirtualKey(ctx, issued.ID); !errors.Is(err, ErrStoreUnavailable) {
+				t.Fatalf("GetVirtualKey error = %v, want ErrStoreUnavailable", err)
+			}
+		})
+	}
+}
+
+// G11: the same row with valid entries loads on both paths.
+func TestVirtualKeyAllowedIPsLoadValid(t *testing.T) {
+	s := newStore(t)
+	u := mustUser(t, s)
+	ctx := context.Background()
+	issued, err := s.IssueAPIKey(ctx, u.ID, future())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE api_keys SET allowed_ips_json = ? WHERE id = ?`,
+		`["203.0.113.24","198.51.100.0/24"]`, issued.ID); err != nil {
+		t.Fatal(err)
+	}
+	s.InvalidatePolicies()
+	pol, err := s.VirtualKeyPolicy(ctx, issued.ID)
+	if err != nil {
+		t.Fatalf("VirtualKeyPolicy: %v", err)
+	}
+	if len(pol.AllowedIPs) != 2 || pol.AllowedIPs[0].String() != "203.0.113.24/32" || pol.AllowedIPs[1].String() != "198.51.100.0/24" {
+		t.Fatalf("allowed ips = %+v", pol.AllowedIPs)
+	}
+	view, err := s.GetVirtualKey(ctx, issued.ID)
+	if err != nil {
+		t.Fatalf("GetVirtualKey: %v", err)
+	}
+	if len(view.AllowedIPs) != 2 || view.AllowedIPs[0] != "203.0.113.24" || view.AllowedIPs[1] != "198.51.100.0/24" {
+		t.Fatalf("view allowed ips = %+v", view.AllowedIPs)
+	}
+}
+
+// plan v14 G9: a cache hit returns the shared policy without cloning it, so
+// the cost is one map lookup regardless of the grant count.
+func BenchmarkVirtualKeyPolicyHit(b *testing.B) {
+	t := &testing.T{}
+	s := newStore(t)
+	u := mustUser(t, s)
+	ctx := context.Background()
+	ids := make([]int64, 0, 100)
+	for i := range 100 {
+		ids = append(ids, int64(i+1))
+	}
+	issued, err := s.CreateVirtualKey(ctx, VirtualKeyInput{
+		UserID: u.ID, Name: "bench",
+		Scope: VirtualKeyScopeInput{ProviderModelIDs: ids, RuleIDs: ids},
+		Limits: VirtualKeyLimitsInput{
+			MaxRequests: int64Ptr(2), MaxRequestsPeriod: strPtr("1m"),
+		},
+		AllowedIPs: []string{"203.0.113.24", "198.51.100.0/24"},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := s.VirtualKeyPolicy(ctx, issued.ID); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := s.VirtualKeyPolicy(ctx, issued.ID); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // RevokeVirtualKey is idempotent, soft (row and grants stay), and makes
 // ValidateAPIKey reject the key.
 func TestVirtualKeyRevoke(t *testing.T) {
@@ -779,6 +982,71 @@ func TestVirtualKeyPolicyCacheBounded(t *testing.T) {
 	}
 }
 
+// A policy hit still updates the LRU order: touching an older key moves it to
+// the most-recent end, so the next eviction drops a different key (plan v15
+// H12 keeps this behaviour while skipping the write lock for the newest).
+func TestVirtualKeyPolicyHitRefreshesOrder(t *testing.T) {
+	s := newStore(t)
+	s.polMu.Lock()
+	for i := range policyCacheMax {
+		s.putPolicyLocked(0, int64(i+1), VirtualKeyPolicy{Name: "k" + strconv.Itoa(i)})
+	}
+	s.polMu.Unlock()
+	ctx := context.Background()
+	// Hit the oldest key (1): it must move to the most-recent end.
+	if _, err := s.VirtualKeyPolicy(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	s.polMu.RLock()
+	last := s.policyOrder[len(s.policyOrder)-1]
+	s.polMu.RUnlock()
+	if last != 1 {
+		t.Fatalf("most recent = %d, want 1 after a hit", last)
+	}
+	// Filling one more entry evicts key 2, not key 1.
+	s.polMu.Lock()
+	s.putPolicyLocked(0, policyCacheMax+1, VirtualKeyPolicy{Name: "new"})
+	_, kept1 := s.policies[1]
+	_, kept2 := s.policies[2]
+	s.polMu.Unlock()
+	if !kept1 || kept2 {
+		t.Fatalf("after hit: key1=%v key2=%v, want key1 kept and key2 evicted", kept1, kept2)
+	}
+}
+
+// E2: two concurrent misses on the same key both insert; the second insert
+// must not duplicate the LRU id, which would make one eviction wipe the cache.
+func TestVirtualKeyPolicyCacheOrderStaysUnique(t *testing.T) {
+	s := newStore(t)
+	s.polMu.Lock()
+	for i := range policyCacheMax {
+		id := int64(i + 1)
+		s.putPolicyLocked(0, id, VirtualKeyPolicy{Name: "k" + strconv.Itoa(i)})
+	}
+	gen := s.polGen
+	// Two goroutines that both missed and both load the same key.
+	s.putPolicyLocked(gen, 1, VirtualKeyPolicy{Name: "dup"})
+	s.putPolicyLocked(gen, 1, VirtualKeyPolicy{Name: "dup"})
+	n := len(s.policies)
+	orderLen := len(s.policyOrder)
+	dupInOrder := 0
+	for _, id := range s.policyOrder {
+		if id == 1 {
+			dupInOrder++
+		}
+	}
+	s.polMu.Unlock()
+	if dupInOrder != 1 {
+		t.Fatalf("key 1 appears %d times in policyOrder, want 1", dupInOrder)
+	}
+	if n < policyCacheMax-1 {
+		t.Fatalf("cache shrank to %d entries, want >= %d", n, policyCacheMax-1)
+	}
+	if orderLen != n {
+		t.Fatalf("policyOrder has %d entries for %d cached keys", orderLen, n)
+	}
+}
+
 // ListUsers returns exactly the rows GetUser returns, one per user, in id order.
 func TestListUsersMatchesGetUser(t *testing.T) {
 	s := newStore(t)
@@ -807,6 +1075,121 @@ func TestListUsersMatchesGetUser(t *testing.T) {
 		}
 		if i > 0 && users[i-1].ID >= u.ID {
 			t.Fatalf("users not ordered by id: %+v", users)
+		}
+	}
+}
+
+// K12: insertGrants writes every row of a grant table in one statement, so a
+// key with 20 grants costs two INSERTs, not twenty.
+func TestInsertGrantsBatch(t *testing.T) {
+	db := platformtest.OpenCountingDB(t)
+	s := New(db)
+	u := mustUser(t, s)
+	ctx := context.Background()
+
+	pmIDs := make([]int64, 20)
+	for i := range pmIDs {
+		pmIDs[i] = int64(i + 1)
+	}
+	issued, err := s.CreateVirtualKey(ctx, VirtualKeyInput{
+		UserID: u.ID,
+		Name:   "batch",
+		Scope:  VirtualKeyScopeInput{ProviderModelIDs: pmIDs},
+	})
+	if err != nil {
+		t.Fatalf("CreateVirtualKey: %v", err)
+	}
+	if n := count2(t, s, `SELECT COUNT(*) FROM api_key_provider_models WHERE api_key_id = ?`, issued.ID); n != 20 {
+		t.Fatalf("grant rows = %d, want 20", n)
+	}
+
+	// Two grant tables, two statements: a fresh key gets its rows back.
+	fresh, err := s.CreateVirtualKey(ctx, VirtualKeyInput{
+		UserID: u.ID, Name: "fresh",
+		Scope: VirtualKeyScopeInput{ProviderModelIDs: []int64{1}},
+	})
+	if err != nil {
+		t.Fatalf("CreateVirtualKey fresh: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM api_key_provider_models WHERE api_key_id = ?`, fresh.ID); err != nil {
+		t.Fatal(err)
+	}
+	before := db.QueryCount()
+	if err := insertGrants(ctx, func(ctx context.Context, q string, args ...any) error {
+		_, err := s.db.ExecContext(ctx, q, args...)
+		return err
+	}, fresh.ID, VirtualKeyScopeInput{ProviderModelIDs: pmIDs, RuleIDs: []int64{1}}); err != nil {
+		t.Fatalf("insertGrants: %v", err)
+	}
+	if used := db.QueryCount() - before; used != 2 {
+		t.Fatalf("insertGrants for two tables ran %d statements, want 2", used)
+	}
+	if n := count2(t, s, `SELECT COUNT(*) FROM api_key_provider_models WHERE api_key_id = ?`, fresh.ID); n != 20 {
+		t.Fatalf("fresh grant rows = %d, want 20", n)
+	}
+}
+
+// K3: listing a page of keys costs a fixed number of statements, not one or
+// two per key: count + page + one grant query per grant table.
+// K12: creating a key costs a fixed number of statements and reads nothing
+// back: the view is built from the input, so the response needs no SELECT
+// after the INSERTs.
+func TestVirtualKeyCreateQueryCount(t *testing.T) {
+	db := platformtest.OpenCountingDB(t)
+	s := New(db)
+	u := mustUser(t, s)
+	ctx := context.Background()
+
+	before := db.QueryCount()
+	issued, err := s.CreateVirtualKey(ctx, VirtualKeyInput{
+		UserID: u.ID,
+		Name:   "counted",
+		Scope:  VirtualKeyScopeInput{ProviderModelIDs: []int64{1, 2}, RuleIDs: []int64{3}},
+	})
+	if err != nil {
+		t.Fatalf("CreateVirtualKey: %v", err)
+	}
+	if used := db.QueryCount() - before; used > 4 {
+		t.Fatalf("CreateVirtualKey ran %d statements, want <= 4 (create + two grant batches)", used)
+	}
+	if issued.Name != "counted" || len(issued.Scope.ProviderModelIDs) != 2 || len(issued.Scope.RuleIDs) != 1 {
+		t.Fatalf("issued = %+v", issued)
+	}
+	if issued.ExpiresAt != nil || issued.Status != "active" || issued.APIKeyPrefix == "" {
+		t.Fatalf("issued = %+v", issued)
+	}
+}
+
+func TestListVirtualKeysQueryCount(t *testing.T) {
+	db := platformtest.OpenCountingDB(t)
+	s := New(db)
+	u := mustUser(t, s)
+	ctx := context.Background()
+	for i := range 10 {
+		if _, err := s.CreateVirtualKey(ctx, VirtualKeyInput{
+			UserID: u.ID,
+			Name:   "key-" + strconv.Itoa(i),
+			Scope:  VirtualKeyScopeInput{ProviderModelIDs: []int64{1, 2}, RuleIDs: []int64{3}},
+		}); err != nil {
+			t.Fatalf("CreateVirtualKey: %v", err)
+		}
+	}
+
+	before := db.QueryCount()
+	page, err := s.ListVirtualKeys(ctx, 1, 10)
+	if err != nil {
+		t.Fatalf("ListVirtualKeys: %v", err)
+	}
+	used := db.QueryCount() - before
+	if used > 4 {
+		t.Fatalf("ListVirtualKeys ran %d statements for 10 keys, want <= 4", used)
+	}
+	if len(page.VirtualKeys) != 10 {
+		t.Fatalf("keys = %d, want 10", len(page.VirtualKeys))
+	}
+	for _, kv := range page.VirtualKeys {
+		if len(kv.Scope.ProviderModelIDs) != 2 || len(kv.Scope.RuleIDs) != 1 {
+			t.Fatalf("key %d grants = %+v, want 2 models + 1 rule", kv.ID, kv.Scope)
 		}
 	}
 }

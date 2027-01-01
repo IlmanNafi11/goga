@@ -70,17 +70,13 @@ type Store struct {
 	db   *platform.DB
 	aead *aead
 
-	mu              sync.RWMutex
-	snapshot        []Connection
-	routingSnapshot []RoutingRule
-	modelRefs       []ModelRef
-	generation      uint64
-	dirty           bool
-	routingDirty    bool
-	modelRefsDirty  bool
-	reloadTimeout   time.Duration
-	reload          sync.Mutex // single-flight: one reload at a time
-	routingReload   sync.Mutex // single-flight: one routing reload at a time
+	mu            sync.RWMutex
+	generation    uint64
+	conns         *snapshot[[]Connection]
+	rules         *snapshot[[]RoutingRule]
+	refs          *snapshot[map[int64]ModelRef]
+	available     *snapshot[[]string]
+	reloadTimeout time.Duration // read through the snapshots' timeout func
 
 	probeTimeout time.Duration
 	probeMu      sync.Mutex
@@ -93,7 +89,12 @@ func New(db *platform.DB, key []byte) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, aead: a, dirty: true, routingDirty: true, modelRefsDirty: true, reloadTimeout: defaultReloadTimeout, probeTimeout: defaultProbeTimeout}, nil
+	s := &Store{db: db, aead: a, reloadTimeout: defaultReloadTimeout, probeTimeout: defaultProbeTimeout}
+	s.conns = &snapshot[[]Connection]{load: s.load, timeout: s.reloadTimeoutValue, failLog: "registry: snapshot reload failed, keeping last snapshot"}
+	s.rules = &snapshot[[]RoutingRule]{load: s.loadRouting, timeout: s.reloadTimeoutValue}
+	s.refs = &snapshot[map[int64]ModelRef]{load: s.loadModelRefs, timeout: s.reloadTimeoutValue}
+	s.available = &snapshot[[]string]{load: s.loadAvailableModels, timeout: s.reloadTimeoutValue}
+	return s, nil
 }
 
 // Invalidate marks the snapshot stale and bumps the generation. Called by the
@@ -101,9 +102,6 @@ func New(db *platform.DB, key []byte) (*Store, error) {
 func (s *Store) Invalidate() {
 	s.mu.Lock()
 	s.generation++
-	s.dirty = true
-	s.routingDirty = true
-	s.modelRefsDirty = true
 	s.mu.Unlock()
 }
 
@@ -111,46 +109,10 @@ func (s *Store) Invalidate() {
 // connection enabled) plus the cache generation. It never returns an error:
 // on reload failure it serves the last valid snapshot and records the error.
 func (s *Store) Snapshot() ([]Connection, uint64) {
-	s.mu.RLock()
-	fresh, gen, snap := !s.dirty, s.generation, s.snapshot
-	s.mu.RUnlock()
-	if !fresh {
-		s.reloadOnce()
-		s.mu.RLock()
-		gen, snap = s.generation, s.snapshot
-		s.mu.RUnlock()
-	}
 	// Copy-on-write: the slice is shared and read-only; reload builds a new
-	// one and swaps it under the lock (O3).
-	return snap, gen
-}
-
-// reloadOnce is single-flight: concurrent callers that need a reload wait for
-// the one in progress and then use its result.
-func (s *Store) reloadOnce() {
-	s.reload.Lock()
-	defer s.reload.Unlock()
-
-	s.mu.RLock()
-	stillDirty := s.dirty
-	s.mu.RUnlock()
-	if !stillDirty {
-		return // someone reloaded while we waited
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), s.reloadTimeout)
-	defer cancel()
-	conns, err := s.load(ctx)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err != nil {
-		// Keep the last valid snapshot.
-		s.dirty = false // do not retry on every request; next Invalidate retries
-		return
-	}
-	s.snapshot = conns
-	s.dirty = false
+	// one and swaps it (O3).
+	gen := s.generationNow()
+	return s.conns.get(gen), gen
 }
 
 // load reads enabled connections joined to enabled providers and decrypts
@@ -322,14 +284,9 @@ func (s *Store) saveConnections(ctx context.Context, tx *platform.Tx, providerID
 		}
 	}
 	if len(drop) > 0 {
-		placeholders := make([]string, len(drop))
-		args := make([]any, len(drop))
-		for i, cid := range drop {
-			placeholders[i] = "?"
-			args[i] = cid
-		}
+		in, args := platform.InClause(drop)
 		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM connections WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...); err != nil {
+			`DELETE FROM connections WHERE id IN (`+in+`)`, args...); err != nil {
 			return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 	}
@@ -463,6 +420,110 @@ func (s *Store) GetProvider(ctx context.Context, id int64) (ProviderView, error)
 
 // ListProviders returns all providers (console) in two queries: the providers
 // themselves, then every connection grouped by provider.
+// GrantPair is one (provider_id, model) grant target validated in a batch.
+type GrantPair struct {
+	ProviderID int64
+	Model      string
+}
+
+// GrantRefs is the outcome of one batched grant validation: the provider ids,
+// (provider_id, lower(model)) pairs and rule ids that exist. Callers check
+// their input against these sets in their own order, so a missing target is
+// still reported for the first offending entry, as a per-item lookup would
+// (plan v16 K4).
+type GrantRefs struct {
+	Providers map[int64]bool
+	Models    map[GrantPair]int64 // key: ProviderID + strings.ToLower(Model)
+	Rules     map[int64]bool
+}
+
+// ValidateGrants resolves every grant target of a virtual key in one
+// transaction: at most one query per category (providers, provider models,
+// routing rules), instead of two or more per grant.
+func (s *Store) ValidateGrants(ctx context.Context, providerIDs []int64, pairs []GrantPair, ruleIDs []int64) (GrantRefs, error) {
+	refs := GrantRefs{
+		Providers: make(map[int64]bool, len(providerIDs)),
+		Models:    make(map[GrantPair]int64, len(pairs)),
+		Rules:     make(map[int64]bool, len(ruleIDs)),
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+
+	if len(providerIDs) > 0 {
+		in, args := platform.InClause(providerIDs)
+		rows, err := tx.QueryContext(ctx, `SELECT id FROM providers WHERE id IN (`+in+`)`, args...)
+		if err != nil {
+			return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+			}
+			refs.Providers[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		rows.Close()
+	}
+	if len(pairs) > 0 {
+		placeholders := platform.InClauseRows(len(pairs), 2)
+		args := make([]any, 0, 2*len(pairs))
+		for _, pr := range pairs {
+			args = append(args, pr.ProviderID, pr.Model)
+		}
+		rows, err := tx.QueryContext(ctx,
+			`SELECT id, provider_id, model FROM provider_models WHERE (provider_id, model) IN (`+placeholders+`)`, args...)
+		if err != nil {
+			return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		for rows.Next() {
+			var id, pid int64
+			var model string
+			if err := rows.Scan(&id, &pid, &model); err != nil {
+				rows.Close()
+				return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+			}
+			refs.Models[GrantPair{ProviderID: pid, Model: strings.ToLower(model)}] = id
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		rows.Close()
+	}
+	if len(ruleIDs) > 0 {
+		in, args := platform.InClause(ruleIDs)
+		rows, err := tx.QueryContext(ctx, `SELECT id FROM routing_rules WHERE id IN (`+in+`)`, args...)
+		if err != nil {
+			return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+			}
+			refs.Rules[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		rows.Close()
+	}
+	if err := tx.Commit(); err != nil {
+		return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return refs, nil
+}
+
 // ProviderNames resolves a batch of provider ids to display names in one
 // query (R12-9). Unknown ids are omitted.
 func (s *Store) ProviderNames(ctx context.Context, ids []int64) (map[int64]string, error) {
@@ -471,18 +532,17 @@ func (s *Store) ProviderNames(ctx context.Context, ids []int64) (map[int64]strin
 		return out, nil
 	}
 	seen := make(map[int64]struct{}, len(ids))
-	placeholders := make([]string, 0, len(ids))
-	args := make([]any, 0, len(ids))
+	unique := make([]int64, 0, len(ids))
 	for _, id := range ids {
 		if _, dup := seen[id]; dup {
 			continue
 		}
 		seen[id] = struct{}{}
-		placeholders = append(placeholders, "?")
-		args = append(args, id)
+		unique = append(unique, id)
 	}
+	in, args := platform.InClause(unique)
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name FROM providers WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+		`SELECT id, name FROM providers WHERE id IN (`+in+`)`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}

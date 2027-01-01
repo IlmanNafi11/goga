@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -227,11 +228,9 @@ func (s *Store) CreateVirtualKey(ctx context.Context, in VirtualKeyInput) (Issue
 		return IssuedVirtualKey{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	s.InvalidatePolicies()
+	s.InvalidateKeyCache()
 
-	view, err := s.GetVirtualKey(ctx, id)
-	if err != nil {
-		return IssuedVirtualKey{}, err
-	}
+	view := createdVirtualKeyView(id, userID, valid, raw[:prefixLen], ts)
 	return IssuedVirtualKey{
 		ID:           view.ID,
 		UserID:       view.UserID,
@@ -299,18 +298,17 @@ func (s *Store) VirtualKeyNames(ctx context.Context, ids []int64) (map[int64]str
 		return out, nil
 	}
 	seen := make(map[int64]struct{}, len(ids))
-	placeholders := make([]string, 0, len(ids))
-	args := make([]any, 0, len(ids))
+	unique := make([]int64, 0, len(ids))
 	for _, id := range ids {
 		if _, dup := seen[id]; dup {
 			continue
 		}
 		seen[id] = struct{}{}
-		placeholders = append(placeholders, "?")
-		args = append(args, id)
+		unique = append(unique, id)
 	}
+	in, args := platform.InClause(unique)
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name FROM api_keys WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+		`SELECT id, name FROM api_keys WHERE id IN (`+in+`)`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
@@ -366,8 +364,11 @@ func (s *Store) UpdateVirtualKey(ctx context.Context, id int64, in VirtualKeyInp
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op after Commit
 
-	var status string
-	err = tx.QueryRowContext(ctx, `SELECT status FROM api_keys WHERE id = ?`, id).Scan(&status)
+	var status, keyPrefix, created string
+	var userID int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT status, user_id, key_prefix, created_at FROM api_keys WHERE id = ?`, id,
+	).Scan(&status, &userID, &keyPrefix, &created)
 	if errors.Is(err, errNoRows) {
 		return VirtualKeyView{}, ErrNotFound
 	}
@@ -412,7 +413,16 @@ func (s *Store) UpdateVirtualKey(ctx context.Context, id int64, in VirtualKeyInp
 		return VirtualKeyView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	s.InvalidatePolicies()
-	return s.GetVirtualKey(ctx, id)
+	s.InvalidateKeyCache()
+	// The updated row is rebuilt from the input the UPDATE just wrote, so an
+	// update runs no SELECT after its writes (plan v16 K12).
+	view := createdVirtualKeyView(id, userID, valid, keyPrefix, ts)
+	if created != "" {
+		if t, err := platform.ParseTS(created); err == nil {
+			view.CreatedAt = t
+		}
+	}
+	return view, nil
 }
 
 // RevokeVirtualKey is O30: soft revoke, idempotent, grants stay.
@@ -421,6 +431,7 @@ func (s *Store) RevokeVirtualKey(ctx context.Context, id int64) error {
 		return err
 	}
 	s.InvalidatePolicies()
+	s.InvalidateKeyCache()
 	return nil
 }
 
@@ -430,18 +441,27 @@ const policyCacheMax = 1024
 
 // VirtualKeyPolicy returns the proxy policy for one key, cached in memory and
 // invalidated on every write (InvalidatePolicies). Unknown id is ErrNotFound.
+// The returned policy is shared read-only (copy-on-write like the registry
+// snapshots): callers must not mutate its slices or limit pointers; a write
+// swaps in a freshly loaded policy, so an old value keeps its contents
+// (plan v14 G9).
 func (s *Store) VirtualKeyPolicy(ctx context.Context, apiKeyID int64) (VirtualKeyPolicy, error) {
 	s.polMu.RLock()
 	cached, ok := s.policies[apiKeyID]
 	gen := s.polGen
+	mostRecent := len(s.policyOrder) > 0 && s.policyOrder[len(s.policyOrder)-1] == apiKeyID
 	s.polMu.RUnlock()
 	if ok {
-		s.polMu.Lock()
-		if s.polGen == gen {
-			s.touchPolicyLocked(apiKeyID)
+		// A hit that is already the most recent needs no write lock; only a
+		// reorder takes it (plan v15 H12).
+		if !mostRecent {
+			s.polMu.Lock()
+			if s.polGen == gen {
+				s.touchPolicyLocked(apiKeyID)
+			}
+			s.polMu.Unlock()
 		}
-		s.polMu.Unlock()
-		return clonePolicy(cached), nil
+		return cached, nil
 	}
 
 	loaded, err := s.loadVirtualKeyPolicy(ctx, apiKeyID)
@@ -450,20 +470,33 @@ func (s *Store) VirtualKeyPolicy(ctx context.Context, apiKeyID int64) (VirtualKe
 	}
 
 	s.polMu.Lock()
-	if s.polGen == gen {
-		if s.policies == nil {
-			s.policies = make(map[int64]VirtualKeyPolicy)
-		}
-		for len(s.policyOrder) >= policyCacheMax {
-			oldest := s.policyOrder[0]
-			s.policyOrder = s.policyOrder[1:]
-			delete(s.policies, oldest)
-		}
-		s.policies[apiKeyID] = loaded
-		s.policyOrder = append(s.policyOrder, apiKeyID)
-	}
+	s.putPolicyLocked(gen, apiKeyID, loaded)
 	s.polMu.Unlock()
-	return clonePolicy(loaded), nil
+	return loaded, nil
+}
+
+// putPolicyLocked inserts a freshly loaded policy when the cache generation
+// has not changed. Caller holds s.polMu.
+func (s *Store) putPolicyLocked(gen uint64, apiKeyID int64, loaded VirtualKeyPolicy) {
+	if s.polGen != gen {
+		return
+	}
+	if s.policies == nil {
+		s.policies = make(map[int64]VirtualKeyPolicy)
+	}
+	// A concurrent miss on the same key may already have inserted it; keep
+	// one LRU entry per id so one eviction never wipes the cache.
+	if _, ok := s.policies[apiKeyID]; ok {
+		s.touchPolicyLocked(apiKeyID)
+		return
+	}
+	for len(s.policies) >= policyCacheMax && len(s.policyOrder) > 0 {
+		oldest := s.policyOrder[0]
+		s.policyOrder = s.policyOrder[1:]
+		delete(s.policies, oldest)
+	}
+	s.policies[apiKeyID] = loaded
+	s.policyOrder = append(s.policyOrder, apiKeyID)
 }
 
 // touchPolicyLocked moves id to the most-recent end of the LRU order. Caller
@@ -531,36 +564,6 @@ func (s *Store) loadVirtualKeyPolicy(ctx context.Context, apiKeyID int64) (Virtu
 		},
 		AllowedIPs: prefixes,
 	}, nil
-}
-
-func clonePolicy(p VirtualKeyPolicy) VirtualKeyPolicy {
-	out := p
-	out.Scope.ProviderModelIDs = append([]int64(nil), p.Scope.ProviderModelIDs...)
-	out.Scope.RuleIDs = append([]int64(nil), p.Scope.RuleIDs...)
-	out.AllowedIPs = append([]netip.Prefix(nil), p.AllowedIPs...)
-	out.Limits.MaxTokens = cloneI64(p.Limits.MaxTokens)
-	out.Limits.MaxTokensPeriod = cloneStr(p.Limits.MaxTokensPeriod)
-	out.Limits.MaxRequests = cloneI64(p.Limits.MaxRequests)
-	out.Limits.MaxRequestsPeriod = cloneStr(p.Limits.MaxRequestsPeriod)
-	out.Limits.MaxIPs = cloneI64(p.Limits.MaxIPs)
-	out.Limits.MaxIPsPeriod = cloneStr(p.Limits.MaxIPsPeriod)
-	return out
-}
-
-func cloneI64(v *int64) *int64 {
-	if v == nil {
-		return nil
-	}
-	out := *v
-	return &out
-}
-
-func cloneStr(v *string) *string {
-	if v == nil {
-		return nil
-	}
-	out := *v
-	return &out
 }
 
 func validateVirtualKeyInput(in VirtualKeyInput, allowUser bool) (VirtualKeyInput, error) {
@@ -717,19 +720,28 @@ func decodeAllowedIPs(raw *string) ([]netip.Prefix, error) {
 	if raw == nil || *raw == "" {
 		return nil, nil
 	}
+	_, prefixes, err := parseAllowedIPsJSON(*raw)
+	return prefixes, err
+}
+
+// parseAllowedIPsJSON decodes the stored allowed_ips_json column and validates
+// every entry with the same parser the write path uses (plan v14 G11), so a
+// hand-edited or corrupted row is rejected at load instead of reaching the
+// proxy as a policy that silently matches nothing.
+func parseAllowedIPsJSON(raw string) ([]string, []netip.Prefix, error) {
 	var ips []string
-	if err := json.Unmarshal([]byte(*raw), &ips); err != nil {
-		return nil, fmt.Errorf("%w: stored allowed_ips_json is invalid", ErrStoreUnavailable)
+	if err := json.Unmarshal([]byte(raw), &ips); err != nil {
+		return nil, nil, fmt.Errorf("%w: stored allowed_ips_json is invalid", ErrStoreUnavailable)
 	}
-	out := make([]netip.Prefix, 0, len(ips))
+	prefixes := make([]netip.Prefix, 0, len(ips))
 	for _, s := range ips {
 		p, err := parseIPOrCIDR(s)
 		if err != nil {
-			return nil, fmt.Errorf("%w: stored allowed IP %q is invalid", ErrStoreUnavailable, s)
+			return nil, nil, fmt.Errorf("%w: stored allowed IP %q is invalid", ErrStoreUnavailable, s)
 		}
-		out = append(out, p)
+		prefixes = append(prefixes, p)
 	}
-	return out, nil
+	return ips, prefixes, nil
 }
 
 func newInternalUserEmail() (string, error) {
@@ -744,18 +756,69 @@ func newInternalUserEmail() (string, error) {
 type grantExec func(ctx context.Context, query string, args ...any) error
 
 // insertGrants writes the grant rows for a key inside an open transaction.
+// One INSERT per grant table carries every row (plan v16 K12): a key with 20
+// grants costs two statements, not twenty.
 func insertGrants(ctx context.Context, exec grantExec, keyID int64, scope VirtualKeyScopeInput) error {
-	for _, pmID := range scope.ProviderModelIDs {
-		if err := exec(ctx, `INSERT INTO api_key_provider_models(api_key_id, provider_model_id) VALUES(?,?)`, keyID, pmID); err != nil {
-			return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	for _, g := range []struct {
+		table string
+		col   string
+		ids   []int64
+	}{
+		{"api_key_provider_models", "provider_model_id", scope.ProviderModelIDs},
+		{"api_key_routing_rules", "rule_id", scope.RuleIDs},
+	} {
+		if len(g.ids) == 0 {
+			continue
 		}
-	}
-	for _, ruleID := range scope.RuleIDs {
-		if err := exec(ctx, `INSERT INTO api_key_routing_rules(api_key_id, rule_id) VALUES(?,?)`, keyID, ruleID); err != nil {
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO ` + g.table + `(api_key_id, ` + g.col + `) VALUES `)
+		args := make([]any, 0, len(g.ids)*2)
+		for i, id := range g.ids {
+			if i > 0 {
+				sb.WriteString(",")
+			}
+			sb.WriteString("(?,?)")
+			args = append(args, keyID, id)
+		}
+		if err := exec(ctx, sb.String(), args...); err != nil {
 			return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 	}
 	return nil
+}
+
+// createdVirtualKeyView builds the view of a key that was just inserted from
+// the validated input, so a create runs no SELECT after its writes (plan v16
+// K12). Grant ids are sorted like the table's ORDER BY col read.
+func createdVirtualKeyView(id, userID int64, valid VirtualKeyInput, prefix, ts string) VirtualKeyView {
+	createdAt, _ := platform.ParseTS(ts)
+	scope := VirtualKeyScopeView{
+		ProviderModelIDs: append([]int64(nil), valid.Scope.ProviderModelIDs...),
+		RuleIDs:          append([]int64(nil), valid.Scope.RuleIDs...),
+	}
+	slices.Sort(scope.ProviderModelIDs)
+	slices.Sort(scope.RuleIDs)
+	allowed := valid.AllowedIPs
+	if allowed == nil {
+		allowed = make([]string, 0)
+	}
+	return VirtualKeyView{
+		ID:           id,
+		UserID:       userID,
+		Name:         valid.Name,
+		APIKeyPrefix: prefix,
+		Status:       "active",
+		ExpiresAt:    valid.ExpiresAt,
+		Scope:        scope,
+		Limits: VirtualKeyLimitsView{
+			MaxTokens: valid.Limits.MaxTokens, MaxTokensPeriod: valid.Limits.MaxTokensPeriod,
+			MaxRequests: valid.Limits.MaxRequests, MaxRequestsPeriod: valid.Limits.MaxRequestsPeriod,
+			MaxIPs: valid.Limits.MaxIPs, MaxIPsPeriod: valid.Limits.MaxIPsPeriod,
+		},
+		AllowedIPs: append([]string(nil), allowed...),
+		CreatedAt:  createdAt,
+		UpdatedAt:  createdAt,
+	}
 }
 
 func (s *Store) grantIDs(ctx context.Context, table, col string, keyID int64) ([]int64, error) {
@@ -845,9 +908,9 @@ func scanVirtualKey(row vkScanner) (VirtualKeyView, error) {
 		v.UpdatedAt = v.CreatedAt
 	}
 	if allowedJSON != nil && *allowedJSON != "" {
-		var raw []string
-		if err := json.Unmarshal([]byte(*allowedJSON), &raw); err != nil {
-			return VirtualKeyView{}, fmt.Errorf("%w: stored allowed_ips_json is invalid", ErrStoreUnavailable)
+		raw, _, err := parseAllowedIPsJSON(*allowedJSON)
+		if err != nil {
+			return VirtualKeyView{}, err
 		}
 		v.AllowedIPs = raw
 	}

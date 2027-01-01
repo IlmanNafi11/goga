@@ -30,6 +30,8 @@ type failover struct {
 	liveScratch   map[int64]bool
 	idsScratch    []int64
 	weightScratch []int
+	keptScratch   []registry.Connection
+	outScratch    []registry.Connection
 }
 
 func newFailover(cooldown time.Duration) *failover {
@@ -37,20 +39,24 @@ func newFailover(cooldown time.Duration) *failover {
 		cooldown = defaultCooldown
 	}
 	return &failover{weights: make(map[int64]int), cooldown: make(map[int64]time.Time), cooldownT: cooldown, now: time.Now,
-		liveScratch: make(map[int64]bool, 64), idsScratch: make([]int64, 0, 64), weightScratch: make([]int, 0, 64)}
+		liveScratch: make(map[int64]bool, 64), idsScratch: make([]int64, 0, 64), weightScratch: make([]int, 0, 64),
+		outScratch: make([]registry.Connection, 0, 64)}
 }
 
-// order returns the candidate connections for one request: the first candidate
-// is chosen by smooth weighted round-robin proportional to connection weight
-// (ADR-8; weight <= 0 is treated as 1), the rest follow in input order, and
-// cooled-down connections go last (kept as a last resort so traffic never stops
-// entirely when every connection is cooling). Cooled-down connections are
-// skipped before weight is accumulated, so a dead connection cannot earn a
-// turn while it is out of rotation.
-func (f *failover) order(conns []registry.Connection, live []registry.Connection) []registry.Connection {
-	n := len(conns)
-	if n == 0 {
-		return nil
+// orderEach yields the candidate connections for one request: the first
+// candidate is chosen by smooth weighted round-robin proportional to
+// connection weight (ADR-8; weight <= 0 is treated as 1), the rest follow in
+// input order, and cooled-down connections go last (kept as a last resort so
+// traffic never stops entirely when every connection is cooling). Cooled-down
+// connections are skipped before weight is accumulated, so a dead connection
+// cannot earn a turn while it is out of rotation.
+//
+// keep filters conns to the connections this request may use (nil keeps all);
+// the filter runs inside the loop, so no subset slice is built per request
+// (plan v14 G13). fn runs while the lock is held and must not call back into f.
+func (f *failover) orderEach(conns []registry.Connection, live []registry.Connection, keep func(registry.Connection) bool, fn func(registry.Connection)) {
+	if len(conns) == 0 {
+		return
 	}
 
 	f.mu.Lock()
@@ -64,9 +70,21 @@ func (f *failover) order(conns []registry.Connection, live []registry.Connection
 			delete(f.cooldown, id)
 		}
 	}
+	kept := f.keptScratch[:0]
+	for _, c := range conns {
+		if keep == nil || keep(c) {
+			kept = append(kept, c)
+		}
+	}
+	f.keptScratch = kept
+	n := len(kept)
+	if n == 0 {
+		f.mu.Unlock()
+		return
+	}
 	ids := f.idsScratch[:0]
 	weights := f.weightScratch[:0]
-	for _, c := range conns {
+	for _, c := range kept {
 		ids = append(ids, c.ID)
 		weights = append(weights, c.Weight)
 	}
@@ -80,12 +98,17 @@ func (f *failover) order(conns []registry.Connection, live []registry.Connection
 		// order and preserve rotation.
 		first = 0
 	}
-	// Build the result under the lock, from both ends of one slice: cooled
-	// connections go to the tail in input order, hot ones to the head.
-	out := make([]registry.Connection, n)
+	// Cooled connections go to the tail in input order, hot ones to the head,
+	// filling a reused buffer so a request allocates nothing (plan v13 E8).
+	out := f.outScratch[:0]
+	if cap(out) < n {
+		out = make([]registry.Connection, n)
+	} else {
+		out = out[:n]
+	}
 	head, tail := 0, n
 	for i := range n {
-		c := conns[(first+i)%n]
+		c := kept[(first+i)%n]
 		if _, cooling := f.cooldown[c.ID]; cooling {
 			tail--
 			out[tail] = c
@@ -94,8 +117,11 @@ func (f *failover) order(conns []registry.Connection, live []registry.Connection
 			head++
 		}
 	}
+	f.outScratch = out
+	for _, c := range out {
+		fn(c)
+	}
 	f.mu.Unlock()
-	return out
 }
 
 // fail records a failed attempt; the connection leaves rotation for cooldown.

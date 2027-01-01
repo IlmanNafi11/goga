@@ -356,3 +356,181 @@ func TestSSEIdleTimerStartsAfterUpstreamResponse(t *testing.T) {
 		t.Fatalf("log row = %v, want clean 200", row)
 	}
 }
+
+// E6: an upstream that returns 200 then dies before its first byte must still
+// produce an in-band error event and [DONE] instead of an empty 200 stream.
+func TestSSEPreFirstByteErrorEmitsEvent(t *testing.T) {
+	up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(200)
+		w.(http.Flusher).Flush()
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("stub cannot hijack")
+			return
+		}
+		conn, _, _ := hj.Hijack()
+		conn.Close() // close before any body byte
+	}}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	e := newEnv(t)
+	e.addProvider(localURL(srv.URL)+"/v1", "sk-up-123456789")
+	base := e.serve()
+
+	resp := ssePost(t, base, streamBody, e.bearer())
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, want 200 (contract O4)", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), `"error"`) || !strings.Contains(string(body), "data: [DONE]") {
+		t.Fatalf("pre-first-byte error body = %q, want an error event and [DONE]", body)
+	}
+	row := e.waitLog(1)[0]
+	if row["error_code"] != "provider_unavailable" {
+		t.Fatalf("log row = %v, want error_code provider_unavailable", row)
+	}
+}
+
+// E6: a token whose content literally contains "[DONE]" must not be treated
+// as the stream terminator; the real data: [DONE] must still be written.
+func TestSSEDoneTextInsideTokenNotTerminator(t *testing.T) {
+	ev := "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"see [DONE] here\"},\"finish_reason\":null}]}\n\n"
+	up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+		writeSSE(w, ev)
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("stub cannot hijack")
+			return
+		}
+		conn, _, _ := hj.Hijack()
+		conn.Close() // abrupt close: proxy must add its own [DONE]
+	}}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	e := newEnv(t)
+	e.addProvider(localURL(srv.URL)+"/v1", "sk-up-123456789")
+	base := e.serve()
+
+	resp := ssePost(t, base, streamBody, e.bearer())
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	lines := strings.Split(string(body), "\n")
+	hasDone := false
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "data: [DONE]" {
+			hasDone = true
+		}
+	}
+	if !hasDone {
+		t.Fatalf("stream body = %q, want a real data: [DONE] terminator", body)
+	}
+}
+
+// G10: usageFromEvent only parses JSON when the line contains a "usage" key,
+// and isDoneEvent only matches the exact [DONE] payload. The fast gate must
+// not change any result, including a token whose content contains "usage".
+func TestSSEUsageFromEventGate(t *testing.T) {
+	cases := []struct {
+		name    string
+		line    string
+		wantOK  bool
+		wantTok int
+	}{
+		{"usage present", `data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":3,"total_tokens":12}}`, true, 12},
+		{"no usage key", `data: {"choices":[{"delta":{"content":"hello"}}]}`, false, 0},
+		{"usage inside content is not a usage object", `data: {"choices":[{"delta":{"content":"usage"}}]}`, false, 0},
+		{"usage as part of another key", `data: {"x_usage":1}`, false, 0},
+		{"not a data line", `event: message`, false, 0},
+		{"done", `data: [DONE]`, false, 0},
+	}
+	for _, c := range cases {
+		u, ok := usageFromEvent([]byte(c.line + "\n"))
+		if ok != c.wantOK || u.TotalTokens != c.wantTok {
+			t.Fatalf("%s: usageFromEvent = (%+v, %v), want ok=%v total=%d", c.name, u, ok, c.wantOK, c.wantTok)
+		}
+	}
+}
+
+func TestSSEIsDoneEventGate(t *testing.T) {
+	cases := []struct {
+		line string
+		want bool
+	}{
+		{"data: [DONE]\n", true},
+		{"data:[DONE]\n", true},
+		{"  data:   [DONE]  \n", true},
+		{"data: {\"choices\":[{\"delta\":{\"content\":\"see [DONE] here\"}}]}\n", false},
+		{"data: [DONE]x\n", false},
+		{"event: done\n", false},
+		{"data: \n", false},
+	}
+	for _, c := range cases {
+		if got := isDoneEvent([]byte(c.line)); got != c.want {
+			t.Fatalf("isDoneEvent(%q) = %v, want %v", c.line, got, c.want)
+		}
+	}
+}
+
+// G10: one forwarded SSE line costs a scan, no JSON parse, no allocation.
+func BenchmarkSSE(b *testing.B) {
+	line := []byte("data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, ok := usageFromEvent(line); ok {
+			b.Fatal("content line reported usage")
+		}
+		if isDoneEvent(line) {
+			b.Fatal("content line reported done")
+		}
+	}
+}
+
+// G10: a fake "usage" token inside content must not be mistaken for a usage
+// object, and the stream is forwarded byte-identically.
+func TestSSEUsageGateForwardedIntact(t *testing.T) {
+	ev := "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"usage\"},\"finish_reason\":null}]}\n\n"
+	up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+		writeSSE(w, ev, "data: [DONE]\n\n")
+	}}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	e := newEnv(t)
+	e.addProvider(localURL(srv.URL)+"/v1", "sk-up-123456789")
+	base := e.serve()
+
+	resp := ssePost(t, base, streamBody, e.bearer())
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), `"content":"usage"`) {
+		t.Fatalf("stream body = %q, want the content token intact", body)
+	}
+	row := e.waitLog(1)[0]
+	if row["prompt_tokens"] != nil || row["completion_tokens"] != nil {
+		t.Fatalf("fake usage token logged as usage: %v", row)
+	}
+}
+
+// E7: a line longer than the 4 KB read buffer must be forwarded intact, so
+// the ReadSlice fast path needs a fallback for bufio.ErrBufferFull.
+func TestSSELongLineForwardedIntact(t *testing.T) {
+	long := "data: {\"id\":\"c1\",\"choices\":[{\"delta\":{\"content\":\"" +
+		strings.Repeat("y", 12<<10) + "\"}}]}\n\n"
+	up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+		writeSSE(w, long, "data: [DONE]\n\n")
+	}}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	e := newEnv(t)
+	e.addProvider(localURL(srv.URL)+"/v1", "sk-up-123456789")
+	base := e.serve()
+
+	resp := ssePost(t, base, streamBody, e.bearer())
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != long+"data: [DONE]\n\n" {
+		t.Fatalf("streamed %d bytes, want %d bytes byte-identical", len(body), len(long)+len("data: [DONE]\n\n"))
+	}
+}

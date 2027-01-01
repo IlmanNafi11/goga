@@ -25,6 +25,11 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+
+	"goga/internal/access"
+	"goga/internal/platform/platformtest"
+	"goga/internal/registry"
+	"goga/internal/usagelog"
 )
 
 type signer struct {
@@ -230,6 +235,85 @@ func (e *env) doWithCookie(method, path, cookie string) (*http.Response, map[str
 		_ = json.Unmarshal(raw, &v)
 	}
 	return resp, v
+}
+
+// K10: the console session caches the admin row for a short TTL, so a second
+// request with the same cookie costs no admin lookup; an admin row write drops
+// the entry so the next request reads it again.
+func TestAdminSessionCache(t *testing.T) {
+	db := platformtest.OpenCountingDB(t)
+	acc := access.New(db)
+	reg, err := registry.New(db, make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ul := usagelog.New(db, usagelog.Config{FlushInterval: 10 * time.Millisecond})
+	t.Cleanup(ul.Close)
+	secret := make([]byte, 32)
+	sess := NewCookieSession(acc, secret)
+	k, err := Mount(Deps{Access: acc, Registry: reg, UsageLog: ul, Session: sess, Secret: secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := fiber.New()
+	app.All("/admin/api/*", k.Handler())
+	app.All("/admin/api", k.Handler())
+	e := &env{t: t, app: app, access: acc, reg: reg, logs: ul, db: db}
+
+	ctx := context.Background()
+	if err := db.SeedAdmin(ctx, "admin@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	a, err := acc.GetAdminByEmail(ctx, "admin@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := SessionCookieName + "=" + encodeSession(secret, sessionClaims{
+		ID: a.ID, Exp: time.Now().Add(time.Hour).Unix(),
+	})
+
+	before := db.QueryCount()
+	resp, v := e.doWithCookie(http.MethodGet, "/admin/api/me", cookie)
+	if resp.StatusCode != 200 || v["email"] != "admin@example.com" {
+		t.Fatalf("first /me = %d %v", resp.StatusCode, v)
+	}
+	if used := db.QueryCount() - before; used != 1 {
+		t.Fatalf("first request ran %d statements, want 1 (the admin lookup)", used)
+	}
+
+	before = db.QueryCount()
+	resp, v = e.doWithCookie(http.MethodGet, "/admin/api/me", cookie)
+	if resp.StatusCode != 200 || v["email"] != "admin@example.com" {
+		t.Fatalf("second /me = %d %v", resp.StatusCode, v)
+	}
+	if used := db.QueryCount() - before; used != 0 {
+		t.Fatalf("second request ran %d statements, want 0 (served from the cache)", used)
+	}
+
+	// A write to the admin row drops the cached entry, so the next request
+	// pays for the lookup again and reads the new value.
+	if err := acc.BindGoogleSub(ctx, a.ID, "google-sub-k10"); err != nil {
+		t.Fatalf("BindGoogleSub: %v", err)
+	}
+	// The write path in Mount wires this callback; calling it is what
+	// BindGoogleSub's caller does after the row changes.
+	if k.google.cfg.OnAdminWrite == nil {
+		t.Fatal("Mount did not wire the admin-write invalidation callback")
+	}
+	k.google.cfg.OnAdminWrite(a.ID)
+	before = db.QueryCount()
+	resp, v = e.doWithCookie(http.MethodGet, "/admin/api/me", cookie)
+	if resp.StatusCode != 200 {
+		t.Fatalf("/me after write = %d %v", resp.StatusCode, v)
+	}
+	if used := db.QueryCount() - before; used != 1 {
+		t.Fatalf("request after an admin write ran %d statements, want 1", used)
+	}
+	// The freshly cached row carries the bound subject.
+	got, ok := sess.cachedAdmin(a.ID)
+	if !ok || got.Subject != "google-sub-k10" {
+		t.Fatalf("cached admin after write = %+v (ok=%v), want the bound subject", got, ok)
+	}
 }
 
 // The start route redirects to Google's authorize URL with PKCE/state/nonce.
@@ -626,5 +710,103 @@ func TestOAuthStateExpired(t *testing.T) {
 	}
 	if got := safeReturnPath("/admin/#/logs"); got != "/admin/#/logs" {
 		t.Fatalf("safeReturnPath(local) = %q", got)
+	}
+}
+
+// E9: when the configured redirect URI is HTTPS, the OAuth state and session
+// cookies must be Secure; a local http:// setup must stay non-Secure.
+func TestCookiesSecureFromHTTPSConfig(t *testing.T) {
+	run := func(t *testing.T, redirect string) (state, session *http.Cookie) {
+		t.Helper()
+		e := newEnv(t)
+		fg := newFakeGoogle(t)
+		if err := e.db.SeedAdmin(context.Background(), "admin@example.com"); err != nil {
+			t.Fatal(err)
+		}
+		k, err := Mount(Deps{
+			Access: e.access, Registry: e.reg, UsageLog: e.logs, Secret: make([]byte, 32),
+			Google: GoogleConfig{
+				ClientID: "test-client-id", ClientSecret: "test-client-secret",
+				RedirectURI:  redirect,
+				AuthorizeURL: fg.authorizeURL(), TokenURL: fg.tokenURL(), JWKSURL: fg.jwksURL(),
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		app := fiber.New()
+		app.All("/admin/api/*", k.Handler())
+		e.app = app
+
+		q, stateRaw := startOAuth(t, e)
+		// startOAuth closes its response; read the state cookie flags from a
+		// second start request.
+		req := httptest.NewRequest(http.MethodGet, "/admin/api/auth/google", nil)
+		resp, err := e.app.Test(req, fiber.TestConfig{Timeout: 5 * time.Second})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		for _, c := range resp.Cookies() {
+			if c.Name == oauthStateCookieName {
+				state = c
+			}
+		}
+		fg.setIDToken(func(string) (string, int) {
+			return fg.signer.token(t, map[string]any{
+				"iss": "https://accounts.google.com", "aud": "test-client-id",
+				"sub": "google-sub-alice", "email": "admin@example.com", "email_verified": true,
+				"nonce": q.Get("nonce"), "exp": time.Now().Add(time.Hour).Unix(), "iat": time.Now().Unix(),
+			}), 0
+		})
+		cbResp, _, _ := e.doGoogleCallback(url.Values{"code": {"c"}, "state": {q.Get("state")}}, stateRaw)
+		for _, c := range cbResp.Cookies() {
+			if c.Name == SessionCookieName && c.Value != "" {
+				session = c
+			}
+		}
+		return state, session
+	}
+
+	t.Run("https", func(t *testing.T) {
+		state, session := run(t, "https://goga.example.com/admin/api/auth/callback")
+		if state == nil || !state.Secure {
+			t.Fatalf("state cookie Secure = %v, want true", state != nil && state.Secure)
+		}
+		if session == nil || !session.Secure {
+			t.Fatalf("session cookie Secure = %v, want true", session != nil && session.Secure)
+		}
+	})
+	t.Run("http", func(t *testing.T) {
+		state, session := run(t, "http://localhost:8080/admin/api/auth/callback")
+		if state == nil || state.Secure {
+			t.Fatalf("state cookie Secure = %v, want false", state != nil && state.Secure)
+		}
+		if session == nil || session.Secure {
+			t.Fatalf("session cookie Secure = %v, want false", session != nil && session.Secure)
+		}
+	})
+}
+
+// E10: a backslash in the return path is normalized to "/" by browsers, so
+// "/\evil.com" would become a protocol-relative redirect; reject it.
+func TestSafeReturnPathRejectsBackslash(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{`/ok`, `/ok`},
+		{`/admin/#/logs`, `/admin/#/logs`},
+		{`//evil.com`, `/admin/`},
+		{`/\evil.com`, `/admin/`},
+		{`\\evil.com`, `/admin/`},
+		{`/a\b`, `/admin/`},
+		{`https://evil.com/x`, `/admin/`},
+		{``, `/admin/`},
+	}
+	for _, tc := range cases {
+		if got := safeReturnPath(tc.in); got != tc.want {
+			t.Errorf("safeReturnPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }

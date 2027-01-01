@@ -77,7 +77,7 @@ export function useAdminList<T extends { id: number }, P extends { total?: numbe
   }
 
   return {
-    items, setItems, total, page, setPage, pageSize, setPageSize,
+    items, total, page, setPage, pageSize, setPageSize,
     loading, error, load,
     deleteTarget, setDeleteTarget, deleting, deleteError, setDeleteError, confirmDelete,
     handleDeleteOpenChange,

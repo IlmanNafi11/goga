@@ -12,6 +12,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 
+	"goga/internal/registry"
 	"goga/pkg/openaiapi"
 )
 
@@ -61,13 +62,26 @@ func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, cands 
 
 		reader := bufio.NewReaderSize(resp.Body, sseBuf)
 		for {
-			line, err := reader.ReadBytes('\n')
+			// ReadSlice returns a slice into the reader's buffer (no
+			// allocation per line); w.Write copies it before the next read,
+			// so the slice stays valid. A line longer than the buffer falls
+			// back to ReadBytes, which owns its bytes (plan v13 E7).
+			line, err := reader.ReadSlice('\n')
+			if err == bufio.ErrBufferFull {
+				// ReadSlice consumed the buffer prefix; copy it out (it
+				// aliases the reader's buffer) and append the rest read to
+				// the delimiter.
+				prefix := append([]byte(nil), line...)
+				rest, rerr := reader.ReadBytes('\n')
+				line = append(prefix, rest...)
+				err = rerr
+			}
 			timer.Reset(p.idleTimeout)
 			if len(line) > 0 {
 				if u, ok := usageFromEvent(line); ok {
 					usage, hasUsage = u, true
 				}
-				if bytes.Contains(line, []byte("[DONE]")) {
+				if isDoneEvent(line) {
 					wroteDone = true
 				}
 				if _, werr := w.Write(line); werr != nil {
@@ -97,8 +111,9 @@ func (p *Proxy) forwardStream(c fiber.Ctx, st *requestState, body []byte, cands 
 			}
 		}
 
-		if finalErr != nil && firstByteSent {
-			// Mid-stream: tell the client in-band, keep status 200.
+		if finalErr != nil {
+			// The upstream failed (before or after its first byte): tell the
+			// client in-band and keep status 200 per contract O4.
 			env := openaiapi.NewError(st.id, openaiapi.CodeProviderUnavailable, "stream provider terputus")
 			ev, _ := json.Marshal(env)
 			fmt.Fprintf(w, "data: %s\n\n", ev)
@@ -176,20 +191,30 @@ func (p *Proxy) openStream(ctx context.Context, c fiber.Ctx, st *requestState, b
 	return nil, false
 }
 
-// streamAttempt sends the request to one candidate and returns the open
-// upstream response (body still unread) or a transport error.
-func (p *Proxy) streamAttempt(ctx context.Context, c fiber.Ctx, st *requestState, body []byte, cand candidate) (*http.Response, error) {
+// sendAttempt books one attempt against a candidate: records the connection,
+// builds the upstream request and performs it, charging the failover state on
+// a transport error. Both the non-stream and the stream paths share it.
+func (p *Proxy) sendAttempt(ctx context.Context, st *requestState, body []byte, cand candidate, stream bool) (*http.Response, registry.Connection, error) {
 	conn := cand.conn
 	st.attempts++
 	st.conn = &conn
-	req, err := buildUpstreamRequest(ctx, st, body, cand, true)
+	req, err := buildUpstreamRequest(ctx, st, body, cand, stream)
 	if err != nil {
-		return nil, err
+		return nil, conn, err
 	}
-
 	resp, err := p.client.Do(req)
 	if err != nil {
 		p.fo.fail(conn.ID)
+		return nil, conn, err
+	}
+	return resp, conn, nil
+}
+
+// streamAttempt sends the request to one candidate and returns the open
+// upstream response (body still unread) or a transport error.
+func (p *Proxy) streamAttempt(ctx context.Context, c fiber.Ctx, st *requestState, body []byte, cand candidate) (*http.Response, error) {
+	resp, conn, err := p.sendAttempt(ctx, st, body, cand, true)
+	if err != nil {
 		return nil, err
 	}
 	if retryable(resp.StatusCode, nil) {
@@ -200,14 +225,38 @@ func (p *Proxy) streamAttempt(ctx context.Context, c fiber.Ctx, st *requestState
 	return resp, nil
 }
 
-// usageFromEvent extracts usage from one SSE data line when present.
+var (
+	sseDataPrefix = []byte("data:")
+	sseDone       = []byte("[DONE]")
+	// sseUsageKey is the JSON key a usage object always carries; most chunks
+	// do not, so the gate skips a JSON parse per line (plan v14 G10).
+	sseUsageKey = []byte(`"usage"`)
+)
+
+// isDoneEvent reports whether an SSE line is the [DONE] terminator, matching
+// the payload exactly rather than by substring: a token whose content contains
+// "[DONE]" must not be mistaken for the end of the stream.
+func isDoneEvent(line []byte) bool {
+	payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), sseDataPrefix)
+	if !ok {
+		return false
+	}
+	return bytes.Equal(bytes.TrimSpace(payload), sseDone)
+}
+
+// usageFromEvent extracts usage from one SSE data line when present. The JSON
+// is parsed only when the line carries a "usage" key; a line without one (the
+// common case) costs a byte scan and no allocation.
 func usageFromEvent(line []byte) (openaiapi.Usage, bool) {
-	payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+	payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), sseDataPrefix)
 	if !ok {
 		return openaiapi.Usage{}, false
 	}
 	payload = bytes.TrimSpace(payload)
-	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+	if len(payload) == 0 || bytes.Equal(payload, sseDone) {
+		return openaiapi.Usage{}, false
+	}
+	if !bytes.Contains(payload, sseUsageKey) {
 		return openaiapi.Usage{}, false
 	}
 	var v struct {

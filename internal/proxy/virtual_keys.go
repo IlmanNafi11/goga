@@ -212,52 +212,33 @@ func (p *Proxy) checkVirtualKey(c fiber.Ctx, apiKeyID int64, policy access.Virtu
 	return 0, "", ""
 }
 
-// modelPair binds a provider model to its provider and model name. It is the
-// resolved form of a provider_models grant.
-type modelPair struct {
-	ProviderID int64
-	Model      string
-}
-
-// grantedProviderModels resolves the policy's provider_model_id grants through
-// the registry's current provider model list (read once per request by the
-// caller). Dangling grants are dropped.
-func (p *Proxy) grantedProviderModels(policy access.VirtualKeyPolicy, refs []registry.ModelRef) []modelPair {
-	if len(policy.Scope.ProviderModelIDs) == 0 {
-		return nil
-	}
-	byID := make(map[int64]modelPair, len(refs))
-	for _, r := range refs {
-		byID[r.ID] = modelPair{ProviderID: r.ProviderID, Model: r.Model}
-	}
-	out := make([]modelPair, 0, len(policy.Scope.ProviderModelIDs))
-	for _, id := range policy.Scope.ProviderModelIDs {
-		if pair, ok := byID[id]; ok {
-			out = append(out, pair)
+// scopeAllowed reports whether id is in the policy's rule grant list.
+func scopeAllowed(policy access.VirtualKeyPolicy, id int64) bool {
+	for _, g := range policy.Scope.RuleIDs {
+		if g == id {
+			return true
 		}
 	}
-	return out
+	return false
 }
 
 // scopeDecision evaluates the requested model against a restricted policy.
 // It returns the granted provider ids for a raw model (empty when the request
 // is a granted rule identifier, in which case the rule's hops are used) and
-// whether the request is allowed.
-func (p *Proxy) scopeDecision(policy access.VirtualKeyPolicy, model string, refs []registry.ModelRef, rules []registry.RoutingRule) (allowed bool, matchedRule bool, providers map[int64]struct{}) {
-	want := strings.ToLower(strings.TrimSpace(model))
+// whether the request is allowed. Grants resolve through the registry's cached
+// by-id ref map, so the cost is the grant count, not the whole model list
+// (plan v14 G8).
+func (p *Proxy) scopeDecision(policy access.VirtualKeyPolicy, model string, byID map[int64]registry.ModelRef, rules []registry.RoutingRule) (allowed bool, matchedRule bool, providers map[int64]struct{}) {
+	want := strings.TrimSpace(model)
 
 	// A granted rule identifier is allowed and uses the rule's hops.
-	grantedRules := make(map[int64]struct{}, len(policy.Scope.RuleIDs))
-	for _, id := range policy.Scope.RuleIDs {
-		grantedRules[id] = struct{}{}
-	}
 	foundRule := false
 	for _, r := range rules {
-		if strings.ToLower(r.Identifier) != want {
+		if !strings.EqualFold(r.Identifier, want) {
 			continue
 		}
 		foundRule = true
-		if _, ok := grantedRules[r.ID]; ok {
+		if scopeAllowed(policy, r.ID) {
 			return true, true, nil
 		}
 		break
@@ -267,11 +248,15 @@ func (p *Proxy) scopeDecision(policy access.VirtualKeyPolicy, model string, refs
 		return false, false, nil
 	}
 
-	providers = make(map[int64]struct{})
-	for _, pair := range p.grantedProviderModels(policy, refs) {
-		if strings.ToLower(pair.Model) == want {
-			providers[pair.ProviderID] = struct{}{}
+	for _, id := range policy.Scope.ProviderModelIDs {
+		r, ok := byID[id]
+		if !ok || !strings.EqualFold(r.Model, want) {
+			continue
 		}
+		if providers == nil {
+			providers = make(map[int64]struct{})
+		}
+		providers[r.ProviderID] = struct{}{}
 	}
 	if len(providers) == 0 {
 		return false, false, nil
@@ -295,7 +280,7 @@ func (p *Proxy) loadPolicy(ctx context.Context, apiKeyID int64) (access.VirtualK
 // scopedModelIDs filters O25's list for a restricted key: granted rule
 // identifiers (sorted) followed by granted provider model names (sorted,
 // deduplicated). Dangling grants (deleted rule/model) are dropped.
-func (p *Proxy) scopedModelIDs(policy access.VirtualKeyPolicy, refs []registry.ModelRef, rules []registry.RoutingRule) []string {
+func (p *Proxy) scopedModelIDs(policy access.VirtualKeyPolicy, byID map[int64]registry.ModelRef, rules []registry.RoutingRule) []string {
 	seen := make(map[string]struct{})
 	ruleIDs := make(map[int64]struct{}, len(policy.Scope.RuleIDs))
 	for _, id := range policy.Scope.RuleIDs {
@@ -315,12 +300,16 @@ func (p *Proxy) scopedModelIDs(policy access.VirtualKeyPolicy, refs []registry.M
 	sort.Strings(ruleNames)
 
 	modelNames := make([]string, 0)
-	for _, pair := range p.grantedProviderModels(policy, refs) {
-		if _, dup := seen[pair.Model]; dup {
+	for _, id := range policy.Scope.ProviderModelIDs {
+		r, ok := byID[id]
+		if !ok {
 			continue
 		}
-		seen[pair.Model] = struct{}{}
-		modelNames = append(modelNames, pair.Model)
+		if _, dup := seen[r.Model]; dup {
+			continue
+		}
+		seen[r.Model] = struct{}{}
+		modelNames = append(modelNames, r.Model)
 	}
 	sort.Strings(modelNames)
 	return append(ruleNames, modelNames...)

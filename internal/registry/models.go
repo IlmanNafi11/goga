@@ -191,6 +191,23 @@ func (s *Store) providerExists(ctx context.Context, providerID int64) error {
 	return nil
 }
 
+// providerModelTotal reads the provider's model count and its existence in
+// one statement: a missing provider row yields no row (ErrNotFound) instead
+// of a separate existence check (plan v16 K8).
+func (s *Store) providerModelTotal(ctx context.Context, providerID int64) (int64, error) {
+	var total int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT (SELECT COUNT(*) FROM provider_models WHERE provider_id = p.id) FROM providers p WHERE p.id = ?`,
+		providerID).Scan(&total)
+	if errors.Is(err, platform.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return total, nil
+}
+
 const modelCols = `id, provider_id, model, context_tokens, input_cost_usd, output_cost_usd, cache_read_usd, cache_write_usd, created_at, updated_at`
 
 func scanModel(sc interface{ Scan(...any) error }) (ModelView, error) {
@@ -224,12 +241,9 @@ func (s *Store) ListModels(ctx context.Context, providerID int64, page, pageSize
 	if _, _, err := paging.Normalize(page, pageSize, 100); err != nil {
 		return ModelsPage{}, fmt.Errorf("%w: %v", ErrValidation, err)
 	}
-	if err := s.providerExists(ctx, providerID); err != nil {
+	total, err := s.providerModelTotal(ctx, providerID)
+	if err != nil {
 		return ModelsPage{}, err
-	}
-	var total int64
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM provider_models WHERE provider_id = ?`, providerID).Scan(&total); err != nil {
-		return ModelsPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	offset := paging.Offset(page, pageSize)
 	rows, err := s.db.QueryContext(ctx,
@@ -253,6 +267,35 @@ func (s *Store) ListModels(ctx context.Context, providerID int64, page, pageSize
 	return ModelsPage{Models: models, Total: total, Page: page, PageSize: pageSize}, nil
 }
 
+// ListModelsBatch is O36's read: every model of the given providers in one
+// query, ordered by provider_id then id. Unknown provider ids are silently
+// skipped (the caller renders what exists), so a dialog listing models for
+// every provider costs one request instead of one per provider (plan v16 K6).
+func (s *Store) ListModelsBatch(ctx context.Context, providerIDs []int64) ([]ModelView, error) {
+	out := make([]ModelView, 0)
+	if len(providerIDs) == 0 {
+		return out, nil
+	}
+	in, args := platform.InClause(providerIDs)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+modelCols+` FROM provider_models WHERE provider_id IN (`+in+`) ORDER BY provider_id, id`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		m, err := scanModel(rows)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return out, nil
+}
+
 // ModelRef is the minimal identity of a provider model row: what a virtual
 // key grant (api_key_provider_models.provider_model_id) resolves through.
 type ModelRef struct {
@@ -265,63 +308,52 @@ type ModelRef struct {
 // (case-insensitive, like the table's NOCASE unique). Unknown provider ->
 // ErrNotFound; unknown model -> ErrModelNotFound.
 func (s *Store) FindModelID(ctx context.Context, providerID int64, model string) (int64, error) {
-	if err := s.providerExists(ctx, providerID); err != nil {
-		return 0, err
-	}
-	var id int64
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id FROM provider_models WHERE provider_id = ? AND model = ? COLLATE NOCASE`,
-		providerID, model).Scan(&id)
+	var id *int64
+	err := s.db.QueryRowContext(ctx, `
+		SELECT m.id
+		FROM providers p
+		LEFT JOIN provider_models m ON m.provider_id = p.id AND m.model = ? COLLATE NOCASE
+		WHERE p.id = ?`, model, providerID).Scan(&id)
 	if errors.Is(err, platform.ErrNoRows) {
-		return 0, ErrModelNotFound
+		return 0, ErrNotFound
 	}
 	if err != nil {
 		return 0, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	return id, nil
+	if id == nil {
+		return 0, ErrModelNotFound
+	}
+	return *id, nil
 }
 
-// ProviderModelRefs returns every registered provider model identity, for
-// resolving virtual key model grants (ADR-10). Lookup is by id so grants are
-// immune to model renames and treat a deleted model as dangling. The list is
-// cached per registry generation (loaded once until Invalidate) and shared
-// read-only, like Snapshot(): a reload builds a new slice and swaps it, so
-// callers must not mutate it (#32).
-func (s *Store) ProviderModelRefs() []ModelRef {
-	s.mu.RLock()
-	fresh, gen, cached := !s.modelRefsDirty, s.generation, s.modelRefs
-	s.mu.RUnlock()
-	if fresh {
-		return cached
-	}
-	out, err := s.loadModelRefs()
-	if err != nil {
-		return nil
-	}
-	s.mu.Lock()
-	if s.generation == gen {
-		s.modelRefs = out
-		s.modelRefsDirty = false
-	}
-	s.mu.Unlock()
-	return out
+// ProviderModelRefsByID returns every registered provider model identity keyed
+// by provider_models.id, for resolving virtual key model grants (ADR-10).
+// Lookup is by id so grants are immune to model renames and treat a deleted
+// model as dangling. The map is cached per registry generation (loaded once
+// until Invalidate) and shared read-only, like Snapshot(): a reload builds a
+// new map and swaps it, so callers must not mutate it (#32, plan v14 G8).
+func (s *Store) ProviderModelRefsByID() (map[int64]ModelRef, error) {
+	return s.refs.getErr(s.generationNow())
 }
 
-func (s *Store) loadModelRefs() ([]ModelRef, error) {
-	rows, err := s.db.Query(`SELECT id, provider_id, model FROM provider_models ORDER BY id`)
+func (s *Store) loadModelRefs(ctx context.Context) (map[int64]ModelRef, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, provider_id, model FROM provider_models ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := make([]ModelRef, 0)
+	byID := make(map[int64]ModelRef)
 	for rows.Next() {
 		var r ModelRef
 		if err := rows.Scan(&r.ID, &r.ProviderID, &r.Model); err != nil {
 			return nil, err
 		}
-		out = append(out, r)
+		byID[r.ID] = r
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return byID, nil
 }
 
 // AddModel is O15.
@@ -346,20 +378,24 @@ func (s *Store) AddModel(ctx context.Context, providerID int64, in ModelInput) (
 	if err != nil {
 		return ModelView{}, err
 	}
-	if err := s.providerExists(ctx, providerID); err != nil {
-		return ModelView{}, err
-	}
 	ts := platform.FormatTS(time.Now())
+	// The provider's existence rides on the insert itself: WHERE EXISTS makes
+	// a missing provider insert nothing instead of costing a COUNT(*) first
+	// (plan v16 K8).
 	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO provider_models
 			(provider_id, model, context_tokens, input_cost_usd, output_cost_usd, cache_read_usd, cache_write_usd, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?)`,
-		providerID, name, in.ContextTokens, inCost, outCost, cacheRead, cacheWrite, ts, ts)
+		SELECT ?,?,?,?,?,?,?,?,?
+		WHERE EXISTS (SELECT 1 FROM providers WHERE id = ?)`,
+		providerID, name, in.ContextTokens, inCost, outCost, cacheRead, cacheWrite, ts, ts, providerID)
 	if err != nil {
 		if platform.IsUniqueViolation(err) {
 			return ModelView{}, fmt.Errorf("%w: model already exists for this provider", ErrConflict)
 		}
 		return ModelView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ModelView{}, ErrNotFound
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
@@ -391,9 +427,6 @@ func (s *Store) UpdateModel(ctx context.Context, providerID, modelID int64, in M
 	if err != nil {
 		return ModelView{}, err
 	}
-	if err := s.providerExists(ctx, providerID); err != nil {
-		return ModelView{}, err
-	}
 	ts := platform.FormatTS(time.Now())
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE provider_models
@@ -407,6 +440,12 @@ func (s *Store) UpdateModel(ctx context.Context, providerID, modelID int64, in M
 		return ModelView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
+		// Nothing matched: tell an unknown provider (404 provider_not_found)
+		// from an unknown model under it (404 not_found). Only the failing
+		// path pays for the lookup.
+		if err := s.providerExists(ctx, providerID); err != nil {
+			return ModelView{}, err
+		}
 		return ModelView{}, ErrModelNotFound
 	}
 	s.Invalidate()
@@ -415,14 +454,14 @@ func (s *Store) UpdateModel(ctx context.Context, providerID, modelID int64, in M
 
 // DeleteModel is O17.
 func (s *Store) DeleteModel(ctx context.Context, providerID, modelID int64) error {
-	if err := s.providerExists(ctx, providerID); err != nil {
-		return err
-	}
 	res, err := s.db.ExecContext(ctx, `DELETE FROM provider_models WHERE id = ? AND provider_id = ?`, modelID, providerID)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
+		if err := s.providerExists(ctx, providerID); err != nil {
+			return err
+		}
 		return ErrModelNotFound
 	}
 	s.Invalidate()

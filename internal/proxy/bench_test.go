@@ -31,7 +31,7 @@ func BenchmarkLimiterTake(b *testing.B) {
 	}
 }
 
-// #30: order() should not allocate per request.
+// #30: orderEach() should not allocate per request.
 func BenchmarkFailoverOrder(b *testing.B) {
 	for _, n := range []int{4, 64} {
 		b.Run(fmt.Sprintf("conns=%d", n), func(b *testing.B) {
@@ -43,9 +43,33 @@ func BenchmarkFailoverOrder(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				_ = f.order(conns, conns)
+				f.orderEach(conns, conns, nil, func(registry.Connection) {})
 			}
 		})
+	}
+}
+
+// #31 / plan v14 G8: a scoped request resolves its grants by id instead of
+// scanning every provider model ref. 500 refs, 100 grants.
+func BenchmarkScopeDecision(b *testing.B) {
+	refs := make(map[int64]registry.ModelRef, 500)
+	grants := make([]int64, 0, 100)
+	for i := int64(1); i <= 500; i++ {
+		refs[i] = registry.ModelRef{ID: i, ProviderID: i % 7, Model: fmt.Sprintf("model-%03d", i)}
+		if i <= 100 {
+			grants = append(grants, i)
+		}
+	}
+	pol := access.VirtualKeyPolicy{Scope: access.VirtualKeyScope{Restricted: true, ProviderModelIDs: grants}}
+	rules := []registry.RoutingRule{{ID: 1, Identifier: "fast-chat"}, {ID: 2, Identifier: "cheap-chat"}}
+	p := &Proxy{}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		allowed, matched, providers := p.scopeDecision(pol, "model-050", refs, rules)
+		if !allowed || matched || len(providers) != 1 {
+			b.Fatalf("scopeDecision = %v %v %v", allowed, matched, providers)
+		}
 	}
 }
 

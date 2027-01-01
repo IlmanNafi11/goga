@@ -190,13 +190,8 @@ func (s *Store) existingProviderIDs(ctx context.Context, ids []int64) (map[int64
 	if len(ids) == 0 {
 		return out, nil
 	}
-	placeholders := make([]string, len(ids))
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		placeholders[i] = "?"
-		args[i] = id
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM providers WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	in, args := platform.InClause(ids)
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM providers WHERE id IN (`+in+`)`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
@@ -229,13 +224,12 @@ func (s *Store) registeredModelPairs(ctx context.Context, pairs []modelPair) (ma
 	if len(pairs) == 0 {
 		return out, nil
 	}
-	placeholders := make([]string, len(pairs))
+	placeholders := platform.InClauseRows(len(pairs), 2)
 	args := make([]any, 0, 2*len(pairs))
-	for i, pr := range pairs {
-		placeholders[i] = "(?, ?)"
+	for _, pr := range pairs {
 		args = append(args, pr.providerID, pr.model)
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT provider_id, model FROM provider_models WHERE (provider_id, model) IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT provider_id, model FROM provider_models WHERE (provider_id, model) IN (`+placeholders+`)`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
@@ -274,6 +268,50 @@ func (s *Store) ruleExists(ctx context.Context, id int64) error {
 	return nil
 }
 
+// assembleHops turns one rule's hops, already ordered by position, into the
+// view's Target (position 0) and Fallbacks (1..N). A rule with no hop is an
+// invariant break, reported as store-unavailable like before.
+func assembleHops(ruleID int64, hops []RoutingHopView) (RoutingHopView, []RoutingHopView, error) {
+	if len(hops) == 0 {
+		return RoutingHopView{}, nil, fmt.Errorf("%w: routing rule %d has no target hop", ErrStoreUnavailable, ruleID)
+	}
+	fallbacks := make([]RoutingHopView, 0, len(hops)-1)
+	fallbacks = append(fallbacks, hops[1:]...)
+	return hops[0], fallbacks, nil
+}
+
+// hopsForRules reads every hop of the given rule ids in position order and
+// groups them per rule, preserving the query order (rule_id, position).
+func (s *Store) hopsForRules(ctx context.Context, ruleIDs []int64) (map[int64][]RoutingHopView, error) {
+	grouped := make(map[int64][]RoutingHopView, len(ruleIDs))
+	if len(ruleIDs) == 0 {
+		return grouped, nil
+	}
+	in, args := platform.InClause(ruleIDs)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT h.rule_id, h.provider_id, COALESCE(p.name, ''), p.id IS NULL, h.model
+		FROM routing_rule_hops h
+		LEFT JOIN providers p ON p.id = h.provider_id
+		WHERE h.rule_id IN (`+in+`)
+		ORDER BY h.rule_id, h.position`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ruleID int64
+		var hop RoutingHopView
+		if err := rows.Scan(&ruleID, &hop.ProviderID, &hop.ProviderName, &hop.ProviderMissing, &hop.Model); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		grouped[ruleID] = append(grouped[ruleID], hop)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return grouped, nil
+}
+
 // ListRules is O19: paginated routing rules ORDER BY id ASC, each with its
 // target hop and ordered fallbacks.
 func (s *Store) ListRules(ctx context.Context, page, pageSize int) (RoutingRulesPage, error) {
@@ -306,52 +344,21 @@ func (s *Store) ListRules(ctx context.Context, page, pageSize int) (RoutingRules
 	rows.Close()
 
 	if len(rules) > 0 {
-		placeholders := make([]string, len(rules))
-		args := make([]any, len(rules))
-		index := make(map[int64]int, len(rules))
+		ruleIDs := make([]int64, len(rules))
 		for i, rule := range rules {
-			placeholders[i] = "?"
-			args[i] = rule.ID
-			index[rule.ID] = i
-			rules[i].Fallbacks = make([]RoutingHopView, 0)
+			ruleIDs[i] = rule.ID
 		}
-		hopRows, err := s.db.QueryContext(ctx, `
-			SELECT h.rule_id, h.provider_id, COALESCE(p.name, ''), p.id IS NULL, h.model
-			FROM routing_rule_hops h
-			LEFT JOIN providers p ON p.id = h.provider_id
-			WHERE h.rule_id IN (`+strings.Join(placeholders, ",")+`)
-			ORDER BY h.rule_id, h.position`, args...)
+		grouped, err := s.hopsForRules(ctx, ruleIDs)
 		if err != nil {
-			return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+			return RoutingRulesPage{}, err
 		}
-		hasTarget := make(map[int64]bool, len(rules))
-		for hopRows.Next() {
-			var ruleID int64
-			var hop RoutingHopView
-			if err := hopRows.Scan(&ruleID, &hop.ProviderID, &hop.ProviderName, &hop.ProviderMissing, &hop.Model); err != nil {
-				hopRows.Close()
-				return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		for i, rule := range rules {
+			target, fallbacks, err := assembleHops(rule.ID, grouped[rule.ID])
+			if err != nil {
+				return RoutingRulesPage{}, err
 			}
-			i, ok := index[ruleID]
-			if !ok {
-				continue
-			}
-			if !hasTarget[ruleID] {
-				rules[i].Target = hop
-				hasTarget[ruleID] = true
-				continue
-			}
-			rules[i].Fallbacks = append(rules[i].Fallbacks, hop)
-		}
-		if err := hopRows.Err(); err != nil {
-			hopRows.Close()
-			return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-		}
-		hopRows.Close()
-		for _, rule := range rules {
-			if !hasTarget[rule.ID] {
-				return RoutingRulesPage{}, fmt.Errorf("%w: routing rule %d has no target hop", ErrStoreUnavailable, rule.ID)
-			}
+			rules[i].Target = target
+			rules[i].Fallbacks = fallbacks
 		}
 	}
 	return RoutingRulesPage{Rules: rules, Total: total, Page: page, PageSize: pageSize}, nil
@@ -370,38 +377,30 @@ func (s *Store) GetRule(ctx context.Context, id int64) (RoutingRuleView, error) 
 		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT h.provider_id, COALESCE(p.name, ''), p.id IS NULL, h.model
-		FROM routing_rule_hops h
-		LEFT JOIN providers p ON p.id = h.provider_id
-		WHERE h.rule_id = ?
-		ORDER BY h.position`, id)
+	grouped, err := s.hopsForRules(ctx, []int64{id})
 	if err != nil {
-		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		return RoutingRuleView{}, err
 	}
-	defer rows.Close()
-
-	rule.Fallbacks = make([]RoutingHopView, 0)
-	first := true
-	for rows.Next() {
-		var hop RoutingHopView
-		if err := rows.Scan(&hop.ProviderID, &hop.ProviderName, &hop.ProviderMissing, &hop.Model); err != nil {
-			return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-		}
-		if first {
-			rule.Target = hop
-			first = false
-			continue
-		}
-		rule.Fallbacks = append(rule.Fallbacks, hop)
+	target, fallbacks, err := assembleHops(id, grouped[id])
+	if err != nil {
+		return RoutingRuleView{}, err
 	}
-	if err := rows.Err(); err != nil {
-		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-	}
-	if first {
-		return RoutingRuleView{}, fmt.Errorf("%w: routing rule %d has no target hop", ErrStoreUnavailable, id)
-	}
+	rule.Target = target
+	rule.Fallbacks = fallbacks
 	return rule, nil
+}
+
+// insertRuleHops writes the target at position 0 and the fallbacks at 1..N.
+func insertRuleHops(ctx context.Context, tx *platform.Tx, ruleID int64, in RoutingRuleInput, ts string) error {
+	hops := append([]RoutingHopInput{in.Target}, in.Fallbacks...)
+	for pos, hop := range hops {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO routing_rule_hops(rule_id, position, provider_id, model, created_at, updated_at) VALUES(?,?,?,?,?,?)`,
+			ruleID, pos, hop.ProviderID, hop.Model, ts, ts); err != nil {
+			return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+	}
+	return nil
 }
 
 // CreateRule is O20: inserts the rule at position 0 (target) and its fallbacks
@@ -431,13 +430,8 @@ func (s *Store) CreateRule(ctx context.Context, in RoutingRuleInput) (RoutingRul
 	if err != nil {
 		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	hops := append([]RoutingHopInput{valid.Target}, valid.Fallbacks...)
-	for pos, hop := range hops {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO routing_rule_hops(rule_id, position, provider_id, model, created_at, updated_at) VALUES(?,?,?,?,?,?)`,
-			id, pos, hop.ProviderID, hop.Model, ts, ts); err != nil {
-			return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-		}
+	if err := insertRuleHops(ctx, tx, id, valid, ts); err != nil {
+		return RoutingRuleView{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		if platform.IsUniqueViolation(err) {
@@ -480,13 +474,8 @@ func (s *Store) UpdateRule(ctx context.Context, id int64, in RoutingRuleInput) (
 	if _, err := tx.ExecContext(ctx, `DELETE FROM routing_rule_hops WHERE rule_id = ?`, id); err != nil {
 		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	hops := append([]RoutingHopInput{valid.Target}, valid.Fallbacks...)
-	for pos, hop := range hops {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO routing_rule_hops(rule_id, position, provider_id, model, created_at, updated_at) VALUES(?,?,?,?,?,?)`,
-			id, pos, hop.ProviderID, hop.Model, ts, ts); err != nil {
-			return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-		}
+	if err := insertRuleHops(ctx, tx, id, valid, ts); err != nil {
+		return RoutingRuleView{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		if platform.IsUniqueViolation(err) {
@@ -534,44 +523,10 @@ func (s *Store) RuleIdentifiers(ids []int64) map[int64]string {
 }
 
 func (s *Store) RoutingSnapshot() ([]RoutingRule, uint64) {
-	s.mu.RLock()
-	fresh, gen, snap := !s.routingDirty, s.generation, s.routingSnapshot
-	s.mu.RUnlock()
-	if !fresh {
-		s.reloadRoutingOnce()
-		s.mu.RLock()
-		gen, snap = s.generation, s.routingSnapshot
-		s.mu.RUnlock()
-	}
 	// Copy-on-write: rules and their hop slices are shared and read-only;
-	// reload builds new slices and swaps them under the lock (O3).
-	return snap, gen
-}
-
-// reloadRoutingOnce is the single-flight routing snapshot reload.
-func (s *Store) reloadRoutingOnce() {
-	s.routingReload.Lock()
-	defer s.routingReload.Unlock()
-
-	s.mu.RLock()
-	stillDirty := s.routingDirty
-	s.mu.RUnlock()
-	if !stillDirty {
-		return // someone reloaded while we waited
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), s.reloadTimeout)
-	defer cancel()
-	rules, err := s.loadRouting(ctx)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err != nil {
-		s.routingDirty = false // keep the last valid snapshot; next Invalidate retries
-		return
-	}
-	s.routingSnapshot = rules
-	s.routingDirty = false
+	// reload builds new slices and swaps them (O3).
+	gen := s.generationNow()
+	return s.rules.get(gen), gen
 }
 
 // loadRouting reads all rules and their hops joined to provider names. A hop
@@ -608,11 +563,18 @@ func (s *Store) loadRouting(ctx context.Context) ([]RoutingRule, error) {
 
 // ListAvailableModels is O25's data source: every routing rule identifier
 // (ascending) followed by every provider_models model id (ascending),
-// deduplicated (a rule identifier equal to a model id appears once).
+// deduplicated (a rule identifier equal to a model id appears once). The
+// result is cached per registry generation (plan v14 G6): a cache hit runs no
+// query and Invalidate() refreshes it on the next call.
 func (s *Store) ListAvailableModels() ([]string, error) {
+	return s.available.getErr(s.generationNow())
+}
+
+// loadAvailableModels reads the two O25 sources once per generation.
+func (s *Store) loadAvailableModels(ctx context.Context) ([]string, error) {
 	ids := make([]string, 0)
 	seen := make(map[string]struct{})
-	rows, err := s.db.Query(`SELECT identifier FROM routing_rules ORDER BY identifier`)
+	rows, err := s.db.QueryContext(ctx, `SELECT identifier FROM routing_rules ORDER BY identifier`)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
@@ -635,7 +597,7 @@ func (s *Store) ListAvailableModels() ([]string, error) {
 	sort.Strings(ids)
 
 	modelIDs := make([]string, 0)
-	rows, err = s.db.Query(`SELECT model FROM provider_models ORDER BY model`)
+	rows, err = s.db.QueryContext(ctx, `SELECT model FROM provider_models ORDER BY model`)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}

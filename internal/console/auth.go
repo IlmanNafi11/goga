@@ -71,12 +71,19 @@ type GoogleConfig struct {
 	TokenURL     string
 	JWKSURL      string
 	Secret       []byte // HMAC key for state cookie and session cookie (GOGA_SECRET_KEY)
+	// OnAdminWrite is called after an admin row changes, so the session
+	// admin-row cache drops its entry (plan v16 K10).
+	OnAdminWrite func(adminID int64)
 }
 
 // GoogleAuth is the direct Google OAuth start/callback implementation.
 type GoogleAuth struct {
 	cfg  GoogleConfig
 	keys *jwksCache
+	// secure marks cookies Secure when the public deployment is HTTPS
+	// (GOGA_PUBLIC_URL or GOOGLE_REDIRECT_URI starts with https://).
+	// Local http:// development keeps Secure=false so cookies still work.
+	secure bool
 }
 
 // NewGoogleAuth builds the Google auth flow.
@@ -91,9 +98,15 @@ func NewGoogleAuth(cfg GoogleConfig) *GoogleAuth {
 		cfg.JWKSURL = GoogleJWKSURL
 	}
 	return &GoogleAuth{
-		cfg:  cfg,
-		keys: &jwksCache{url: cfg.JWKSURL, client: &http.Client{Timeout: 5 * time.Second}},
+		cfg:    cfg,
+		keys:   &jwksCache{url: cfg.JWKSURL, client: &http.Client{Timeout: 5 * time.Second}},
+		secure: isHTTPS(cfg.RedirectURI),
 	}
+}
+
+// isHTTPS reports whether a configured public URL uses the https scheme.
+func isHTTPS(rawURL string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawURL)), "https://")
 }
 
 // Enabled reports whether the Google client is configured.
@@ -202,6 +215,7 @@ func (g *GoogleAuth) Start(c fiber.Ctx) error {
 		Value:    g.encodeState(st),
 		Path:     "/",
 		HTTPOnly: true,
+		Secure:   g.secure,
 		SameSite: "Lax", // the redirect back from Google is a cross-site top-level GET
 		MaxAge:   int(oauthStateTTL.Seconds()),
 	})
@@ -230,7 +244,7 @@ func (g *GoogleAuth) Callback(c fiber.Ctx) error {
 	rawState := c.Cookies(oauthStateCookieName)
 	c.Cookie(&fiber.Cookie{
 		Name: oauthStateCookieName, Value: "", Path: "/",
-		HTTPOnly: true, SameSite: "Lax", MaxAge: -1,
+		HTTPOnly: true, Secure: g.secure, SameSite: "Lax", MaxAge: -1,
 	})
 
 	if errCode := c.Query("error"); errCode != "" {
@@ -286,14 +300,22 @@ func (g *GoogleAuth) Callback(c fiber.Ctx) error {
 		if err := g.cfg.Access.BindGoogleSub(c.Context(), a.ID, sub); err != nil {
 			return failCode(c, 403, openaiapi.CodeForbiddenAdmin, "google_sub sudah terikat ke admin lain")
 		}
+		if g.cfg.OnAdminWrite != nil {
+			g.cfg.OnAdminWrite(a.ID)
+		}
 	}
-	Issue(c, g.cfg.Secret, a)
+	g.Issue(c, a)
 	return c.Redirect().Status(fiber.StatusFound).To(st.ReturnTo)
 }
 
 // safeReturnPath keeps only local paths ("/..." but not "//..." or a full URL).
 func safeReturnPath(p string) string {
 	if p == "" || !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
+		return "/admin/"
+	}
+	// Browsers normalize "\" to "/", so "/\evil.com" would become the
+	// protocol-relative "//evil.com". Reject any backslash (E10).
+	if strings.ContainsRune(p, '\\') {
 		return "/admin/"
 	}
 	return p
@@ -395,11 +417,35 @@ func (g *GoogleAuth) verifyIDToken(ctx context.Context, raw string) (map[string]
 type CookieSession struct {
 	access *access.Store
 	secret []byte
+
+	// adminCache holds the admin row per admin id for adminCacheTTL: every
+	// console request authenticates, and an admin row changes only through
+	// BindGoogleSub, which drops its entry (plan v16 K10).
+	adminMu    sync.RWMutex
+	adminCache map[int64]adminCacheEntry
+}
+
+// adminCacheTTL is how long an authenticated admin row stays cached.
+const adminCacheTTL = 30 * time.Second
+
+type adminCacheEntry struct {
+	admin   Admin
+	expires time.Time
 }
 
 // NewCookieSession builds the cookie verifier.
 func NewCookieSession(store *access.Store, secret []byte) *CookieSession {
-	return &CookieSession{access: store, secret: secret}
+	return &CookieSession{access: store, secret: secret, adminCache: map[int64]adminCacheEntry{}}
+}
+
+// invalidateAdmin drops one admin's cached row (after BindGoogleSub writes).
+func (s *CookieSession) invalidateAdmin(id int64) {
+	if s.adminCache == nil {
+		return
+	}
+	s.adminMu.Lock()
+	delete(s.adminCache, id)
+	s.adminMu.Unlock()
 }
 
 // Session token: <adminID>.<unixExpiry>.<hmac(sha256, secret)> over the first
@@ -448,18 +494,20 @@ const SessionCookieName = "goga_session"
 // SessionTTL is how long a full session lives.
 const SessionTTL = 12 * time.Hour
 
-// Issue writes the session cookie for the admin.
-func Issue(c fiber.Ctx, secret []byte, a access.Admin) {
-	token := encodeSession(secret, sessionClaims{ID: a.ID, Exp: time.Now().Add(SessionTTL).Unix()})
+// Issue writes the session cookie for the admin. Secure follows the
+// configured public scheme (E9): HTTPS deployments only, local http:// stays
+// usable in development.
+func (g *GoogleAuth) Issue(c fiber.Ctx, a access.Admin) {
+	token := encodeSession(g.cfg.Secret, sessionClaims{ID: a.ID, Exp: time.Now().Add(SessionTTL).Unix()})
 	c.Cookie(&fiber.Cookie{
 		Name: SessionCookieName, Value: token, Path: "/",
-		HTTPOnly: true, SameSite: "Strict", MaxAge: int(SessionTTL.Seconds()),
+		HTTPOnly: true, Secure: g.secure, SameSite: "Strict", MaxAge: int(SessionTTL.Seconds()),
 	})
 }
 
 // Clear drops the session cookie.
-func Clear(c fiber.Ctx) {
-	c.Cookie(&fiber.Cookie{Name: SessionCookieName, Value: "", Path: "/", HTTPOnly: true, SameSite: "Strict", MaxAge: -1})
+func (g *GoogleAuth) Clear(c fiber.Ctx) {
+	c.Cookie(&fiber.Cookie{Name: SessionCookieName, Value: "", Path: "/", HTTPOnly: true, Secure: g.secure, SameSite: "Strict", MaxAge: -1})
 }
 
 // Authenticate verifies the cookie and loads the admin row.
@@ -472,6 +520,9 @@ func (s *CookieSession) Authenticate(c fiber.Ctx) (Admin, error) {
 	if err != nil {
 		return Admin{}, ErrUnauthorizedAdmin
 	}
+	if cached, ok := s.cachedAdmin(cl.ID); ok {
+		return cached, nil
+	}
 	a, err := s.access.GetAdmin(c.Context(), cl.ID)
 	if err != nil {
 		return Admin{}, ErrUnauthorizedAdmin
@@ -480,7 +531,27 @@ func (s *CookieSession) Authenticate(c fiber.Ctx) (Admin, error) {
 	if a.GoogleSub != nil {
 		sub = *a.GoogleSub
 	}
-	return Admin{ID: a.ID, Email: a.Email, Subject: sub}, nil
+	out := Admin{ID: a.ID, Email: a.Email, Subject: sub}
+	s.storeAdmin(cl.ID, out)
+	return out, nil
+}
+
+// cachedAdmin returns the admin row when the cache holds a fresh entry.
+func (s *CookieSession) cachedAdmin(id int64) (Admin, bool) {
+	s.adminMu.RLock()
+	entry, ok := s.adminCache[id]
+	s.adminMu.RUnlock()
+	if !ok || !entry.expires.After(time.Now()) {
+		return Admin{}, false
+	}
+	return entry.admin, true
+}
+
+// storeAdmin caches one admin row for adminCacheTTL.
+func (s *CookieSession) storeAdmin(id int64, a Admin) {
+	s.adminMu.Lock()
+	s.adminCache[id] = adminCacheEntry{admin: a, expires: time.Now().Add(adminCacheTTL)}
+	s.adminMu.Unlock()
 }
 
 func decodeJSON(seg string) (map[string]any, error) {

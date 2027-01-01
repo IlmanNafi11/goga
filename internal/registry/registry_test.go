@@ -6,21 +6,25 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"goga/internal/platform"
+	"goga/internal/platform/platformtest"
 )
 
 var testKey = bytes.Repeat([]byte{7}, 32)
 
 func newStore(t *testing.T) *Store {
 	t.Helper()
-	db := platform.OpenTestDB(t)
+	db := platformtest.OpenDB(t)
 	s, err := New(db, testKey)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -148,13 +152,18 @@ func TestUpdateKeepsSecretWhenKeyEmpty(t *testing.T) {
 	}
 }
 
-// A reload that fails keeps serving the last valid snapshot (data.md).
+// A reload that fails keeps serving the last valid snapshot (data.md) and
+// says so in the log, since the failure is otherwise invisible (plan v13 E17).
 func TestSnapshotKeepsLastOnReloadError(t *testing.T) {
 	s := newStore(t)
 	mustProvider(t, s, "p1", conn("sk-good-123456789"))
 	if snap, _ := s.Snapshot(); len(snap) != 1 {
 		t.Fatalf("warm snapshot = %d", len(snap))
 	}
+	var logged strings.Builder
+	restore := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(restore)
 	// Make decryption fail: corrupt the stored ciphertext, then invalidate.
 	if _, err := s.db.Exec(`UPDATE connections SET secret_enc = X'00'`); err != nil {
 		t.Fatal(err)
@@ -163,6 +172,30 @@ func TestSnapshotKeepsLastOnReloadError(t *testing.T) {
 	snap, gen := s.Snapshot()
 	if len(snap) != 1 || snap[0].Secret != "sk-good-123456789" {
 		t.Fatalf("failed reload dropped the last good snapshot: %+v (gen %d)", snap, gen)
+	}
+	if !strings.Contains(logged.String(), "snapshot reload failed") {
+		t.Errorf("reload failure was not logged; got %q", logged.String())
+	}
+}
+
+// A failed load is not remembered for the generation: the next request tries
+// the loader again instead of serving the same error until Invalidate.
+func TestSnapshotRetryAfterFailure(t *testing.T) {
+	var calls atomic.Int32
+	s := &snapshot[int]{
+		load: func(context.Context) (int, error) {
+			calls.Add(1)
+			return 0, errors.New("db down")
+		},
+		timeout: func() time.Duration { return time.Second },
+	}
+	for i := range 5 {
+		if _, err := s.getErr(1); err == nil {
+			t.Fatalf("call %d: err = nil, want load error", i)
+		}
+	}
+	if got := calls.Load(); got != 5 {
+		t.Fatalf("loader calls = %d, want 5 (one per request)", got)
 	}
 }
 
@@ -211,7 +244,7 @@ func TestValidation(t *testing.T) {
 }
 
 func TestNewRejectsBadKey(t *testing.T) {
-	db := platform.OpenTestDB(t)
+	db := platformtest.OpenDB(t)
 	defer db.Close()
 	if _, err := New(db, []byte("short")); !errors.Is(err, ErrBadMasterKey) {
 		t.Fatalf("short key: %v, want ErrBadMasterKey", err)
@@ -755,14 +788,14 @@ func TestListProvidersMatchesGetProvider(t *testing.T) {
 	}
 }
 
-// ProviderModelRefs reflects model writes: AddModel invalidates the cached
-// list, DeleteModel too.
+// ProviderModelRefsByID reflects model writes: AddModel invalidates the cached
+// map, DeleteModel too.
 func TestProviderModelRefsCacheInvalidated(t *testing.T) {
 	s := newStore(t)
 	ctx := context.Background()
 	p := mustProvider(t, s, "models", conn("sk-models-123456789"))
-	if refs := s.ProviderModelRefs(); len(refs) != 0 {
-		t.Fatalf("initial refs = %d, want 0", len(refs))
+	if refs, err := s.ProviderModelRefsByID(); err != nil || len(refs) != 0 {
+		t.Fatalf("initial refs = %v, err = %v, want 0", refs, err)
 	}
 	m1, err := s.AddModel(ctx, p.ID, ModelInput{Model: "gpt-4o"})
 	if err != nil {
@@ -772,29 +805,175 @@ func TestProviderModelRefsCacheInvalidated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	refs := s.ProviderModelRefs()
-	if len(refs) != 2 || refs[0].ID != m1.ID || refs[1].ID != m2.ID {
+	refs, err := s.ProviderModelRefsByID()
+	if err != nil || len(refs) != 2 || refs[m1.ID].Model != "gpt-4o" || refs[m2.ID].Model != "gpt-4o-mini" {
 		t.Fatalf("refs after add = %+v, want ids %d,%d", refs, m1.ID, m2.ID)
 	}
 	if err := s.DeleteModel(ctx, p.ID, m1.ID); err != nil {
 		t.Fatal(err)
 	}
-	refs = s.ProviderModelRefs()
-	if len(refs) != 1 || refs[0].ID != m2.ID {
+	refs, err = s.ProviderModelRefsByID()
+	if err != nil || len(refs) != 1 || refs[m2.ID].Model != "gpt-4o-mini" {
 		t.Fatalf("refs after delete = %+v, want only %d", refs, m2.ID)
 	}
-	// The slice is shared read-only like Snapshot(): no copy per call.
-	if again := s.ProviderModelRefs(); &again[0] != &refs[0] {
-		t.Fatalf("ProviderModelRefs copied the slice on a fresh cache call")
+	// The map is shared read-only like Snapshot(): no copy per call.
+	if again, err := s.ProviderModelRefsByID(); err != nil || reflect.ValueOf(again).UnsafePointer() != reflect.ValueOf(refs).UnsafePointer() {
+		t.Fatalf("ProviderModelRefsByID copied the map on a fresh cache call")
 	}
-	// A reload after Invalidate swaps in a new slice, so an old slice keeps
-	// its values.
+	// A reload after Invalidate swaps in a new map, so an old map keeps its
+	// values.
 	old := refs
 	if _, err := s.AddModel(ctx, p.ID, ModelInput{Model: "gpt-4o"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.ProviderModelRefs(); len(got) != 2 || len(old) != 1 {
-		t.Fatalf("reload = %+v, old = %+v; want a new slice, old untouched", got, old)
+	if got, err := s.ProviderModelRefsByID(); err != nil || len(got) != 2 || len(old) != 1 {
+		t.Fatalf("reload = %+v, old = %+v; want a new map, old untouched", got, old)
+	}
+	byID, err := s.ProviderModelRefsByID()
+	if err != nil || len(byID) != 2 || byID[m2.ID].Model != "gpt-4o-mini" {
+		t.Fatalf("by-id map = %+v, want the two current models", byID)
+	}
+	if _, stale := byID[m1.ID]; stale {
+		t.Fatalf("by-id map kept deleted model %d", m1.ID)
+	}
+	if again, err := s.ProviderModelRefsByID(); err != nil || len(again) != len(byID) {
+		t.Fatalf("by-id map changed without a write")
+	}
+}
+
+// K4: validating 20 grants and 5 rules is one batched lookup per category
+// (providers, provider models, routing rules), not one or more per grant.
+func TestValidateGrantsBatchQueries(t *testing.T) {
+	db := platformtest.OpenCountingDB(t)
+	s, err := New(db, testKey)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	p, err := s.SaveProvider(ctx, 0, "big", "https://big.example.com/v1", nil)
+	if err != nil {
+		t.Fatalf("SaveProvider: %v", err)
+	}
+	pairs := make([]GrantPair, 0, 20)
+	for i := range 20 {
+		model := "model-" + strconv.Itoa(i)
+		if _, err := s.AddModel(ctx, p.ID, ModelInput{Model: model}); err != nil {
+			t.Fatalf("AddModel %s: %v", model, err)
+		}
+		pairs = append(pairs, GrantPair{ProviderID: p.ID, Model: model})
+	}
+	ruleIDs := make([]int64, 0, 5)
+	for i := range 5 {
+		rule, err := s.CreateRule(ctx, RoutingRuleInput{
+			Identifier: "rule-" + strconv.Itoa(i),
+			Target:     RoutingHopInput{ProviderID: p.ID, Model: "model-0"},
+		})
+		if err != nil {
+			t.Fatalf("CreateRule: %v", err)
+		}
+		ruleIDs = append(ruleIDs, rule.ID)
+	}
+
+	before := db.QueryCount()
+	refs, err := s.ValidateGrants(ctx, []int64{p.ID}, pairs, ruleIDs)
+	if err != nil {
+		t.Fatalf("ValidateGrants: %v", err)
+	}
+	if used := db.QueryCount() - before; used > 3 {
+		t.Fatalf("ValidateGrants for 20 grants + 5 rules ran %d statements, want <= 3", used)
+	}
+	if len(refs.Providers) != 1 || len(refs.Models) != 20 || len(refs.Rules) != 5 {
+		t.Fatalf("refs = %d providers, %d models, %d rules; want 1/20/5",
+			len(refs.Providers), len(refs.Models), len(refs.Rules))
+	}
+}
+
+// K8: the provider existence check rides on the main query, so looking up a
+// model under an unknown provider costs one statement and still reports
+// ErrNotFound. The same holds for the other model entry points.
+func TestFindModelIDUnknownProvider(t *testing.T) {
+	db := platformtest.OpenCountingDB(t)
+	s, err := New(db, testKey)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+
+	before := db.QueryCount()
+	if _, err := s.FindModelID(ctx, 9999, "gpt-4o"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("FindModelID unknown provider = %v, want ErrNotFound", err)
+	}
+	if used := db.QueryCount() - before; used != 1 {
+		t.Fatalf("FindModelID unknown provider ran %d statements, want 1", used)
+	}
+
+	before = db.QueryCount()
+	if _, err := s.ListModels(ctx, 9999, 1, 10); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ListModels unknown provider = %v, want ErrNotFound", err)
+	}
+	if used := db.QueryCount() - before; used != 1 {
+		t.Fatalf("ListModels unknown provider ran %d statements, want 1", used)
+	}
+
+	before = db.QueryCount()
+	if _, err := s.AddModel(ctx, 9999, ModelInput{Model: "x"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("AddModel unknown provider = %v, want ErrNotFound", err)
+	}
+	if used := db.QueryCount() - before; used != 1 {
+		t.Fatalf("AddModel unknown provider ran %d statements, want 1", used)
+	}
+
+	// Unknown provider vs unknown model stay distinguishable on the failure
+	// path, where the extra existence lookup is allowed to run.
+	if _, err := s.UpdateModel(ctx, 9999, 1, ModelInput{Model: "x"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpdateModel unknown provider = %v, want ErrNotFound", err)
+	}
+	if err := s.DeleteModel(ctx, 9999, 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteModel unknown provider = %v, want ErrNotFound", err)
+	}
+
+	p, err := s.SaveProvider(ctx, 0, "models", "https://api.example.com/v1", nil)
+	if err != nil {
+		t.Fatalf("SaveProvider: %v", err)
+	}
+	if _, err := s.FindModelID(ctx, p.ID, "missing"); !errors.Is(err, ErrModelNotFound) {
+		t.Fatalf("FindModelID unknown model = %v, want ErrModelNotFound", err)
+	}
+	if _, err := s.UpdateModel(ctx, p.ID, 99999, ModelInput{Model: "x"}); !errors.Is(err, ErrModelNotFound) {
+		t.Fatalf("UpdateModel unknown model = %v, want ErrModelNotFound", err)
+	}
+	if err := s.DeleteModel(ctx, p.ID, 99999); !errors.Is(err, ErrModelNotFound) {
+		t.Fatalf("DeleteModel unknown model = %v, want ErrModelNotFound", err)
+	}
+}
+
+// K2: a refs reload that fails must keep the last valid map and report the
+// error, so the proxy can answer 503 instead of treating every grant as
+// dangling (403 model_not_allowed).
+func TestProviderModelRefsKeepsLastValidOnError(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	p := mustProvider(t, s, "models", conn("sk-models-123456789"))
+	m, err := s.AddModel(ctx, p.ID, ModelInput{Model: "gpt-4o"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs, err := s.ProviderModelRefsByID()
+	if err != nil || len(refs) != 1 || refs[m.ID].Model != "gpt-4o" {
+		t.Fatalf("refs = %v, err = %v, want one model", refs, err)
+	}
+
+	// Break the loader: a dropped table makes the next reload fail.
+	if _, err := s.db.Exec(`DROP TABLE provider_models`); err != nil {
+		t.Fatalf("DROP TABLE: %v", err)
+	}
+	s.Invalidate()
+	got, err := s.ProviderModelRefsByID()
+	if err == nil {
+		t.Fatal("ProviderModelRefs = nil error on a failed reload, want an error")
+	}
+	if len(got) != 1 || got[m.ID].Model != "gpt-4o" {
+		t.Fatalf("refs after failed reload = %v, want the last valid map kept", got)
 	}
 }
 
@@ -1013,5 +1192,25 @@ func TestProbeWeightsKeptAcrossProviders(t *testing.T) {
 		if _, ok := s.probeWeights[id]; !ok {
 			t.Fatalf("cross-provider pruning dropped probe weight state for connection %d: %v", id, s.probeWeights)
 		}
+	}
+}
+
+// The snapshot loaders honour the load context, so a stuck query cannot hold
+// the single-flight lock past the reload timeout (plan v15 H2).
+func TestLoadModelRefsContext(t *testing.T) {
+	s := newStore(t)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if _, err := s.loadModelRefs(ctx); err == nil || !strings.Contains(err.Error(), context.DeadlineExceeded.Error()) {
+		t.Fatalf("loadModelRefs with expired ctx = %v, want a context deadline error", err)
+	}
+}
+
+func TestLoadAvailableModelsContext(t *testing.T) {
+	s := newStore(t)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if _, err := s.loadAvailableModels(ctx); err == nil || !strings.Contains(err.Error(), context.DeadlineExceeded.Error()) {
+		t.Fatalf("loadAvailableModels with expired ctx = %v, want a context deadline error", err)
 	}
 }

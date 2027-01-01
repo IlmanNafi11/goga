@@ -49,14 +49,20 @@ func (s *Store) ProbeModel(ctx context.Context, providerID int64, model string) 
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("%w: %v", ErrValidation, err)
 	}
-	if err := s.providerExists(ctx, providerID); err != nil {
-		return ProbeResult{}, err
+	// One statement answers both "does the provider exist" and "is the model
+	// registered under it", so a probe of an unknown provider costs one query
+	// instead of two (plan v16 K8).
+	var providerOK, modelOK bool
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM providers WHERE id = ?),
+		       EXISTS (SELECT 1 FROM provider_models WHERE provider_id = ? AND model = ? COLLATE NOCASE)`,
+		providerID, providerID, model).Scan(&providerOK, &modelOK); err != nil {
+		return ProbeResult{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	ok, err := s.modelRegistered(ctx, providerID, model)
-	if err != nil {
-		return ProbeResult{}, err
+	if !providerOK {
+		return ProbeResult{}, ErrNotFound
 	}
-	if !ok {
+	if !modelOK {
 		return ProbeResult{}, ErrModelNotFound
 	}
 
@@ -195,21 +201,25 @@ func (s *Store) probeOnce(ctx context.Context, model string, c Connection) Probe
 		}
 	}
 
-	code := "provider_unavailable"
-	message := fmt.Sprintf("Upstream returned %d.", resp.StatusCode)
-	switch resp.StatusCode {
-	case http.StatusUnauthorized:
-		code = "invalid_api_key"
-		message = "API key rejected."
-	case http.StatusNotFound:
-		code = "not_found"
-		message = "Model not found at this provider."
-	case http.StatusTooManyRequests:
-		code = "rate_limited"
-		message = "Rate limited by provider."
-	}
+	code, message := classifyUpstreamStatus(resp.StatusCode, "Model not found at this provider.")
 	return ProbeResult{
 		OK: false, Model: model, TTFTMS: 0, LatencyMS: latency,
 		HTTPStatus: resp.StatusCode, ErrorCode: code, Message: message,
+	}
+}
+
+// classifyUpstreamStatus maps a non-200 upstream status to the closed error
+// code list shared by probe (O18) and model discovery (O34). The 404 message
+// differs per context on purpose, so the caller passes its own (plan v15 H6).
+func classifyUpstreamStatus(status int, notFoundMessage string) (code, message string) {
+	switch status {
+	case http.StatusUnauthorized:
+		return "invalid_api_key", "API key rejected."
+	case http.StatusNotFound:
+		return "not_found", notFoundMessage
+	case http.StatusTooManyRequests:
+		return "rate_limited", "Rate limited by provider."
+	default:
+		return "provider_unavailable", fmt.Sprintf("Upstream returned %d.", status)
 	}
 }

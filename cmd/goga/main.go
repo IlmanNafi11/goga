@@ -85,6 +85,33 @@ func loadConfig() (config, error) {
 	return c, nil
 }
 
+// errorHandler turns any handler error into the one error envelope: a Fiber
+// route error keeps its status and maps onto the closed code list, everything
+// else is a 500 internal_error. The envelope carries the request id from the
+// X-Request-Id header, or a fresh one echoed on the response (plan v16 K9).
+func errorHandler() fiber.ErrorHandler {
+	return func(c fiber.Ctx, err error) error {
+		status, code, message := fiber.StatusInternalServerError, openaiapi.CodeInternalError, "internal"
+		var fe *fiber.Error
+		if errors.As(err, &fe) {
+			switch fe.Code {
+			case fiber.StatusNotFound:
+				status, code, message = fe.Code, openaiapi.CodeNotFound, "endpoint tidak ditemukan"
+			case fiber.StatusBadRequest, fiber.StatusMethodNotAllowed, fiber.StatusRequestEntityTooLarge:
+				status, code, message = fe.Code, openaiapi.CodeInvalidRequest, "request tidak valid"
+			}
+		}
+		reqID := c.Get("X-Request-Id")
+		if reqID == "" {
+			reqID = openaiapi.NewRequestID()
+		}
+		c.Set("X-Request-Id", reqID)
+		c.Status(status)
+		c.Set("Content-Type", "application/json")
+		return c.SendString(string(openaiapi.MarshalEnvelope(openaiapi.NewError(reqID, code, message))))
+	}
+}
+
 // recoverMiddleware catches a panic in any later handler or middleware,
 // logs the stack, and answers the standard internal_error envelope with the
 // request id, so a panic never tears the connection down without a body.
@@ -149,17 +176,7 @@ func run() error {
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 0, // streams may outlive any fixed write deadline
 		IdleTimeout:  120 * time.Second,
-		ErrorHandler: func(c fiber.Ctx, err error) error {
-			// Any handler error still uses the one envelope.
-			code := fiber.StatusInternalServerError
-			var fe *fiber.Error
-			if errors.As(err, &fe) {
-				code = fe.Code
-			}
-			c.Status(code)
-			c.Set("Content-Type", "application/json")
-			return c.SendString(string(openaiapi.MarshalEnvelope(openaiapi.NewError("", openaiapi.CodeInternalError, "internal"))))
-		},
+		ErrorHandler: errorHandler(),
 	})
 
 	// Recover turns a handler panic into the one error envelope (500

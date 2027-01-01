@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -30,8 +31,12 @@ const Endpoint = "/v1/chat/completions"
 // ModelsEndpoint is the O25 model listing path.
 const ModelsEndpoint = "/v1/models"
 
-// maxBodyBytes caps a client request body.
+// maxBodyBytes caps a client request body and one upstream response body.
 const maxBodyBytes = 32 << 20
+
+// errBodyTooLarge marks an upstream response past maxBodyBytes: the attempt
+// fails over like any other upstream error and ends as 502 if none succeed.
+var errBodyTooLarge = errors.New("upstream body exceeds maxBodyBytes")
 
 // defaults from O1: provider connect/header timeout 10 s, stream idle 120 s.
 const (
@@ -174,7 +179,12 @@ func (p *Proxy) Handler() fiber.Handler {
 		}
 		rules, _ := p.registry.RoutingSnapshot()
 		if st.policy.Scope.Restricted {
-			refs := p.registry.ProviderModelRefs()
+			refs, err := p.registry.ProviderModelRefsByID()
+			if err != nil {
+				st.status, st.errCode = 503, string(openaiapi.CodeAPIKeyStoreUnavailable)
+				p.submitLog(st)
+				return writeError(c, st.id, openaiapi.CodeAPIKeyStoreUnavailable, "penyimpanan apikey tidak tersedia")
+			}
 			allowed, matchedRule, providers := p.scopeDecision(st.policy, st.model, refs, rules)
 			if !allowed {
 				st.status, st.errCode = 403, string(openaiapi.CodeModelNotAllowed)
@@ -209,21 +219,91 @@ func (p *Proxy) Handler() fiber.Handler {
 // content parts, or null alongside tool_calls, and the raw body is forwarded
 // verbatim to the provider (with only "model" rewritten for routing hops).
 func parseChatRequest(body []byte) (model string, stream bool, ok bool) {
-	var req struct {
-		Model    json.RawMessage              `json:"model"`
-		Messages []map[string]json.RawMessage `json:"messages"`
-		Stream   bool                         `json:"stream"`
-	}
-	if err := json.Unmarshal(body, &req); err != nil {
+	// Top-level scan only (#E3): decoding a 4 MB prompt into a struct cost
+	// 4.2 MB and 8 ms per request; the proxy needs three fields.
+	var haveModel, haveMessages bool
+	var modelStart, modelEnd, messagesStart, messagesEnd int
+	if !scanTopLevelKeys(body, func(raw []byte, valStart, valEnd int) bool {
+		switch {
+		case isModelKey(raw):
+			modelStart, modelEnd, haveModel = valStart, valEnd, true
+		case isStringKey(raw, "messages"):
+			messagesStart, messagesEnd, haveMessages = valStart, valEnd, true
+		case isStringKey(raw, "stream"):
+			switch string(body[valStart:valEnd]) {
+			case "true":
+				stream = true
+			case "false":
+				stream = false
+			default:
+				return false
+			}
+		}
+		return true
+	}) || !haveModel || !haveMessages {
 		return "", false, false
 	}
-	if err := json.Unmarshal(req.Model, &model); err != nil || strings.TrimSpace(model) == "" {
+	if err := json.Unmarshal(body[modelStart:modelEnd], &model); err != nil || strings.TrimSpace(model) == "" {
 		return "", false, false
 	}
-	if len(req.Messages) == 0 {
+	if !isNonEmptyObjectArray(body[messagesStart:messagesEnd]) {
 		return "", false, false
 	}
-	return model, req.Stream, true
+	return model, stream, true
+}
+
+// isStringKey reports whether a raw JSON string token decodes to key.
+func isStringKey(raw []byte, key string) bool {
+	if string(raw) == `"`+key+`"` {
+		return true
+	}
+	if bytes.IndexByte(raw, '\\') < 0 {
+		return false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return false
+	}
+	return s == key
+}
+
+// isNonEmptyObjectArray reports whether raw is a JSON array with at least one
+// object element; the elements are not decoded.
+func isNonEmptyObjectArray(raw []byte) bool {
+	i := skipJSONSpace(raw, 0)
+	if i >= len(raw) || raw[i] != '[' {
+		return false
+	}
+	i = skipJSONSpace(raw, i+1)
+	if i >= len(raw) || raw[i] == ']' {
+		return false
+	}
+	if raw[i] != '{' {
+		return false
+	}
+	// Every element must be an object, matching the old decode of
+	// []map[string]json.RawMessage.
+	for {
+		end, ok := skipJSONValue(raw, i)
+		if !ok {
+			return false
+		}
+		i = skipJSONSpace(raw, end)
+		if i >= len(raw) {
+			return false
+		}
+		switch raw[i] {
+		case ',':
+			i = skipJSONSpace(raw, i+1)
+			if i >= len(raw) || raw[i] != '{' {
+				return false
+			}
+		case ']':
+			return true
+		default:
+			return false
+		}
+	}
 }
 
 // candidate is one upstream attempt target: a connection plus the model to
@@ -250,34 +330,27 @@ func (p *Proxy) candidates(st *requestState, conns []registry.Connection, rules 
 			continue
 		}
 		st.routingRuleID = rule.ID
-		out := make([]candidate, 0)
+		out := make([]candidate, 0, len(conns))
 		for _, hop := range rule.Hops {
-			subset := make([]registry.Connection, 0)
-			for _, c := range conns {
-				if c.ProviderID == hop.ProviderID {
-					subset = append(subset, c)
-				}
-			}
-			for _, c := range p.fo.order(subset, conns) {
+			p.fo.orderEach(conns, conns, func(c registry.Connection) bool {
+				return c.ProviderID == hop.ProviderID
+			}, func(c registry.Connection) {
 				out = append(out, candidate{conn: c, model: hop.Model})
-			}
+			})
 		}
 		return out
 	}
-	filtered := conns
+	var keep func(registry.Connection) bool
 	if st.scopeRawModel != "" {
-		filtered = make([]registry.Connection, 0, len(conns))
-		for _, c := range conns {
-			if _, ok := st.scopeProviders[c.ProviderID]; ok {
-				filtered = append(filtered, c)
-			}
+		keep = func(c registry.Connection) bool {
+			_, ok := st.scopeProviders[c.ProviderID]
+			return ok
 		}
 	}
-	ordered := p.fo.order(filtered, conns)
-	out := make([]candidate, len(ordered))
-	for i, c := range ordered {
-		out[i] = candidate{conn: c}
-	}
+	out := make([]candidate, 0, len(conns))
+	p.fo.orderEach(conns, conns, keep, func(c registry.Connection) {
+		out = append(out, candidate{conn: c})
+	})
 	return out
 }
 
@@ -301,80 +374,82 @@ func rewriteModel(body []byte, model string) []byte {
 	return append(out, body[end:]...)
 }
 
-// modelValueSpan returns the byte span of the value of the top-level "model"
-// key in a JSON object. ok is false when the body is not a well-formed object
-// with a top-level model key; callers then forward the body as-is. The whole
-// object is scanned, so a malformed tail is never rewritten.
-func modelValueSpan(body []byte) (start, end int, ok bool) {
+// scanTopLevelKeys scans the top-level keys of a JSON object body and calls fn
+// with each raw key token (quotes included) and the [valStart, valEnd) span of
+// its value. fn returns false to abort; ok is true only when the whole object
+// is well-formed (a trailing comma, a malformed key/colon/value/separator or a
+// missing closing brace gives ok=false). It is the one top-level scanner shared
+// by parseChatRequest, modelValueSpan and topLevelValue (plan v14 G2).
+func scanTopLevelKeys(body []byte, fn func(raw []byte, valStart, valEnd int) bool) bool {
 	i := skipJSONSpace(body, 0)
 	if i >= len(body) || body[i] != '{' {
-		return 0, 0, false
+		return false
 	}
 	i++
-	found := false
 	for {
 		i = skipJSONSpace(body, i)
 		if i >= len(body) {
-			return 0, 0, false
+			return false
 		}
 		if body[i] == '}' {
-			if !found {
-				return 0, 0, false
-			}
-			return start, end, true
+			return true
 		}
 		keyStart := i
 		keyEnd, ok := skipJSONString(body, i)
 		if !ok {
-			return 0, 0, false
+			return false
 		}
 		i = skipJSONSpace(body, keyEnd)
 		if i >= len(body) || body[i] != ':' {
-			return 0, 0, false
+			return false
 		}
 		i = skipJSONSpace(body, i+1)
 		valStart := i
 		valEnd, ok := skipJSONValue(body, i)
 		if !ok {
-			return 0, 0, false
+			return false
 		}
-		if isModelKey(body[keyStart:keyEnd]) {
-			start, end, found = valStart, valEnd, true
+		if !fn(body[keyStart:keyEnd], valStart, valEnd) {
+			return false
 		}
 		i = skipJSONSpace(body, valEnd)
 		if i >= len(body) {
-			return 0, 0, false
+			return false
 		}
 		switch body[i] {
 		case ',':
 			i = skipJSONSpace(body, i+1)
 			if i >= len(body) || body[i] == '}' {
-				return 0, 0, false // trailing comma
+				return false // trailing comma
 			}
 		case '}':
-			if !found {
-				return 0, 0, false
-			}
-			return start, end, true
+			return true
 		default:
-			return 0, 0, false
+			return false
 		}
 	}
 }
 
+// modelValueSpan returns the byte span of the value of the top-level "model"
+// key in a JSON object. ok is false when the body is not a well-formed object
+// with a top-level model key; callers then forward the body as-is. The whole
+// object is scanned, so a malformed tail is never rewritten.
+func modelValueSpan(body []byte) (start, end int, ok bool) {
+	found := false
+	if !scanTopLevelKeys(body, func(raw []byte, valStart, valEnd int) bool {
+		if isModelKey(raw) {
+			start, end, found = valStart, valEnd, true
+		}
+		return true
+	}) || !found {
+		return 0, 0, false
+	}
+	return start, end, true
+}
+
 // isModelKey reports whether a raw JSON string token is the key "model".
 func isModelKey(raw []byte) bool {
-	if string(raw) == `"model"` {
-		return true
-	}
-	if bytes.IndexByte(raw, '\\') < 0 {
-		return false
-	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err != nil {
-		return false
-	}
-	return s == "model"
+	return isStringKey(raw, "model")
 }
 
 func skipJSONSpace(b []byte, i int) int {
@@ -457,7 +532,9 @@ func skipJSONValue(b []byte, i int) (int, bool) {
 // ModelsHandler serves GET /v1/models (O25): the OpenAI-compatible list of
 // every routing rule identifier (sorted ascending) followed by every
 // registered provider model id (sorted ascending), deduplicated. It uses the
-// same API-key auth as O1 and never writes request_log.
+// same API-key auth as O1 and never writes request_log. It deliberately does
+// not call checkVirtualKey: O25 enforces auth and scope but not the virtual
+// key rate limits or allowed IPs (documented in contracts.md, plan v14 G12).
 func (p *Proxy) ModelsHandler() fiber.Handler {
 	return func(c fiber.Ctx) error {
 		id := requestID(c)
@@ -481,7 +558,11 @@ func (p *Proxy) ModelsHandler() fiber.Handler {
 		var ids []string
 		if pol.Scope.Restricted {
 			rules, _ := p.registry.RoutingSnapshot()
-			ids = p.scopedModelIDs(pol, p.registry.ProviderModelRefs(), rules)
+			refs, err := p.registry.ProviderModelRefsByID()
+			if err != nil {
+				return writeError(c, id, openaiapi.CodeAPIKeyStoreUnavailable, "penyimpanan apikey tidak tersedia")
+			}
+			ids = p.scopedModelIDs(pol, refs, rules)
 		} else {
 			ids, err = p.registry.ListAvailableModels()
 			if err != nil {
@@ -582,28 +663,29 @@ func buildUpstreamRequest(ctx context.Context, st *requestState, body []byte, ca
 // model field when the candidate came from a routing rule hop. Only errors
 // happen here; the caller decides failover from the status.
 func (p *Proxy) attempt(c fiber.Ctx, st *requestState, body []byte, cand candidate) upstreamResult {
-	conn := cand.conn
-	st.attempts++
-	st.conn = &conn
-	req, err := buildUpstreamRequest(c.Context(), st, body, cand, false)
+	// Read idle deadline: an upstream that flushes headers and then stalls the
+	// body must not hold the request forever. The timer cancels the attempt's
+	// context when no body byte arrives for p.idleTimeout, so the read returns
+	// an error and the candidate fails over (K1).
+	ctx, cancel := context.WithCancel(c.Context())
+	defer cancel()
+	resp, conn, err := p.sendAttempt(ctx, st, body, cand, false)
 	if err != nil {
-		return upstreamResult{conn: conn, err: err}
-	}
-
-	resp, err := p.client.Do(req)
-	if err != nil {
-		p.fo.fail(conn.ID)
 		return upstreamResult{conn: conn, err: err}
 	}
 	defer resp.Body.Close()
+	idle := time.AfterFunc(p.idleTimeout, cancel)
+	defer idle.Stop()
 	// First byte of the upstream body marks TTFT for the non-stream path too
 	// (the whole body is buffered below). Measured from the request start.
 	firstByteAt := time.Time{}
 	buf := make([]byte, 0, 4096)
 	tmp := make([]byte, 4096)
-	limited := io.LimitReader(resp.Body, maxBodyBytes)
+	limited := io.LimitReader(resp.Body, maxBodyBytes+1)
+	truncated := false
 	for {
 		n, rerr := limited.Read(tmp)
+		idle.Reset(p.idleTimeout)
 		if n > 0 {
 			if firstByteAt.IsZero() {
 				firstByteAt = time.Now()
@@ -617,9 +699,19 @@ func (p *Proxy) attempt(c fiber.Ctx, st *requestState, body []byte, cand candida
 			p.fo.fail(conn.ID)
 			return upstreamResult{conn: conn, status: resp.StatusCode, err: rerr}
 		}
-		if int64(len(buf)) >= maxBodyBytes {
+		if int64(len(buf)) > maxBodyBytes {
+			// One byte past the cap means the body was cut off: drain the
+			// rest so the connection is reusable, then report an error
+			// rather than relaying a truncated 200 (plan v13 E5).
+			truncated = true
 			break
 		}
+	}
+	if truncated {
+		buf = buf[:maxBodyBytes]
+		_, _ = io.Copy(io.Discard, resp.Body)
+		p.fo.fail(conn.ID)
+		return upstreamResult{conn: conn, status: resp.StatusCode, err: errBodyTooLarge}
 	}
 	if !firstByteAt.IsZero() {
 		ttft := int(firstByteAt.Sub(st.started).Milliseconds())
@@ -656,6 +748,10 @@ func (p *Proxy) forwardNonStream(c fiber.Ctx, st *requestState, body []byte, can
 			st.resolvedModel = cand.model
 		}
 		if retryable(last.status, last.err) {
+			// Observable: which connection dropped and why, before the next hop.
+			slog.Debug("proxy: attempt failed, trying next connection",
+				"request_id", st.id, "connection_id", cand.conn.ID,
+				"provider_id", cand.conn.ProviderID, "status", last.status, "err", last.err)
 			continue
 		}
 		break
@@ -666,6 +762,8 @@ func (p *Proxy) forwardNonStream(c fiber.Ctx, st *requestState, body []byte, can
 
 	if last.err != nil || retryable(last.status, nil) || last.status == 0 {
 		st.status, st.errCode = 502, string(openaiapi.CodeProviderUnavailable)
+		slog.Warn("proxy: all connections failed",
+			"request_id", st.id, "attempts", st.attempts, "status", last.status, "err", last.err)
 		p.submitLog(st)
 		return writeError(c, st.id, openaiapi.CodeProviderUnavailable, "semua connection provider gagal; coba lagi dengan backoff")
 	}
@@ -708,15 +806,35 @@ func codeForStatus(status int) string {
 	}
 }
 
-// parseUsage extracts token usage when the provider reported it.
+// parseUsage extracts token usage when the provider reported it. Only the
+// top-level "usage" object is decoded; a 4 MB choices array is skipped by
+// scanning, not unmarshalled (plan v13 E4).
 func parseUsage(body []byte) (openaiapi.Usage, bool) {
-	var v struct {
-		Usage *openaiapi.Usage `json:"usage"`
-	}
-	if err := json.Unmarshal(body, &v); err != nil || v.Usage == nil {
+	raw, ok := topLevelValue(body, "usage")
+	if !ok || len(raw) == 0 || raw[0] != '{' {
 		return openaiapi.Usage{}, false
 	}
-	return *v.Usage, true
+	var u openaiapi.Usage
+	if err := json.Unmarshal(raw, &u); err != nil {
+		return openaiapi.Usage{}, false
+	}
+	return u, true
+}
+
+// topLevelValue returns the raw JSON value of a top-level key in a JSON
+// object. The whole object is scanned for well-formedness; a malformed body
+// or a non-object returns ok=false.
+func topLevelValue(body []byte, key string) ([]byte, bool) {
+	var found []byte
+	if !scanTopLevelKeys(body, func(raw []byte, valStart, valEnd int) bool {
+		if isStringKey(raw, key) {
+			found = body[valStart:valEnd]
+		}
+		return true
+	}) || found == nil {
+		return nil, false
+	}
+	return found, true
 }
 
 // submitLog writes exactly one row per request, after auth, outside the
@@ -770,13 +888,4 @@ func writeErrorBody(c fiber.Ctx, status int, env *openaiapi.Envelope) error {
 	c.Status(status)
 	c.Set("Content-Type", "application/json")
 	return c.Send(openaiapi.MarshalEnvelope(env))
-}
-
-// mustJSON marshals a non-envelope payload; envelopes use MarshalEnvelope.
-func mustJSON(v any) []byte {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return openaiapi.MarshalEnvelope(openaiapi.NewError("", openaiapi.CodeInternalError, "internal"))
-	}
-	return b
 }

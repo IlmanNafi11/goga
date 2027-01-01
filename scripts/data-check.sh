@@ -42,7 +42,7 @@ tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type=
 need = {"schema_migrations", "users", "admins", "api_keys", "api_key_provider_models", "api_key_routing_rules", "providers", "connections", "provider_models", "routing_rules", "routing_rule_hops", "request_log"}
 check("apply v6: 12 tables present", need <= tables, str(need - tables))
 idx = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-check("apply v6: purge indexes present", {"idx_rl_started", "idx_rl_user_started", "idx_rl_latency_started"} <= idx)
+check("apply v6: purge indexes present", {"idx_rl_started", "idx_rl_user_started", "idx_rl_latency_started", "idx_rl_error", "idx_rl_success", "idx_rl_cover"} <= idx)
 
 # --- admins shape (ADR-7): no password columns, google_sub nullable unique ---
 admin_cols = [r[1] for r in conn.execute("PRAGMA table_info(admins)")]
@@ -508,6 +508,75 @@ mc8 = sqlite3.connect(v8db)
 check("v8 rollback restore removes idx_rl_latency_started",
       mc8.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_rl_latency_started'").fetchone()[0] == 0)
 mc8.close()
+
+# --- v8 -> v9 migration rehearsal (request_log gains the partial status_group indexes) ---
+v9db = os.path.join(tmp, "migrate-v9.db")
+v9 = sqlite3.connect(v9db)
+v9.execute("PRAGMA foreign_keys=ON")
+v9.executescript(schema)
+v9.execute("DROP INDEX idx_rl_error")
+v9.execute("DROP INDEX idx_rl_success")
+v9.execute("DELETE FROM schema_migrations WHERE version = 9")
+v9.execute("INSERT INTO users (email,name,is_active,created_at,updated_at) VALUES (?,?,?,?,?)",
+           ("v8@example.com", None, 1, now, now))
+v9.execute("INSERT INTO api_keys (user_id,key_hash,key_prefix,status,expires_at,revoked_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+           (1, "9" * 64, "sk-goga-V8xx", "active", None, None, now, now))
+v9.execute("INSERT INTO request_log (request_id,user_id,api_key_id,provider_id,connection_id,endpoint,model,status,error_code,attempts,prompt_tokens,completion_tokens,latency_ms,user_agent,started_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+           ("req_V8OLD", 1, 1, 1, 1, "/v1/chat/completions", "gpt-4o", 502, "provider_unavailable", 1, 8, 2, 412, "opencode/1.0", "2025-12-21T09:00:00.000Z"))
+v9.commit()
+v9.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+v9.close()
+shutil.copy2(v9db, v9db + ".bak-8")
+m9 = sqlite3.connect(v9db)
+m9.execute("CREATE INDEX IF NOT EXISTS idx_rl_error ON request_log (started_at, request_id) WHERE status <> 200 OR error_code <> ''")
+m9.execute("CREATE INDEX IF NOT EXISTS idx_rl_success ON request_log (started_at, request_id) WHERE status = 200 AND error_code = ''")
+m9.commit()
+check("v8->v9 migration creates idx_rl_error and idx_rl_success",
+      {"idx_rl_error", "idx_rl_success"} <= {r[0] for r in m9.execute("SELECT name FROM sqlite_master WHERE type='index'")})
+check("v8->v9 migration keeps old request_log row",
+      m9.execute("SELECT latency_ms FROM request_log WHERE request_id='req_V8OLD'").fetchone()[0] == 412)
+m9.close()
+shutil.copy2(v9db + ".bak-8", v9db)
+mc9 = sqlite3.connect(v9db)
+check("v9 rollback restore removes the partial indexes",
+      mc9.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_rl_error','idx_rl_success')").fetchone()[0] == 0)
+mc9.close()
+
+# --- v9 -> v10 migration rehearsal (request_log gains the covering aggregate index) ---
+v10db = os.path.join(tmp, "migrate-v10.db")
+v10 = sqlite3.connect(v10db)
+v10.execute("PRAGMA foreign_keys=ON")
+v10.executescript(schema)
+v10.execute("DROP INDEX idx_rl_cover")
+v10.execute("DROP INDEX idx_rl_model_started")
+v10.execute("DROP INDEX idx_rl_error_code_started")
+v10.execute("DELETE FROM schema_migrations WHERE version = 10")
+v10.execute("INSERT INTO users (email,name,is_active,created_at,updated_at) VALUES (?,?,?,?,?)",
+            ("v9@example.com", None, 1, now, now))
+v10.execute("INSERT INTO api_keys (user_id,key_hash,key_prefix,status,expires_at,revoked_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+            (1, "a1" * 32, "sk-goga-V9xx", "active", None, None, now, now))
+v10.execute("INSERT INTO request_log (request_id,user_id,api_key_id,provider_id,connection_id,endpoint,model,status,error_code,attempts,prompt_tokens,completion_tokens,latency_ms,user_agent,started_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("req_V9OLD", 1, 1, 1, 1, "/v1/chat/completions", "gpt-4o", 200, "", 1, 8, 2, 412, "opencode/1.0", "2025-12-21T09:00:00.000Z"))
+v10.commit()
+v10.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+v10.close()
+shutil.copy2(v10db, v10db + ".bak-9")
+m10 = sqlite3.connect(v10db)
+m10.execute("CREATE INDEX IF NOT EXISTS idx_rl_cover ON request_log (started_at, status, error_code, latency_ms, prompt_tokens, completion_tokens)")
+m10.execute("CREATE INDEX IF NOT EXISTS idx_rl_model_started ON request_log (model, started_at, request_id)")
+m10.execute("CREATE INDEX IF NOT EXISTS idx_rl_error_code_started ON request_log (error_code, started_at, request_id)")
+m10.commit()
+check("v9->v10 migration creates idx_rl_cover, idx_rl_model_started and idx_rl_error_code_started",
+      {"idx_rl_cover", "idx_rl_model_started", "idx_rl_error_code_started"} <=
+      {r[0] for r in m10.execute("SELECT name FROM sqlite_master WHERE type='index'")})
+check("v9->v10 migration keeps old request_log row",
+      m10.execute("SELECT latency_ms FROM request_log WHERE request_id='req_V9OLD'").fetchone()[0] == 412)
+m10.close()
+shutil.copy2(v10db + ".bak-9", v10db)
+mc10 = sqlite3.connect(v10db)
+check("v10 rollback restore removes the v10 indexes",
+      mc10.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_rl_cover','idx_rl_model_started','idx_rl_error_code_started')").fetchone()[0] == 0)
+mc10.close()
 
 shutil.rmtree(tmp)
 print("data-check:", "OK" if not failures else "%d failure(s)" % len(failures))
