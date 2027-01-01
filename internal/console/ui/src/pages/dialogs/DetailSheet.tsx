@@ -1,4 +1,3 @@
-import * as React from "react"
 import { Copy, X } from "lucide-react"
 import {
   formatLatency,
@@ -29,8 +28,7 @@ function rowKey(r: LogRow): string {
 }
 
 export function DetailSheet({ row, onClose }: { row: LogRow | null; onClose: () => void }) {
-  const { copied, copy: copyText, setCopied } = useCopyToClipboard()
-  React.useEffect(() => setCopied(false), [row, setCopied])
+  const { copied, copy: copyText } = useCopyToClipboard(row?.request_id)
   const copyId = async () => {
     if (!row) return
     await copyText(row.request_id)
