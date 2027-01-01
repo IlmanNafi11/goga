@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -172,6 +173,27 @@ func TestSnapshotKeepsLastOnReloadError(t *testing.T) {
 	}
 	if !strings.Contains(logged.String(), "snapshot reload failed") {
 		t.Errorf("reload failure was not logged; got %q", logged.String())
+	}
+}
+
+// A failed load is not remembered for the generation: the next request tries
+// the loader again instead of serving the same error until Invalidate.
+func TestSnapshotRetryAfterFailure(t *testing.T) {
+	var calls atomic.Int32
+	s := &snapshot[int]{
+		load: func(context.Context) (int, error) {
+			calls.Add(1)
+			return 0, errors.New("db down")
+		},
+		timeout: func() time.Duration { return time.Second },
+	}
+	for i := range 5 {
+		if _, err := s.getErr(1); err == nil {
+			t.Fatalf("call %d: err = nil, want load error", i)
+		}
+	}
+	if got := calls.Load(); got != 5 {
+		t.Fatalf("loader calls = %d, want 5 (one per request)", got)
 	}
 }
 

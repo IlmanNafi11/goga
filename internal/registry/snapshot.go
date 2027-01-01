@@ -16,7 +16,6 @@ type snapshot[T any] struct {
 	value   T
 	gen     uint64
 	loaded  bool
-	err     error
 	loading sync.Mutex // single-flight: one reload at a time
 
 	// load fetches a fresh value; timeout bounds the load context.
@@ -38,23 +37,24 @@ func (c *snapshot[T]) get(gen uint64) T {
 	return value
 }
 
-// getErr is get plus the load error of this generation, for callers that
-// report a failed reload instead of serving the last valid value.
+// getErr is get plus the load error of a failed reload, for callers that
+// report the failure instead of serving the last valid value. A hit never
+// carries an error: a failed load is not cached.
 func (c *snapshot[T]) getErr(gen uint64) (T, error) {
 	c.mu.RLock()
-	fresh, value, err := c.loaded && c.gen == gen, c.value, c.err
+	fresh, value := c.loaded && c.gen == gen, c.value
 	c.mu.RUnlock()
 	if fresh {
-		return value, err
+		return value, nil
 	}
 	c.loading.Lock()
 	defer c.loading.Unlock()
 
 	c.mu.RLock()
-	fresh, value, err = c.loaded && c.gen == gen, c.value, c.err
+	fresh, value = c.loaded && c.gen == gen, c.value
 	c.mu.RUnlock()
 	if fresh {
-		return value, err // someone reloaded while we waited
+		return value, nil // someone reloaded while we waited
 	}
 
 	timeout := defaultReloadTimeout
@@ -71,15 +71,16 @@ func (c *snapshot[T]) getErr(gen uint64) (T, error) {
 		if c.failLog != "" {
 			slog.Warn(c.failLog, "err", loadErr)
 		}
-		// Remember the failed generation so the next request does not retry
-		// until Invalidate bumps it; the last valid value is kept.
-		c.gen, c.loaded, c.err = gen, true, loadErr
+		// Do not remember the failed generation: a transient DB error must
+		// not stick until Invalidate bumps the generation. The last valid
+		// value is kept, and the next request tries the loader again (plan
+		// v15 H1).
 		if c.nilOnFail {
 			return zeroValue[T](), loadErr
 		}
 		return c.value, loadErr
 	}
-	c.value, c.gen, c.loaded, c.err = next, gen, true, nil
+	c.value, c.gen, c.loaded = next, gen, true
 	return next, nil
 }
 
