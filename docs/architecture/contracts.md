@@ -1130,6 +1130,7 @@ Contoh response (200, semua hop gagal):
 | **Idempotency** | Read-only — aman di-retry; tidak menulis `request_log` (bukan traffic model) |
 | **Timeout & retry** | Goga: auth p99 ≤ 20 ms + baca daftar dari Registry (single query, < 10 ms); tanpa retry internal |
 | **Volume** | Puncak 20 rps; payload ≤ 100 KB (ratusan model + rule) |
+| **Rate limit & allowed IP** | O25 **tidak melewati checkVirtualKey**: allowed IP dan tiga rate limit virtual key (request / distinct IP / token) tidak ditegakkan di endpoint ini. Kontrak O25 tidak menyebut rate limit, dan client coding (opencode, claude code, codex) memanggilnya saat start tanpa memperlakukan 429 sebagai hal yang diharapkan. Endpoint tetap wajib auth API key dan scope-filter; hanya gerbang rate-limit/IP yang dikecualikan (keputusan plan v14 G12) |
 
 Contoh request:
 

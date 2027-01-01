@@ -259,3 +259,4 @@ Checklist dari `plan.md §Routing v13`. Unit maju hanya bila proof command exit 
 - [x] **CP-V14-2** — `make verify && ./scripts/verify.sh && go test -race ./...` (setelah G5–G9)
 - [x] G10 — Gate cepat `usageFromEvent` + `isDoneEvent` di stream SSE (S, G1)
 - [x] G11 — Validasi `allowed_ips` saat load (bukan hanya saat write) (S, none)
+- [x] G12 — Keputusan O25 rate limit + dokumentasi kontrak (XS, G7, G8)

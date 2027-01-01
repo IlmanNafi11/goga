@@ -526,7 +526,9 @@ func skipJSONValue(b []byte, i int) (int, bool) {
 // ModelsHandler serves GET /v1/models (O25): the OpenAI-compatible list of
 // every routing rule identifier (sorted ascending) followed by every
 // registered provider model id (sorted ascending), deduplicated. It uses the
-// same API-key auth as O1 and never writes request_log.
+// same API-key auth as O1 and never writes request_log. It deliberately does
+// not call checkVirtualKey: O25 enforces auth and scope but not the virtual
+// key rate limits or allowed IPs (documented in contracts.md, plan v14 G12).
 func (p *Proxy) ModelsHandler() fiber.Handler {
 	return func(c fiber.Ctx) error {
 		id := requestID(c)
