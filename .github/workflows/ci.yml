@@ -1,28 +1,48 @@
-name: architecture-fitness
-# Gate arsitektur Goga. Aturan + arti kegagalan: docs/architecture/fitness.md.
-# Failing job = merge terblokir (set as required status check on the default branch).
+name: CI
+# One gate: scripts/verify.sh is the same command run on a laptop.
+# Triggers are the branch policy (ADR-14): push to dev, PR into staging or
+# main. A red run blocks merge through branch protection (required check:
+# Verify). Publish (stage/main push) calls this workflow too, so no image is
+# built from a commit that fails the gate.
 on:
   push:
-    branches: ["**"]
+    branches: [dev]
   pull_request:
+    branches: [staging, main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+# One run per ref: a newer push supersedes an older run nobody will read.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  fitness:
+  verify:
+    name: Verify
     runs-on: ubuntu-latest
-    timeout-minutes: 10 # scan < 5s; batas CI jauh di atasnya
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - name: Dependency rules (R0-R5)
-        run: ./scripts/arch-check.sh
-      - name: Contract examples and error shape (C1-C4)
-        run: ./scripts/contract-check.sh
-      - name: Schema constraints, purge, rollback rehearsal (D1-D3)
-        run: ./scripts/data-check.sh
-      - name: RESET_PERIODS labels (ui-parity subset, CI-safe)
-        # Full ui-parity-check.sh needs design tokens.json outside this repo;
-        # this guards the R12-11 regression (labels moved to resetPeriods.ts)
-        # without it. The full check runs in scripts/verify.sh when present.
-        run: |
-          grep -q 'Every 5 minutes' internal/console/ui/src/lib/resetPeriods.ts
-          grep -q 'Every 6 hours' internal/console/ui/src/lib/resetPeriods.ts
-          grep -q 'from "@/lib/resetPeriods"' internal/console/ui/src/lib/format.ts
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go (go.mod's 1.27 line, newest patch)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+
+      - name: Install console UI dependencies (frozen lockfile, install scripts blocked)
+        working-directory: internal/console/ui
+        run: bun install --frozen-lockfile --ignore-scripts
+
+      # vet, arch/contract/data/source-truth, UI unit + layout (system
+      # Chromium at /usr/bin/chromium), full go test suite, live smoke.
+      - name: Verify
+        run: ./scripts/verify.sh

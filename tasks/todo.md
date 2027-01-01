@@ -309,3 +309,13 @@ Checklist dari `plan.md §Routing v16`. Unit maju hanya bila proof command exit 
 - [x] **CP-V16-3** — `make verify && ./scripts/verify.sh && go test -race ./...` (setelah K9–K13)
 - [x] K14 — Dokumentasi keputusan dan sinkronisasi docs (XS, K1–K13)
 - [x] **CP-V16-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...` (setelah K14)
+
+## v17 — CI pada alur dev → staging → main + image GHCR per channel ([plan.md §Routing v17](plan.md))
+
+Checklist dari `plan.md §Routing v17` dan ADR-14. Branch protection dipasang pemilik lewat langkah di `docs/architecture/ci-cd.md` (tidak bisa dari repo).
+
+- [x] I1 — Dockerfile multi-arch (`$BUILDPLATFORM`, `GOOS/GOARCH`) (S, none)
+- [x] I2 — `publish.yml`: GHCR beta (staging) / stable+latest (main), smoke container sebelum push, tag `sha-<7>` (M, I1)
+- [x] I3 — `ci.yml`: push `dev` + PR `staging`/`main`, satu job `Verify` = `scripts/verify.sh` (S, none)
+- [x] I4 — ADR-14 + `ci-cd.md` + README + fitness + indeks + handoff branch protection (S, I2, I3)
+- [x] **CP-V17-1** — final gate: `./scripts/verify.sh && actionlint && docker buildx 2 platform && docker smoke` (setelah I4)

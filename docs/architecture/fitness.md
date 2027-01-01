@@ -1,6 +1,6 @@
 # Fitness functions — Goga
 
-Runner: `scripts/arch-check.sh` (R*), `scripts/contract-check.sh` (C*), `scripts/data-check.sh` (D*). Semua scan statis/deterministik, tanpa jaringan; R5 aktif otomatis saat `go.mod` ada. CI: `.github/workflows/ci.yml` (push + PR, `timeout-minutes: 10`; total runtime scan < 5 s; job gagal = merge terblokir via required status check).
+Runner: `scripts/arch-check.sh` (R*), `scripts/contract-check.sh` (C*), `scripts/data-check.sh` (D*). Semua scan statis/deterministik, tanpa jaringan; R5 aktif otomatis saat `go.mod` ada. CI: `.github/workflows/ci.yml` — push ke `dev` dan PR ke `staging`/`main`, satu job `Verify` menjalankan `scripts/verify.sh` (`timeout-minutes: 20`); job gagal = merge terblokir via required status check `Verify`. Publish: `.github/workflows/publish.yml` (push `staging`/`main`, setelah `Verify` + docker smoke) — [ci-cd.md](ci-cd.md), [ADR-14](decisions/ADR-14-branch-gated-ci-ghcr.md).
 
 ## Rule table
 

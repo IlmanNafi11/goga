@@ -57,14 +57,21 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 ## Docker
 
+Pull a published image (linux/amd64 + linux/arm64):
+
 ```sh
-docker build -t goga .
+# stable (built from main) or beta (built from staging)
+docker pull ghcr.io/ilmannafi11/goga:stable
 docker run --rm -d -p 8080:8080 \
   -e GOGA_SECRET_KEY=$(openssl rand -hex 32) \
   -e GOOGLE_CLIENT_ID=... -e GOOGLE_CLIENT_SECRET=... \
   -e GOOGLE_REDIRECT_URI=http://localhost:8080/admin/api/auth/callback \
-  -v goga-data:/data goga
+  -v goga-data:/data ghcr.io/ilmannafi11/goga:stable
 ```
+
+Channels: `beta` and `sha-<7>` from `staging`, `stable`, `latest` and `sha-<7>`
+from `main`. `dev` never publishes. Rollback = run the previous `sha-<7>` tag.
+Build locally instead: `docker buildx build --platform linux/amd64 --load -t goga .`
 
 Data (database + WAL) persists in the `/data` volume across restarts.
 
@@ -91,6 +98,12 @@ Requires Go 1.27+, `jq` and `python3` for the fitness scripts.
 
 Current release: **v0.1.0** (2026-12-21). Pre-publish gate results and accepted
 exceptions: [release review](docs/architecture/reviews/2026-12-21-release-v0.1.0.md).
+
+Flow: `dev` → PR → `staging` (publishes `beta`) → PR → `main` (publishes
+`stable`/`latest`). CI runs `scripts/verify.sh` on push to `dev` and on PRs
+into `staging`/`main`; `publish.yml` runs the same gate and the container smoke
+before pushing to GHCR. Pipeline, tags and the one-time GitHub settings the
+owner must set: [CI/CD](docs/architecture/ci-cd.md) · [ADR-14](docs/architecture/decisions/ADR-14-branch-gated-ci-ghcr.md).
 
 - The Docker image listens on `0.0.0.0:8080` (distroless, nonroot). For
   anything beyond loopback, put it behind a reverse proxy: in v0.1.0 Goga has

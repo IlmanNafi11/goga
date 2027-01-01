@@ -2515,3 +2515,20 @@ flowchart TD
 - K1/K2/K10/K11 mengubah state/context — perlu `go test -race`.
 - Urutan: stabilitas/korektness (K1–K4), UI dead/DRY/N+1 (K5–K8), stabilitas/error/perf (K9–K13), docs (K14).
 - Estimasi total: 12 unit + 4 checkpoint; unit terbesar M (≤ 5 file), tidak ada XL.
+
+## Routing v17 (2027-01-02) — CI pada alur dev → staging → main + image GHCR per channel
+
+Restated request: setiap perubahan melewati alur branch `dev` → PR `staging` → PR `main` dengan gate `scripts/verify.sh` yang sama seperti lokal, dan branch `staging`/`main` mempublikasikan image Docker dari GHCR (beta dari staging, stable dari main; dev tidak publish) sehingga user cukup `docker pull`.
+
+Primary skill: `se-automate-gates` (pipeline) + `se-ship-release` (channel, rollback); keputusan di **ADR-14**.
+
+- **Asumsi**: branch protection (required check `Verify`, 1 approval, larangan force-push/direct push) dipasang pemilik di UI GitHub — file repo tidak bisa memaksanya; langkahnya di `docs/architecture/ci-cd.md`.
+- **Asumsi**: `ghcr.io/<owner>/goga` dibuat saat publish pertama dan visibility diubah public oleh pemilik.
+
+| Unit | Done when | Proof |
+|---|---|---|
+| I1 Dockerfile multi-arch | build stage `--platform=$BUILDPLATFORM`, `GOOS=$TARGETOS GOARCH=$TARGETARCH`, image amd64 lulus docker smoke, buildx dua platform exit 0 | `docker buildx build --platform linux/amd64 --load -t goga:smoke . && IMG=goga:smoke .verify/docker-smoke.sh local && docker buildx build --platform linux/amd64,linux/arm64 -t goga:multi .` |
+| I2 publish workflow GHCR | `.github/workflows/publish.yml` jalan pada push `staging`/`main` saja, memanggil `ci.yml`, build amd64 + smoke container sebelum push multi-arch; tag `beta`/`sha-<7>` (staging), `stable`/`latest`/`sha-<7>` (main); ref lain gagal; actionlint exit 0 | `docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:latest .github/workflows/publish.yml` |
+| I3 ci.yml baru | trigger push `dev` + PR `staging`/`main` + `workflow_call`; satu job `Verify` = `scripts/verify.sh` dengan Go dari `go.mod` dan Bun 1.5.0 (`--frozen-lockfile --ignore-scripts`); actionlint exit 0 | `docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:latest .github/workflows/ci.yml && ./scripts/verify.sh` |
+| I4 Docs + handoff | ADR-14, `ci-cd.md`, README (pull GHCR + channel), `fitness.md`, indeks `architecture.md`, plan/todo v17; semua tautan ada; verify exit 0 | `./scripts/verify.sh` |
+| **CP-V17-1** | final gate | `./scripts/verify.sh && docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:latest .github/workflows/ci.yml .github/workflows/publish.yml && docker buildx build --platform linux/amd64,linux/arm64 -t goga:multi . && docker buildx build --platform linux/amd64 --load -t goga:smoke . && IMG=goga:smoke .verify/docker-smoke.sh local` |
