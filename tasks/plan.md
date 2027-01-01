@@ -2294,3 +2294,224 @@ flowchart TD
 - H9/H10 menambah migrasi skema v9→v10 (additive, index saja) — mengikuti ADR-4 (additive-only) dan pola v9 (G7).
 - H1/H2/H8/H12 mengubah internal state cache — perlu `go test -race`.
 - Urutan: correctness/stabilitas (H1–H2), dead code/DRY (H3–H7, H11), performa (H9–H10, H8, H12), docs (H13).
+
+## Routing v16 (2027-01-01) — Penutupan tuntas temuan deep review 2027-01-01: dead code, memory, DRY, N+1, performa, stabilitas
+
+Restated request: seluruh temuan deep review 2027-01-01 pada HEAD `d9e44e5` ditutup tuntas tanpa sisa — tidak ada dead code, tidak ada memory leak atau pertumbuhan tanpa batas, tidak ada duplikasi helper/query, tidak ada N+1 query, performa tinggi (hot path tetap ~ns, tidak ada scan tabel/loop query), dan stabilitas (tidak ada hang, race, atau kegagalan yang ditelan) — dengan `./scripts/verify.sh` hijau di setiap unit.
+
+Primary skill: `se-plan-verifiable-units` untuk urutan unit, `se-test-first` untuk tiap unit (karakterisasi/failing test dulu, lalu perbaikan), `se-review-change` untuk review diff sebelum unit ditutup.
+
+Konteks pemetaan kode: verifikasi pada HEAD `d9e44e5` (worktree bersih) dengan pembacaan source langsung, `deadcode -test` (0 temuan), `dupl` (0 clone), benchmark sekali-pakai (sudah dihapus), dan `go test ./internal/proxy -run TestZZ` untuk reproduksi hang. Nomor baris mengacu pada simbol/fungsi karena baris bisa bergeser.
+
+### Bukti temuan (terukur, 2027-01-01, HEAD d9e44e5)
+
+| # | Temuan | Bukti | Akar masalah |
+|---|---|---|---|
+| K1 | **Hang**: provider kirim header lalu stall body (non-stream) | `internal/proxy/handler.go:675-691` (`io.LimitReader(resp.Body, …)` tanpa batas waktu); probe `TestZZNonStreamBodyStall`: upstream flush header lalu blok → request **>3 s** dengan `Timeouts{Connect:300ms, Idle:300ms}` | Tidak ada read deadline per-attempt; `c.Context()` = `context.Background()` (fasthttp `Done()` hanya close saat shutdown), jadi cancel tidak datang dari client |
+| K2 | Registry refs snapshot gagal → map kosong | `internal/registry/registry.go:95` (`nilOnFail: true`); `models.go:290`; `snapshot.go:78-80`; `proxy/handler.go:182` | DB error sesaat → `ProviderModelRefsByID()` = nil → key ber-scope dapat **403 `model_not_allowed`** (seharusnya 503) |
+| K3 | `ListVirtualKeys` N+1: grant per key | `internal/access/virtual_keys.go:252-295` → `grantMap` `:784-806` **2 query per key** (provider_models + routing_rules); `GetVirtualKey` `:333-348` → `grantIDs` `:764-782` **2 query per key** | Tidak ada batch grant map untuk key yang sudah ada |
+| K4 | `resolveVirtualKeyInput` N+1 per grant | `internal/console/virtual_keys.go:460-500` + `:523` → per pair: `GetProvider` (`registry.go:389-410`, 2 query) + `FindModelID` (`models.go:267-276`, 2 query) + `GetRule` per rule; 20 grant + 5 rule ≈ **90 query** sebelum write | Validasi per item, bukan batch, dan di luar transaksi |
+| K5 | Dead surface hook & state UI | `internal/console/ui/src/hooks/useCursorList.ts:118-133` (return `fetchCurrent`/`applyCurrent`/`setPageSize`/`runRefresh`; Dashboard hanya memakai 4, Logs 6); `useAdminList.ts:80` (`setItems` tak dibaca); `useCopyToClipboard.ts:28` (`setCopied` hanya DetailSheet) | Escape hatch yang tidak dipakai |
+| K6 | N+1 request UI: dialog virtual key | `internal/console/ui/src/pages/dialogs/VirtualKeyDialog.tsx:127-150` → setiap open: `1 (providers) + 1 (rules) + N (models per provider)` dalam `Promise.all`; `Providers.tsx:175-183` refetch `/models` tiap ganti provider; `RuleDialog.tsx:92-104` per provider saat dipilih | Tidak ada batch models endpoint; tidak ada cache lintas dialog |
+| K7 | Duplikasi helper/query | `internal/registry/routing.go:273-352` vs `:354-400` (perakitan hop `ListRules`/`GetRule`); `routing.go:430,:479` (loop insert hop); `internal/proxy/handler.go:655-668` vs `internal/proxy/stream.go:190-207` (attempt: `st.attempts++`, `st.conn=&conn`, `buildUpstreamRequest`, `client.Do`); `useCursorList.ts` + `pages/Dashboard.tsx:180-233` vs `pages/Logs.tsx:134-201` (pairing summary+page); `Dashboard.tsx:212`/`Logs.tsx:140-165` (URLSearchParams from/to) | Tidak ada helper bersama |
+| K8 | `providerExists` selalu dijalankan sebelum query utama | `internal/registry/models.go:183,227,268,336,381,405`; `probe.go:52`; `discover.go:61` | 2 query per operasi admin model; tidak signifikan runtime, tapi redundan |
+| K9 | ErrorHandler selalu `internal_error` + `request_id: ""` | `cmd/goga/main.go:152-161` | Client tidak bisa bedakan 404/405/413 dari 500 |
+| K10 | Admin auth: 1 DB read per request console | `internal/console/auth.go:493` (`GetAdmin(c.Context(), cl.ID)`); tidak ada cache seperti `keyCache` | Polling dashboard + navigasi menambah round-trip + kontensi writer |
+| K11 | Migrasi jalan di pool 4 koneksi | `internal/platform/platform.go:152` (`SetMaxOpenConns(4)`), `:299-333,:353-372,:473-508` (`PRAGMA`/`BEGIN`/`COMMIT` via `d.Exec` terpisah) | Laten (single-threaded saat startup), tetapi tidak dijamin satu koneksi |
+| K12 | Duplikasi insert grant per row + re-read | `internal/access/virtual_keys.go:750-762` (`insertGrants` 1 Exec per row); `:401-410` (DELETE per tabel); `internal/console/virtual_keys.go:150-166,183-197` (create/update re-read key); `routing.go:430,479` (loop insert hop) | Banyak statement dalam transaksi |
+| K13 | Query aggregate dashboard per refresh | `internal/console/handlers.go:415-430` (3 query + enrich) + `internal/usagelog/usagelog.go:552-607` (p95 scan) | Refresh dashboard memanggil 6 query; belum N+1, tetapi bisa dipaginate/cached |
+
+### Asumsi dan keputusan
+
+| # | Asumsi / keputusan | Bila owner menolak |
+|---|---|---|
+| Q1 | Semua perbaikan internal: tidak ada perubahan response schema, status code, urutan error, teks UI, atau perilaku pengguna pada jalur sukses — kecuali K1 (batas waktu) dan K2 (kode error 403→503), yang memang perbaikan kontrak error. | Unit yang mengubah kontrak perlu keputusan terpisah. |
+| Q2 | K1: tambahkan `readIdleTimeout` per-attempt untuk non-stream (default 120 s, sama dengan stream idle), bukan total deadline; timeout → failover ke candidate berikutnya (retryable) lalu 502 bila habis. | Bila owner ingin total deadline, pakai `context.WithTimeout` per attempt — tetap unit yang sama. |
+| Q3 | K2: `refs` snapshot diubah agar `nilOnFail: false` (pertahankan nilai valid terakhir) + error diteruskan; `scopeDecision` membalas 503 `apikey_store_unavailable` saat map gagal dimuat, bukan 403. | Bila owner memilih tetap 403, dokumentasikan sebagai perilaku yang disengaja. |
+| Q4 | K3/K4: batch grant map (`SELECT api_key_id, provider_model_id … WHERE api_key_id IN (…)`) dan batch validasi provider/model/rule dalam satu transaksi. | Bila owner menolak, N+1 tetap ada. |
+| Q5 | K5/K6: hapus export hook yang tak dipakai; batch models endpoint (O14 tetap, tapi UI memakai endpoint batch baru O36 `GET /admin/api/models?provider_ids=…` atau ambil dari snapshot) — perlu keputusan kontrak. | Bila owner menolak endpoint baru, pakai cache in-memory per sesi dialog + `Promise.all` yang sudah ada. |
+| Q6 | K7: helper bersama `assembleHops`, `sendAttempt`, `buildWindowQuery`, `useLogPagePairing`. | — |
+| Q7 | K9: ErrorHandler memetakan `*fiber.Error` ke kode `openaiapi` yang sesuai (404 `not_found`, 405 `invalid_request`, 413 `invalid_request`), `request_id` dari header. | Bila owner ingin tetap `internal_error`, tutup K9 sebagai docs saja. |
+| Q8 | K10: cache admin row TTL 30 s (pola `keyCache`), invalidasi saat admin write (`BindGoogleSub`, seed). | — |
+| Q9 | K11: pin satu `*sql.Conn` untuk seluruh urutan migrasi (`d.Conn(ctx)`), atau `SetMaxOpenConns(1)` sementara saat migrate. | — |
+| Q10 | K13: dashboard cukup pakai satu endpoint O12 yang sudah ada; tidak menambah endpoint. | — |
+
+### Dependency graph
+
+```mermaid
+flowchart TD
+  K1[K1 non-stream idle timeout] --> CP1[CP-V16-1]
+  K2[K2 refs snapshot gagal] --> CP1
+  K3[K3 batch grant map] --> K4[K4 batch validasi grant]
+  K4 --> CP1
+  K5[K5 hapus dead surface hook] --> K6[K6 batch models + cache UI]
+  K6 --> CP2[CP-V16-2]
+  K7[K7 helper bersama DRY] --> CP2
+  K8[K8 providerExists] --> CP2
+  K9[K9 ErrorHandler kode benar] --> K10[K10 cache admin row]
+  K10 --> K11[K11 pin koneksi migrasi]
+  K11 --> K12[K12 batch insert grant]
+  K12 --> CP2
+  K13[K13 dashboard aggregate] --> CP3[CP-V16-3]
+  CP2 --> CP3
+  CP3 --> K14[K14 docs sinkron]
+  K14 --> CP4[CP-V16-4 final]
+```
+
+### Checkpoints
+
+| CP | Setelah | Isi |
+|---|---|---|
+| CP-V16-1 | K1–K4 | `make verify && ./scripts/verify.sh && go test -race ./...` |
+| CP-V16-2 | K5–K8 | `make verify && ./scripts/verify.sh && (cd internal/console/ui && bun test tests) && go test -race ./...` |
+| CP-V16-3 | K9–K13 | `make verify && ./scripts/verify.sh && go test -race ./...` |
+| CP-V16-4 | K14 (docs) | `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...` |
+
+### Units
+
+#### K1: Batas waktu baca non-stream (read idle deadline per attempt)
+
+- Does: tambahkan `readIdleTimeout` (default 120 s, field `Timeouts.Idle`) di `Proxy.attempt` untuk jalur non-stream: setiap `Read` di-reset timer; bila lewat → batalkan request (context) dan kembalikan error retryable sehingga failover ke candidate berikutnya, lalu 502 bila habis.
+- Done when: test baru `TestNonStreamBodyStallFailsOver` (stub upstream flush header lalu blok body) selesai < 1 s dengan `Timeouts{Idle: 300ms}` dan status 502/attempt berikutnya; tanpa perubahan test tersebut **gagal (timeout 3 s)**.
+- Proof: `go test ./internal/proxy -count=1 -run 'TestNonStreamBodyStallFailsOver|TestNonStreamSuccess'`
+- Touches: `internal/proxy/handler.go`, `internal/proxy/proxy_test.go`
+- Depends on: none. Size: S.
+
+#### K2: Registry refs snapshot tidak mengosongkan map saat DB error
+
+- Does: ubah `snapshot[map[int64]ModelRef]` agar `nilOnFail: false` (pertahankan nilai valid terakhir) dan kembalikan error ke caller; `scopeDecision`/`scopedModelIDs` memakai `ProviderModelRefsByID()` yang mengembalikan `(map, error)` → handler membalas 503 `apikey_store_unavailable` bila error; `ListAvailableModels` tetap.
+- Done when: test baru `TestProviderModelRefsKeepsLastValidOnError` (loader error setelah snapshot valid → map lama dipertahankan) dan `TestScopeDecisionDBErrorReturns503` (key ber-scope + DB error → 503, bukan 403) hijau; tanpa perubahan keduanya gagal.
+- Proof: `go test ./internal/registry -count=1 -run 'TestProviderModelRefs' && go test ./internal/proxy -count=1 -run 'TestScopeDecision|TestModels'`
+- Touches: `internal/registry/registry.go`, `internal/registry/models.go`, `internal/registry/snapshot.go`, `internal/proxy/handler.go`, `internal/proxy/virtual_keys.go`, `internal/proxy/models_test.go`
+- Depends on: none. Size: M.
+
+#### K3: Harness query counter + batch grant map untuk list virtual key
+
+- Does: (a) `platform.DB` menghitung query lewat override `QueryContext`/`QueryRowContext`/`ExecContext` (flag hitung aktif hanya di test, exposed `platformtest.CountQueries`) — harness yang dipakai K3/K4/K12/K13; (b) `ListVirtualKeys` memakai satu query `api_key_provider_models` + satu query `api_key_routing_rules` untuk seluruh halaman (bukan `grantMap` per key).
+- Done when: `TestQueryCounter` (1 query = 1 hitungan) hijau; `TestListVirtualKeysQueryCount` untuk 10 key → ≤ 4 query (sebelum: 2 + 2×10 = 22); `TestListVirtualKeys` tetap hijau.
+- Proof: `go test ./internal/platform -count=1 -run 'TestQueryCounter' && go test ./internal/access -count=1 -run 'TestListVirtualKeys|TestGetVirtualKey'`
+- Touches: `internal/platform/platform.go`, `internal/platform/platformtest/db.go`, `internal/access/virtual_keys.go`, `internal/access/virtual_keys_test.go`
+- Depends on: none. Size: S.
+
+#### K4: Batch validasi grant di resolveVirtualKeyInput
+
+- Does: `resolveVirtualKeyInput` mengumpulkan semua `provider_id`, `(provider_id, model)`, dan `rule_id` lalu memvalidasi dengan satu query `IN (…)` per kategori (via `Registry.ValidateGrants` baru), dijalankan dalam satu transaksi; `GetProvider`/`FindModelID`/`GetRule` tetap ada untuk caller lain.
+- Done when: test baru `TestResolveVirtualKeyInputBatchQueries` (20 grant + 5 rule → ≤ 6 query, sebelum ~90) hijau; test error mapping `provider_not_found`/`not_found`/`validation_failed` tetap hijau.
+- Proof: `go test ./internal/console -count=1 -run 'TestResolveVirtualKeyInput|TestVirtualKey'`
+- Touches: `internal/console/virtual_keys.go`, `internal/registry/registry.go`, `internal/registry/models.go`, `internal/registry/routing.go`, `internal/console/virtual_keys_test.go`
+- Depends on: K3. Size: M.
+
+#### CP-V16-1: Checkpoint setelah K1–K4
+
+- Proof: `make verify && ./scripts/verify.sh && go test -race ./...`
+
+#### K5: Hapus dead surface hook & state UI
+
+- Does: `useCursorList` hanya mengembalikan field yang dipakai (`fetchCurrent`/`applyCurrent` tetap untuk Logs; hapus yang tak dipakai dari Dashboard), hapus `setItems` dari `useAdminList`, hapus `setCopied` dari `useCopyToClipboard` (DetailSheet memakai `copied` + reset via key/row), dan bersihkan destructure tak terpakai di `Dashboard.tsx`/`Logs.tsx`.
+- Done when: `cd internal/console/ui && ./node_modules/.bin/tsc -b --force` exit 0 dengan `noUnusedLocals`/`noUnusedParameters` aktif; `bun test tests` hijau; `grep -rn 'setItems\|setCopied' internal/console/ui/src` → hanya pemakaian internal hook.
+- Proof: `cd internal/console/ui && ./node_modules/.bin/tsc -b --force && bun test tests`
+- Touches: `internal/console/ui/src/hooks/useCursorList.ts`, `useAdminList.ts`, `useCopyToClipboard.ts`, `pages/Dashboard.tsx`, `pages/Logs.tsx`, `pages/dialogs/DetailSheet.tsx`
+- Depends on: none. Size: S.
+
+#### K6: Batch models endpoint + cache lintas dialog UI
+
+- Does: tambah endpoint batch `GET /admin/api/models?provider_ids=1,2` (O36, additive) yang mengembalikan `{models: [{provider_id, model, …}]}` dalam satu query; `VirtualKeyDialog`/`RuleDialog`/`Providers` memakainya (1 request untuk semua provider) dan meng-cache hasil di sesi dialog; `Providers.tsx` memakai cache saat ganti provider. Bagian kontrak O36 (7 field) ditulis sekaligus agar `contract-check.sh` tetap hijau.
+- Done when: test baru `TestBatchModelsEndpoint` (2 provider → 1 query, response sesuai) hijau; `./scripts/contract-check.sh` hijau dengan O36 ada; `bun test tests` + `tsc -b --force` hijau; jumlah request saat membuka VirtualKeyDialog dengan 3 provider turun dari 5 ke 2 (dihitung di test helper UI).
+- Proof: `go test ./internal/console -count=1 -run 'TestBatchModels' && ./scripts/contract-check.sh && (cd internal/console/ui && bun test tests && ./node_modules/.bin/tsc -b --force)`
+- Touches: `internal/console/handlers.go`, `internal/console/console.go`, `internal/registry/models.go`, `docs/architecture/contracts.md`, `internal/console/ui/src/lib/api.ts`, `pages/dialogs/VirtualKeyDialog.tsx`, `pages/dialogs/RuleDialog.tsx`, `pages/Providers.tsx`, `internal/console/ui/tests/*.test.ts`
+- Depends on: K5. Size: M.
+
+#### K7: Helper bersama DRY (hop, attempt, window query, pairing)
+
+- Does: ekstrak (a) `assembleHops` untuk `ListRules`/`GetRule`, (b) `sendAttempt` untuk `handler.attempt`/`stream.streamAttempt`, (c) `buildWindowQuery` untuk Dashboard/Logs, (d) hook `useLogPagePairing` untuk pairing summary+page; perilaku identik.
+- Done when: `dupl -threshold 30` tetap 0 clone; semua test `go test ./internal/registry ./internal/proxy ./internal/console` hijau; `bun test tests` hijau; grep menunjukkan hanya satu definisi helper.
+- Proof: `go test ./internal/registry ./internal/proxy ./internal/console -count=1 && (cd internal/console/ui && bun test tests)`
+- Touches: `internal/registry/routing.go`, `internal/proxy/handler.go`, `internal/proxy/stream.go`, `internal/console/ui/src/pages/Dashboard.tsx`, `Logs.tsx`, `hooks/useLogPagePairing.ts` (baru)
+- Depends on: none. Size: M.
+
+#### K8: `providerExists` digabung ke query utama
+
+- Does: `FindModelID`/`ListModels`/`AddModel`/`UpdateModel`/`DeleteModel`/`ProbeModel`/`DiscoverModels` mengandalkan hasil query utama (0 row → `ErrNotFound`/`ErrModelNotFound`) tanpa `SELECT COUNT(*)` terpisah; perilaku error identik.
+- Done when: test `TestFindModelIDUnknownProvider` (1 query, error sama) hijau; `go test ./internal/registry ./internal/console` hijau.
+- Proof: `go test ./internal/registry ./internal/console -count=1 -run 'TestFindModelID|TestListModels|TestProbeModel|TestDiscover'`
+- Touches: `internal/registry/models.go`, `internal/registry/probe.go`, `internal/registry/discover.go`
+- Depends on: none. Size: S.
+
+#### CP-V16-2: Checkpoint setelah K5–K8
+
+- Proof: `make verify && ./scripts/verify.sh && (cd internal/console/ui && bun test tests) && go test -race ./...`
+
+#### K9: ErrorHandler memetakan kode yang benar + request_id
+
+- Does: `cmd/goga/main.go` ErrorHandler memetakan `*fiber.Error` (404→`not_found`, 405/400→`invalid_request`, 413→`invalid_request`) dan mengisi `request_id` dari header `X-Request-Id` (atau buat baru); fallback 500 tetap `internal_error`.
+- Done when: test baru `TestErrorHandlerCodes` (404/405/413/500) hijau; test `TestMustJSONEnvelopeBytes` tetap hijau.
+- Proof: `go test ./cmd/goga ./internal/proxy -count=1 -run 'TestErrorHandler|TestMustJSON'`
+- Touches: `cmd/goga/main.go`, `cmd/goga/main_test.go`
+- Depends on: none. Size: XS.
+
+#### K10: Cache admin row di sesi console
+
+- Does: `CookieSession.Authenticate` memakai cache TTL 30 s (pola `keyCache`) keyed by admin id; invalidasi saat `BindGoogleSub`/seed admin menulis.
+- Done when: test baru `TestAdminSessionCache` (2 request → 1 `GetAdmin`; write → 2) hijau; `go test ./internal/console -count=1` hijau.
+- Proof: `go test ./internal/console -count=1 -run 'TestAdminSessionCache|TestAuth'`
+- Touches: `internal/console/auth.go`, `internal/console/auth_test.go`
+- Depends on: none. Size: S.
+
+#### K11: Migrasi memakai satu koneksi ter-pin
+
+- Does: `platform.migrate` menjalankan seluruh urutan step lewat `d.Conn(ctx)` (atau `SetMaxOpenConns(1)` sementara), sehingga `PRAGMA foreign_keys`, `BEGIN`, `COMMIT` selalu di koneksi yang sama.
+- Done when: test baru `TestMigrateSingleConnection` (koneksi pool dipaksa berpindah; migrasi tetap sukses dan `foreign_keys=1` di semua 4 koneksi) hijau; `TestMigrateV2toV3` tetap hijau.
+- Proof: `go test ./internal/platform -count=1 -run 'TestMigrate|TestOpen'`
+- Touches: `internal/platform/platform.go`, `internal/platform/platform_test.go`
+- Depends on: none. Size: S.
+
+#### K12: Batch insert grant + hindari re-read key
+
+- Does: `insertGrants` memakai satu `INSERT INTO … VALUES (?,?),…` per tabel (bukan Exec per row); `CreateVirtualKey` membangun view dari input (bukan `GetVirtualKey` ulang) sehingga tidak ada SELECT setelah write; `createVirtualKey`/`updateVirtualKey` di console memakai view dari `Access` (tanpa `GetVirtualKey` kedua).
+- Done when: test baru `TestInsertGrantsBatch` (20 grant → 2 statement) hijau; `TestCreateVirtualKeyQueryCount` → ≤ 4 statement total, 0 SELECT setelah insert (sebelum ≥ 8).
+- Proof: `go test ./internal/access ./internal/console -count=1 -run 'TestInsertGrants|TestVirtualKey'`
+- Touches: `internal/access/virtual_keys.go`, `internal/console/virtual_keys.go`, `internal/access/virtual_keys_test.go`
+- Depends on: K3. Size: S.
+
+#### K13: Dashboard refresh memakai agregat tunggal
+
+- Does: ganti dua panggilan `SummaryWindow` (window sekarang + previous) dengan satu query kondisional `SUM(CASE WHEN started_at >= ? …)` yang mengembalikan kedua aggregate dalam satu scan; `recent` 10 baris dan p95 tetap seperti sekarang (p95 hanya untuk window sekarang). Kontrak O12 tidak berubah.
+- Done when: test baru `TestDashboardQueryCount` → ≤ 4 query sebelum enrich (sebelum: 2 aggregate + 1 previous + 1 query + 2 p95 = 6); `TestDashboard` hijau dan angka previous identik dengan test lama.
+- Proof: `go test ./internal/uselog ./internal/console -count=1 -run 'TestDashboard|TestSummary'`
+- Touches: `internal/usagelog/usagelog.go`, `internal/console/handlers.go`, `internal/console/logs_test.go`
+- Depends on: K3. Size: S.
+
+#### CP-V16-3: Checkpoint setelah K9–K13
+
+- Proof: `make verify && ./scripts/verify.sh && go test -race ./...`
+
+#### K14: Dokumentasi keputusan dan sinkronisasi docs
+
+- Does: dokumentasikan keputusan Q2–Q10 di `docs/architecture/` sesuai format yang ada; update `docs/architecture/contracts.md` (O1 timeout read idle, O36 batch models, error code 503 untuk refs gagal); pastikan `schema.sql` byte-identical; centang semua unit v16 di `tasks/todo.md`.
+- Done when: `./scripts/source-truth-check.sh` hijau; `diff internal/platform/schema.sql docs/architecture/schema.sql` → 0; `./scripts/contract-check.sh` hijau.
+- Proof: `./scripts/source-truth-check.sh && ./scripts/contract-check.sh && diff internal/platform/schema.sql docs/architecture/schema.sql`
+- Touches: `docs/architecture/contracts.md`, `docs/architecture/`, `tasks/todo.md`
+- Depends on: K1–K13. Size: XS.
+
+#### CP-V16-4: Final gate
+
+- Proof: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...`
+
+### Risiko dan mitigasi
+
+| Risiko | Mitigasi |
+|---|---|
+| K1: read-idle timeout bisa memutus respons lambat yang sah | Default 120 s (sama dengan stream idle); reset tiap Read; test stub stall + respons sah tetap lolos |
+| K2: perubahan 403→503 | Test eksplisit; dokumentasi kontrak diperbarui di K14 |
+| K4/K6: perubahan kontrak endpoint baru (O36) | Additive; `contract-check.sh` + test baru; bila owner menolak, pakai cache UI saja |
+| K7: refactor helper mengubah perilaku | Karakterisasi test dulu (failing test), lalu refactor; `dupl` tetap 0 |
+| K11: migrasi pada koneksi pin | Test migrasi v2→v3 dan fresh DB; `go test -race ./internal/platform` |
+| K5: hapus export hook bisa memecah TS | `tsc -b --force` dengan `noUnusedLocals`/`noUnusedParameters` |
+
+### Catatan
+
+- Semua unit v15 sudah tercentang sebelum bagian ini ditambahkan; tidak ada unit incomplete yang tertimpa.
+- Tidak ada migrasi skema baru (kecuali bila K6 butuh index — saat ini tidak).
+- K1/K2/K10/K11 mengubah state/context — perlu `go test -race`.
+- Urutan: stabilitas/korektness (K1–K4), UI dead/DRY/N+1 (K5–K8), stabilitas/error/perf (K9–K13), docs (K14).
+- Estimasi total: 12 unit + 4 checkpoint; unit terbesar M (≤ 5 file), tidak ada XL.

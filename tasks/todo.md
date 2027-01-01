@@ -286,3 +286,19 @@ Checklist dari `plan.md §Routing v15`. Unit maju hanya bila proof command exit 
 - [x] **CP-V15-2** — `make verify && ./scripts/verify.sh && go test -race ./...` (setelah H8–H12)
 - [x] H13 — Dokumentasi keputusan dan sinkronisasi docs (XS, H1–H12)
 - [x] **CP-V15-3** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...` (setelah H13)
+
+## v16 — Penutupan tuntas temuan deep review 2027-01-01: dead code, memory, DRY, N+1, performa, stabilitas ([plan.md §Routing v16](plan.md))
+
+Checklist dari `plan.md §Routing v16`. Unit maju hanya bila proof command exit 0; satu unit = satu commit. Asumsi Q1–Q10 disetujui owner sebelum unit 1.
+
+- [ ] K7 — Helper bersama DRY (hop, attempt, window query, pairing) (M, none)
+- [ ] K8 — `providerExists` digabung ke query utama (S, none)
+- [ ] **CP-V16-2** — `make verify && ./scripts/verify.sh && (cd internal/console/ui && bun test tests) && go test -race ./...` (setelah K5–K8)
+- [ ] K9 — ErrorHandler memetakan kode yang benar + request_id (XS, none)
+- [ ] K10 — Cache admin row di sesi console (S, none)
+- [ ] K11 — Migrasi memakai satu koneksi ter-pin (S, none)
+- [ ] K12 — Batch insert grant + hindari re-read key (S, none)
+- [ ] K13 — Dashboard refresh memakai agregat tunggal (S, none)
+- [ ] **CP-V16-3** — `make verify && ./scripts/verify.sh && go test -race ./...` (setelah K9–K13)
+- [ ] K14 — Dokumentasi keputusan dan sinkronisasi docs (XS, K1–K13)
+- [ ] **CP-V16-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...` (setelah K14)
