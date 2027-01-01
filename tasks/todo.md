@@ -255,3 +255,4 @@ Checklist dari `plan.md §Routing v13`. Unit maju hanya bila proof command exit 
 - [x] G7 — Partial index `request_log` untuk `status_group` (migrasi v9) (M, none)
 - [x] G8 — `ProviderModelRefs` by-id map + `scopeDecision` lookup langsung (M, G2, G3, G6)
 - [x] G13 — `candidates` rule path: hapus alokasi per hop + filter tanpa subset (S, G1)
+- [x] G9 — Hapus `clonePolicy` (policy immutable + copy-on-write) (S, G5)

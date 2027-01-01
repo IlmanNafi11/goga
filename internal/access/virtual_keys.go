@@ -432,6 +432,10 @@ const policyCacheMax = 1024
 
 // VirtualKeyPolicy returns the proxy policy for one key, cached in memory and
 // invalidated on every write (InvalidatePolicies). Unknown id is ErrNotFound.
+// The returned policy is shared read-only (copy-on-write like the registry
+// snapshots): callers must not mutate its slices or limit pointers; a write
+// swaps in a freshly loaded policy, so an old value keeps its contents
+// (plan v14 G9).
 func (s *Store) VirtualKeyPolicy(ctx context.Context, apiKeyID int64) (VirtualKeyPolicy, error) {
 	s.polMu.RLock()
 	cached, ok := s.policies[apiKeyID]
@@ -443,7 +447,7 @@ func (s *Store) VirtualKeyPolicy(ctx context.Context, apiKeyID int64) (VirtualKe
 			s.touchPolicyLocked(apiKeyID)
 		}
 		s.polMu.Unlock()
-		return clonePolicy(cached), nil
+		return cached, nil
 	}
 
 	loaded, err := s.loadVirtualKeyPolicy(ctx, apiKeyID)
@@ -454,7 +458,7 @@ func (s *Store) VirtualKeyPolicy(ctx context.Context, apiKeyID int64) (VirtualKe
 	s.polMu.Lock()
 	s.putPolicyLocked(gen, apiKeyID, loaded)
 	s.polMu.Unlock()
-	return clonePolicy(loaded), nil
+	return loaded, nil
 }
 
 // putPolicyLocked inserts a freshly loaded policy when the cache generation
@@ -546,30 +550,6 @@ func (s *Store) loadVirtualKeyPolicy(ctx context.Context, apiKeyID int64) (Virtu
 		},
 		AllowedIPs: prefixes,
 	}, nil
-}
-
-func clonePolicy(p VirtualKeyPolicy) VirtualKeyPolicy {
-	out := p
-	out.Scope.ProviderModelIDs = append([]int64(nil), p.Scope.ProviderModelIDs...)
-	out.Scope.RuleIDs = append([]int64(nil), p.Scope.RuleIDs...)
-	out.AllowedIPs = append([]netip.Prefix(nil), p.AllowedIPs...)
-	out.Limits.MaxTokens = clonePtr(p.Limits.MaxTokens)
-	out.Limits.MaxTokensPeriod = clonePtr(p.Limits.MaxTokensPeriod)
-	out.Limits.MaxRequests = clonePtr(p.Limits.MaxRequests)
-	out.Limits.MaxRequestsPeriod = clonePtr(p.Limits.MaxRequestsPeriod)
-	out.Limits.MaxIPs = clonePtr(p.Limits.MaxIPs)
-	out.Limits.MaxIPsPeriod = clonePtr(p.Limits.MaxIPsPeriod)
-	return out
-}
-
-// clonePtr returns a copy of a non-nil pointer, or nil; one generic replaces
-// the per-type cloneI64/cloneStr pair (plan v13 E12).
-func clonePtr[T any](v *T) *T {
-	if v == nil {
-		return nil
-	}
-	out := *v
-	return &out
 }
 
 func validateVirtualKeyInput(in VirtualKeyInput, allowUser bool) (VirtualKeyInput, error) {

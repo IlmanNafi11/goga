@@ -668,6 +668,40 @@ func TestVirtualKeyPolicyCacheInvalidation(t *testing.T) {
 	}
 }
 
+// plan v14 G9: a cache hit returns the shared policy without cloning it, so
+// the cost is one map lookup regardless of the grant count.
+func BenchmarkVirtualKeyPolicyHit(b *testing.B) {
+	t := &testing.T{}
+	s := newStore(t)
+	u := mustUser(t, s)
+	ctx := context.Background()
+	ids := make([]int64, 0, 100)
+	for i := range 100 {
+		ids = append(ids, int64(i+1))
+	}
+	issued, err := s.CreateVirtualKey(ctx, VirtualKeyInput{
+		UserID: u.ID, Name: "bench",
+		Scope: VirtualKeyScopeInput{ProviderModelIDs: ids, RuleIDs: ids},
+		Limits: VirtualKeyLimitsInput{
+			MaxRequests: int64Ptr(2), MaxRequestsPeriod: strPtr("1m"),
+		},
+		AllowedIPs: []string{"203.0.113.24", "198.51.100.0/24"},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := s.VirtualKeyPolicy(ctx, issued.ID); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := s.VirtualKeyPolicy(ctx, issued.ID); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // RevokeVirtualKey is idempotent, soft (row and grants stay), and makes
 // ValidateAPIKey reject the key.
 func TestVirtualKeyRevoke(t *testing.T) {
