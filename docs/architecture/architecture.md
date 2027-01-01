@@ -34,6 +34,7 @@ Goga: single-binary OpenAI-compatible LLM gateway (Go/Fiber, SQLite, direct Goog
 - [ADR-10](decisions/ADR-10-virtual-keys.md) — Virtual keys as scoped, rate-limited extensions of `api_keys`: per-model and per-rule grants, three rate limits, allowed IPs, and a `/v1/models` filtered per key — accepted — 2026-12-27
 - [ADR-11](decisions/ADR-11-log-enrichment-dashboard-logs.md) — Record request-log enrichment and Dashboard/Logs metrics in Usage Log: `client_ip` + `ttft_ms` in `request_log` (v7), display names resolved at read, richer O12 aggregate, O32 log summary, Straye Dashboard/Logs UI — accepted — 2026-12-27
 - [ADR-12](decisions/ADR-12-provider-model-discovery.md) — Add operator-triggered provider `/models` discovery as a full, additive refresh of `provider_models` (insert new ids, delete stale ids, keep manual values), exposed as O34 — accepted — 2026-12-28
+- [ADR-13](decisions/ADR-13-boundary-hardening-v16.md) — Harden the proxy, registry, access and console boundaries: non-stream read idle timeout, refs load failure as 503, router error codes with `request_id`, batched grant validation and inserts, pinned migration connection, cached admin row, single dashboard aggregate — accepted — 2027-01-01
 
 ## Tasks (implementasi)
 
