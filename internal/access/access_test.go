@@ -121,6 +121,62 @@ func TestValidateAPIKeyCached(t *testing.T) {
 	}
 }
 
+// The key cache is bounded by keyCacheMax and evicts the least recently used
+// entry, not the whole cache: a burst past the cap must not leave one entry
+// behind (plan v15 H8).
+func TestKeyCacheLRUEvictsOldest(t *testing.T) {
+	s := newStore(t)
+	u := mustUser(t, s)
+	ctx := context.Background()
+	raw := func(i int) string { return "sk-goga-lru-key-" + strconv.Itoa(i) + "-0123456789" }
+	// Seed rows directly; the raw key's sha-256 is what the cache looks up.
+	for i := 0; i <= keyCacheMax+1; i++ {
+		sum := sha256.Sum256([]byte(raw(i)))
+		if _, err := s.db.Exec(
+			`INSERT INTO api_keys(user_id, key_hash, key_prefix, status, created_at) VALUES(?, ?, ?, 'active', ?)`,
+			u.ID, hex.EncodeToString(sum[:]), raw(i)[:12], "2026-01-01T00:00:00.000Z"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// keyCacheMax+1 validations fill the cache and evict the oldest (key 0).
+	for i := 0; i <= keyCacheMax; i++ {
+		if _, err := s.ValidateAPIKey(ctx, raw(i)); err != nil {
+			t.Fatalf("ValidateAPIKey(%d): %v", i, err)
+		}
+	}
+	s.keyMu.RLock()
+	n := len(s.keyCache)
+	_, kept0 := s.keyCache[sha256.Sum256([]byte(raw(0)))]
+	_, kept1 := s.keyCache[sha256.Sum256([]byte(raw(1)))]
+	s.keyMu.RUnlock()
+	if n != keyCacheMax {
+		t.Fatalf("key cache holds %d entries, want %d (old code cleared it to 1)", n, keyCacheMax)
+	}
+	if kept0 {
+		t.Fatalf("oldest key 0 was not evicted")
+	}
+	if !kept1 {
+		t.Fatalf("key 1 missing from cache")
+	}
+	// Re-validating key 1 (a hit) makes it the most recent, so the next insert
+	// evicts key 2 instead of key 1.
+	if _, err := s.ValidateAPIKey(ctx, raw(1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ValidateAPIKey(ctx, raw(keyCacheMax+1)); err != nil {
+		t.Fatal(err)
+	}
+	s.keyMu.RLock()
+	_, kept1After := s.keyCache[sha256.Sum256([]byte(raw(1)))]
+	_, kept2After := s.keyCache[sha256.Sum256([]byte(raw(2)))]
+	_, keptNew := s.keyCache[sha256.Sum256([]byte(raw(keyCacheMax+1)))]
+	s.keyMu.RUnlock()
+	if !kept1After || kept2After || !keptNew {
+		t.Fatalf("LRU eviction wrong: key1=%v key2=%v new=%v, want key1 and new kept, key2 evicted",
+			kept1After, kept2After, keptNew)
+	}
+}
+
 // Revoking a key drops it from the cache, so the next validation sees the
 // revocation at once (plan v14 G5, P2: writes invalidate explicitly).
 func TestValidateAPIKeyCacheInvalidatedOnRevoke(t *testing.T) {

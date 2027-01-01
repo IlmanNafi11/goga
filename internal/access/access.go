@@ -5,6 +5,7 @@
 package access
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -84,7 +85,8 @@ type Store struct {
 	// the cache explicitly. A revocation done by hand in SQL is seen within
 	// the TTL (P2).
 	keyMu    sync.RWMutex
-	keyCache map[[sha256.Size]byte]keyCacheEntry
+	keyCache map[[sha256.Size]byte]*list.Element // value: keyCacheEntry
+	keyOrder *list.List                          // LRU order, most recent first
 
 	polMu       sync.RWMutex
 	polGen      uint64
@@ -92,7 +94,8 @@ type Store struct {
 	policyOrder []int64 // LRU order, oldest first
 }
 
-// keyCacheMax bounds the validated-principal cache; when full it is cleared.
+// keyCacheMax bounds the validated-principal cache; when full the least
+// recently used entry is evicted (plan v15 H8).
 const keyCacheMax = 1024
 
 // New builds the Access service. The database already carries the schema.
@@ -223,6 +226,7 @@ func (s *Store) IssueAPIKey(ctx context.Context, userID int64, expiresAt time.Ti
 const keyCacheTTL = 30 * time.Second
 
 type keyCacheEntry struct {
+	hash      [sha256.Size]byte
 	principal Principal
 	expires   time.Time
 }
@@ -238,9 +242,28 @@ func (s *Store) ValidateAPIKey(ctx context.Context, rawKey string) (Principal, e
 	sum := sha256.Sum256([]byte(rawKey))
 	at := now()
 	s.keyMu.RLock()
-	entry, cached := s.keyCache[sum]
+	el, cached := s.keyCache[sum]
+	var entry keyCacheEntry
+	if cached {
+		entry = el.Value.(keyCacheEntry)
+		fresh := entry.expires.After(at) &&
+			(entry.principal.ExpiresAt.IsZero() || entry.principal.ExpiresAt.After(at))
+		if !fresh {
+			cached = false
+		}
+	}
+	atFront := cached && s.keyOrder.Front() == el
 	s.keyMu.RUnlock()
-	if cached && entry.expires.After(at) && (entry.principal.ExpiresAt.IsZero() || entry.principal.ExpiresAt.After(at)) {
+	if cached {
+		// Refresh the LRU position; the common case (already the newest) needs
+		// no write lock.
+		if !atFront {
+			s.keyMu.Lock()
+			if s.keyCache[sum] == el {
+				s.keyOrder.MoveToFront(el)
+			}
+			s.keyMu.Unlock()
+		}
 		return entry.principal, nil
 	}
 
@@ -293,19 +316,29 @@ func (s *Store) cacheKey(hash [sha256.Size]byte, p Principal) {
 	}
 	s.keyMu.Lock()
 	if s.keyCache == nil {
-		s.keyCache = make(map[[sha256.Size]byte]keyCacheEntry)
+		s.keyCache = make(map[[sha256.Size]byte]*list.Element)
+		s.keyOrder = list.New()
 	}
-	if len(s.keyCache) >= keyCacheMax {
-		s.keyCache = make(map[[sha256.Size]byte]keyCacheEntry)
+	entry := keyCacheEntry{hash: hash, principal: p, expires: ttl}
+	if el, ok := s.keyCache[hash]; ok {
+		el.Value = entry
+		s.keyOrder.MoveToFront(el)
+	} else {
+		for len(s.keyCache) >= keyCacheMax && s.keyOrder.Len() > 0 {
+			oldest := s.keyOrder.Back()
+			s.keyOrder.Remove(oldest)
+			delete(s.keyCache, oldest.Value.(keyCacheEntry).hash)
+		}
+		s.keyCache[hash] = s.keyOrder.PushFront(entry)
 	}
-	s.keyCache[hash] = keyCacheEntry{principal: p, expires: ttl}
 	s.keyMu.Unlock()
 }
 
 // InvalidateKeyCache drops every cached principal; called by every key write.
 func (s *Store) InvalidateKeyCache() {
 	s.keyMu.Lock()
-	s.keyCache = make(map[[sha256.Size]byte]keyCacheEntry)
+	s.keyCache = make(map[[sha256.Size]byte]*list.Element)
+	s.keyOrder = list.New()
 	s.keyMu.Unlock()
 }
 
