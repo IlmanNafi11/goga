@@ -156,7 +156,7 @@ Contoh chunk stream (`data: <json>`, diakhiri `data: [DONE]`):
 | **Failures** | `ErrInvalidKey` → code `invalid_api_key` 401 (jangan retry); `ErrKeyExpired`/`ErrKeyRevoked` → `api_key_expired` 401 (jangan retry); `ErrStoreUnavailable` (SQLite error) → `apikey_store_unavailable` 503 (retry backoff) |
 | **Idempotency** | Aman di-retry (read-only, hash lookup) |
 | **Timeout & retry** | Budget 10 ms p99 di dalam proxy; tanpa retry internal; kegagalan DB = 503 tanpa failover |
-| **Volume** | ~70 rps puncak (satu lookup per Client request, hasil tidak di-cache) |
+| **Volume** | ~70 rps puncak; principal tervalidasi di-cache per sha-256 raw key selama 30 s (invalidate oleh setiap write key, LRU 1024 entri; plan v14 G5, v15 H8) |
 
 Contoh input (representasi kanonik argumen):
 
@@ -183,9 +183,9 @@ Contoh output:
 | **Intent** | Memberikan salinan read-only semua connection aktif (provider enabled, connection enabled) beserta generation cache untuk keputusan pemilihan connection di proxy; `Weight` dipakai proxy untuk membagi traffic antar key milik provider yang sama. Sejak ADR-9, Provider Registry juga menyediakan `RoutingSnapshot() ([]RoutingRule, uint64)` (semua rule + hop berurutan) yang di-invalidate oleh perubahan provider, model, maupun rule |
 | **Input** | Tidak ada (snapshot in-mem; generation di-bump oleh `Invalidate()` saat Admin Console mengubah provider/connection/model/rule) |
 | **Output** | `[]Connection{ID int64, ProviderID int64, BaseURL string, Secret string, Enabled bool, Weight int}` + `generation uint64`. Slice yang dikembalikan dipakai bersama dan **read-only**: pemanggil tidak boleh memutasi elemennya (copy-on-write, sisa temuan audit 3.6); reload membangun slice baru lalu menukar pointer di bawah lock, sehingga slice generasi lama tetap berisi nilai lama. Hal yang sama berlaku untuk `RoutingSnapshot()` (rule dan slice `Hops` ikut dipakai bersama). `Secret` hanya untuk header upstream, tidak pernah keluar ke response/log. `Weight` = integer 1..100 (default 10, `connections.weight`, ADR-8); selection memilih connection enabled secara proporsional terhadap weight. `RoutingSnapshot()` mengembalikan `[]RoutingRule{ID int64, Identifier string, Hops []RouteHop{Position int, ProviderID int64, Model string}}` urut `position` ascending |
-| **Failures** | Tidak ada error di hot path; snapshot kosong = proxy menjawab `no_provider_configured` 503; reload gagal setelah `Invalidate()` → proxy memakai snapshot terakhir dan mencatat `internal_error` di log (tidak memblokir traffic) |
+| **Failures** | Tidak ada error di hot path; snapshot kosong = proxy menjawab `no_provider_configured` 503; reload gagal setelah `Invalidate()` → proxy memakai snapshot terakhir dan mencatat `internal_error` di log (tidak memblokir traffic); kegagalan load tidak di-cache, request berikutnya mencoba lagi (plan v15 H1) |
 | **Idempotency** | Aman di-retry (read-only, snapshot immutable) |
-| **Timeout & retry** | In-mem, < 1 ms; tanpa retry; reload dari SQLite dijaga single-flight, timeout 2 s |
+| **Timeout & retry** | In-mem, < 1 ms; tanpa retry; reload dari SQLite dijaga single-flight, timeout 2 s dan query memakai context tersebut (plan v15 H2) |
 | **Volume** | ~70 rps puncak; ukuran snapshot kecil (puluhan connection), boleh di-cache per generation di proxy |
 
 Contoh output:
