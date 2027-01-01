@@ -656,7 +656,13 @@ func (p *Proxy) attempt(c fiber.Ctx, st *requestState, body []byte, cand candida
 	conn := cand.conn
 	st.attempts++
 	st.conn = &conn
-	req, err := buildUpstreamRequest(c.Context(), st, body, cand, false)
+	// Read idle deadline: an upstream that flushes headers and then stalls the
+	// body must not hold the request forever. The timer cancels the attempt's
+	// context when no body byte arrives for p.idleTimeout, so the read returns
+	// an error and the candidate fails over (K1).
+	ctx, cancel := context.WithCancel(c.Context())
+	defer cancel()
+	req, err := buildUpstreamRequest(ctx, st, body, cand, false)
 	if err != nil {
 		return upstreamResult{conn: conn, err: err}
 	}
@@ -667,6 +673,8 @@ func (p *Proxy) attempt(c fiber.Ctx, st *requestState, body []byte, cand candida
 		return upstreamResult{conn: conn, err: err}
 	}
 	defer resp.Body.Close()
+	idle := time.AfterFunc(p.idleTimeout, cancel)
+	defer idle.Stop()
 	// First byte of the upstream body marks TTFT for the non-stream path too
 	// (the whole body is buffered below). Measured from the request start.
 	firstByteAt := time.Time{}
@@ -676,6 +684,7 @@ func (p *Proxy) attempt(c fiber.Ctx, st *requestState, body []byte, cand candida
 	truncated := false
 	for {
 		n, rerr := limited.Read(tmp)
+		idle.Reset(p.idleTimeout)
 		if n > 0 {
 			if firstByteAt.IsZero() {
 				firstByteAt = time.Now()

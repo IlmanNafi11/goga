@@ -215,6 +215,43 @@ func completionJSON(w http.ResponseWriter, model string) {
 
 // --- tests ----------------------------------------------------------------
 
+// K1: an upstream that flushes headers then stalls the body must not hang the
+// non-stream path: the read is bounded by the idle timeout, the attempt fails
+// over to the next candidate, and the request finishes fast.
+func TestNonStreamBodyStallFailsOver(t *testing.T) {
+	stall := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(200)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done() // header sent, body never arrives
+	}}
+	stallSrv := httptest.NewServer(stall)
+	defer stallSrv.Close()
+	good := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) { completionJSON(w, "m") }}
+	goodSrv := httptest.NewServer(good)
+	defer goodSrv.Close()
+
+	e := newEnv(t, Timeouts{Connect: 300 * time.Millisecond, Idle: 300 * time.Millisecond})
+	e.addProvider(localURL(stallSrv.URL)+"/v1", "sk-stall-123456789")
+	e.addProvider(localURL(goodSrv.URL)+"/v1", "sk-good-123456789")
+
+	start := time.Now()
+	resp := e.chat(goodBody, e.bearer())
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatalf("stalled body was not bounded: %v", elapsed)
+	}
+	if resp.StatusCode != 200 || !strings.Contains(string(body), `"chat.completion"`) {
+		t.Fatalf("status=%d body=%s, want failover to the good provider", resp.StatusCode, body)
+	}
+	row := e.waitLog(1)[0]
+	if row["attempts"] != float64(2) {
+		t.Fatalf("attempts = %v, want 2", row["attempts"])
+	}
+}
+
 func TestNonStreamSuccess(t *testing.T) {
 	up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) { completionJSON(w, "m") }}
 	srv := httptest.NewServer(up)
