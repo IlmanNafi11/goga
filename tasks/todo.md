@@ -256,3 +256,4 @@ Checklist dari `plan.md §Routing v13`. Unit maju hanya bila proof command exit 
 - [x] G8 — `ProviderModelRefs` by-id map + `scopeDecision` lookup langsung (M, G2, G3, G6)
 - [x] G13 — `candidates` rule path: hapus alokasi per hop + filter tanpa subset (S, G1)
 - [x] G9 — Hapus `clonePolicy` (policy immutable + copy-on-write) (S, G5)
+- [x] **CP-V14-2** — `make verify && ./scripts/verify.sh && go test -race ./...` (setelah G5–G9)
