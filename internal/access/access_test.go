@@ -1079,8 +1079,87 @@ func TestListUsersMatchesGetUser(t *testing.T) {
 	}
 }
 
+// K12: insertGrants writes every row of a grant table in one statement, so a
+// key with 20 grants costs two INSERTs, not twenty.
+func TestInsertGrantsBatch(t *testing.T) {
+	db := platformtest.OpenCountingDB(t)
+	s := New(db)
+	u := mustUser(t, s)
+	ctx := context.Background()
+
+	pmIDs := make([]int64, 20)
+	for i := range pmIDs {
+		pmIDs[i] = int64(i + 1)
+	}
+	issued, err := s.CreateVirtualKey(ctx, VirtualKeyInput{
+		UserID: u.ID,
+		Name:   "batch",
+		Scope:  VirtualKeyScopeInput{ProviderModelIDs: pmIDs},
+	})
+	if err != nil {
+		t.Fatalf("CreateVirtualKey: %v", err)
+	}
+	if n := count2(t, s, `SELECT COUNT(*) FROM api_key_provider_models WHERE api_key_id = ?`, issued.ID); n != 20 {
+		t.Fatalf("grant rows = %d, want 20", n)
+	}
+
+	// Two grant tables, two statements: a fresh key gets its rows back.
+	fresh, err := s.CreateVirtualKey(ctx, VirtualKeyInput{
+		UserID: u.ID, Name: "fresh",
+		Scope: VirtualKeyScopeInput{ProviderModelIDs: []int64{1}},
+	})
+	if err != nil {
+		t.Fatalf("CreateVirtualKey fresh: %v", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM api_key_provider_models WHERE api_key_id = ?`, fresh.ID); err != nil {
+		t.Fatal(err)
+	}
+	before := db.QueryCount()
+	if err := insertGrants(ctx, func(ctx context.Context, q string, args ...any) error {
+		_, err := s.db.ExecContext(ctx, q, args...)
+		return err
+	}, fresh.ID, VirtualKeyScopeInput{ProviderModelIDs: pmIDs, RuleIDs: []int64{1}}); err != nil {
+		t.Fatalf("insertGrants: %v", err)
+	}
+	if used := db.QueryCount() - before; used != 2 {
+		t.Fatalf("insertGrants for two tables ran %d statements, want 2", used)
+	}
+	if n := count2(t, s, `SELECT COUNT(*) FROM api_key_provider_models WHERE api_key_id = ?`, fresh.ID); n != 20 {
+		t.Fatalf("fresh grant rows = %d, want 20", n)
+	}
+}
+
 // K3: listing a page of keys costs a fixed number of statements, not one or
 // two per key: count + page + one grant query per grant table.
+// K12: creating a key costs a fixed number of statements and reads nothing
+// back: the view is built from the input, so the response needs no SELECT
+// after the INSERTs.
+func TestVirtualKeyCreateQueryCount(t *testing.T) {
+	db := platformtest.OpenCountingDB(t)
+	s := New(db)
+	u := mustUser(t, s)
+	ctx := context.Background()
+
+	before := db.QueryCount()
+	issued, err := s.CreateVirtualKey(ctx, VirtualKeyInput{
+		UserID: u.ID,
+		Name:   "counted",
+		Scope:  VirtualKeyScopeInput{ProviderModelIDs: []int64{1, 2}, RuleIDs: []int64{3}},
+	})
+	if err != nil {
+		t.Fatalf("CreateVirtualKey: %v", err)
+	}
+	if used := db.QueryCount() - before; used > 4 {
+		t.Fatalf("CreateVirtualKey ran %d statements, want <= 4 (create + two grant batches)", used)
+	}
+	if issued.Name != "counted" || len(issued.Scope.ProviderModelIDs) != 2 || len(issued.Scope.RuleIDs) != 1 {
+		t.Fatalf("issued = %+v", issued)
+	}
+	if issued.ExpiresAt != nil || issued.Status != "active" || issued.APIKeyPrefix == "" {
+		t.Fatalf("issued = %+v", issued)
+	}
+}
+
 func TestListVirtualKeysQueryCount(t *testing.T) {
 	db := platformtest.OpenCountingDB(t)
 	s := New(db)

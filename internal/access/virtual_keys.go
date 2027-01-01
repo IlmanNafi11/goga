@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -229,10 +230,7 @@ func (s *Store) CreateVirtualKey(ctx context.Context, in VirtualKeyInput) (Issue
 	s.InvalidatePolicies()
 	s.InvalidateKeyCache()
 
-	view, err := s.GetVirtualKey(ctx, id)
-	if err != nil {
-		return IssuedVirtualKey{}, err
-	}
+	view := createdVirtualKeyView(id, userID, valid, raw[:prefixLen], ts)
 	return IssuedVirtualKey{
 		ID:           view.ID,
 		UserID:       view.UserID,
@@ -366,8 +364,11 @@ func (s *Store) UpdateVirtualKey(ctx context.Context, id int64, in VirtualKeyInp
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op after Commit
 
-	var status string
-	err = tx.QueryRowContext(ctx, `SELECT status FROM api_keys WHERE id = ?`, id).Scan(&status)
+	var status, keyPrefix, created string
+	var userID int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT status, user_id, key_prefix, created_at FROM api_keys WHERE id = ?`, id,
+	).Scan(&status, &userID, &keyPrefix, &created)
 	if errors.Is(err, errNoRows) {
 		return VirtualKeyView{}, ErrNotFound
 	}
@@ -413,7 +414,15 @@ func (s *Store) UpdateVirtualKey(ctx context.Context, id int64, in VirtualKeyInp
 	}
 	s.InvalidatePolicies()
 	s.InvalidateKeyCache()
-	return s.GetVirtualKey(ctx, id)
+	// The updated row is rebuilt from the input the UPDATE just wrote, so an
+	// update runs no SELECT after its writes (plan v16 K12).
+	view := createdVirtualKeyView(id, userID, valid, keyPrefix, ts)
+	if created != "" {
+		if t, err := platform.ParseTS(created); err == nil {
+			view.CreatedAt = t
+		}
+	}
+	return view, nil
 }
 
 // RevokeVirtualKey is O30: soft revoke, idempotent, grants stay.
@@ -747,18 +756,69 @@ func newInternalUserEmail() (string, error) {
 type grantExec func(ctx context.Context, query string, args ...any) error
 
 // insertGrants writes the grant rows for a key inside an open transaction.
+// One INSERT per grant table carries every row (plan v16 K12): a key with 20
+// grants costs two statements, not twenty.
 func insertGrants(ctx context.Context, exec grantExec, keyID int64, scope VirtualKeyScopeInput) error {
-	for _, pmID := range scope.ProviderModelIDs {
-		if err := exec(ctx, `INSERT INTO api_key_provider_models(api_key_id, provider_model_id) VALUES(?,?)`, keyID, pmID); err != nil {
-			return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	for _, g := range []struct {
+		table string
+		col   string
+		ids   []int64
+	}{
+		{"api_key_provider_models", "provider_model_id", scope.ProviderModelIDs},
+		{"api_key_routing_rules", "rule_id", scope.RuleIDs},
+	} {
+		if len(g.ids) == 0 {
+			continue
 		}
-	}
-	for _, ruleID := range scope.RuleIDs {
-		if err := exec(ctx, `INSERT INTO api_key_routing_rules(api_key_id, rule_id) VALUES(?,?)`, keyID, ruleID); err != nil {
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO ` + g.table + `(api_key_id, ` + g.col + `) VALUES `)
+		args := make([]any, 0, len(g.ids)*2)
+		for i, id := range g.ids {
+			if i > 0 {
+				sb.WriteString(",")
+			}
+			sb.WriteString("(?,?)")
+			args = append(args, keyID, id)
+		}
+		if err := exec(ctx, sb.String(), args...); err != nil {
 			return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 		}
 	}
 	return nil
+}
+
+// createdVirtualKeyView builds the view of a key that was just inserted from
+// the validated input, so a create runs no SELECT after its writes (plan v16
+// K12). Grant ids are sorted like the table's ORDER BY col read.
+func createdVirtualKeyView(id, userID int64, valid VirtualKeyInput, prefix, ts string) VirtualKeyView {
+	createdAt, _ := platform.ParseTS(ts)
+	scope := VirtualKeyScopeView{
+		ProviderModelIDs: append([]int64(nil), valid.Scope.ProviderModelIDs...),
+		RuleIDs:          append([]int64(nil), valid.Scope.RuleIDs...),
+	}
+	slices.Sort(scope.ProviderModelIDs)
+	slices.Sort(scope.RuleIDs)
+	allowed := valid.AllowedIPs
+	if allowed == nil {
+		allowed = make([]string, 0)
+	}
+	return VirtualKeyView{
+		ID:           id,
+		UserID:       userID,
+		Name:         valid.Name,
+		APIKeyPrefix: prefix,
+		Status:       "active",
+		ExpiresAt:    valid.ExpiresAt,
+		Scope:        scope,
+		Limits: VirtualKeyLimitsView{
+			MaxTokens: valid.Limits.MaxTokens, MaxTokensPeriod: valid.Limits.MaxTokensPeriod,
+			MaxRequests: valid.Limits.MaxRequests, MaxRequestsPeriod: valid.Limits.MaxRequestsPeriod,
+			MaxIPs: valid.Limits.MaxIPs, MaxIPsPeriod: valid.Limits.MaxIPsPeriod,
+		},
+		AllowedIPs: append([]string(nil), allowed...),
+		CreatedAt:  createdAt,
+		UpdatedAt:  createdAt,
+	}
 }
 
 func (s *Store) grantIDs(ctx context.Context, table, col string, keyID int64) ([]int64, error) {

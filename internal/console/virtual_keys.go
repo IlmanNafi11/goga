@@ -161,10 +161,20 @@ func (k *Console) createVirtualKey(c fiber.Ctx) error {
 	if err != nil {
 		return k.failAccess(c, err)
 	}
-	view, err := k.getVirtualKey(c, issued.ID)
-	if err != nil {
-		return k.failAccess(c, err)
-	}
+	// CreateVirtualKey already returns the created row, so the response is
+	// built from it: no second GetVirtualKey after the write (plan v16 K12).
+	view := k.buildVirtualKeyView(access.VirtualKeyView{
+		ID:           issued.ID,
+		UserID:       issued.UserID,
+		Name:         issued.Name,
+		APIKeyPrefix: issued.APIKeyPrefix,
+		Status:       issued.Status,
+		ExpiresAt:    issued.ExpiresAt,
+		Scope:        issued.Scope,
+		Limits:       issued.Limits,
+		AllowedIPs:   issued.AllowedIPs,
+		CreatedAt:    issued.CreatedAt,
+	}, k.newVirtualKeyLookup(c))
 	c.Status(201)
 	return c.JSON(issuedVirtualKeyView{
 		ID:           view.ID,
