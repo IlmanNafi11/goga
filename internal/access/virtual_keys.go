@@ -440,13 +440,18 @@ func (s *Store) VirtualKeyPolicy(ctx context.Context, apiKeyID int64) (VirtualKe
 	s.polMu.RLock()
 	cached, ok := s.policies[apiKeyID]
 	gen := s.polGen
+	mostRecent := len(s.policyOrder) > 0 && s.policyOrder[len(s.policyOrder)-1] == apiKeyID
 	s.polMu.RUnlock()
 	if ok {
-		s.polMu.Lock()
-		if s.polGen == gen {
-			s.touchPolicyLocked(apiKeyID)
+		// A hit that is already the most recent needs no write lock; only a
+		// reorder takes it (plan v15 H12).
+		if !mostRecent {
+			s.polMu.Lock()
+			if s.polGen == gen {
+				s.touchPolicyLocked(apiKeyID)
+			}
+			s.polMu.Unlock()
 		}
-		s.polMu.Unlock()
 		return cached, nil
 	}
 

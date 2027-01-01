@@ -982,6 +982,38 @@ func TestVirtualKeyPolicyCacheBounded(t *testing.T) {
 	}
 }
 
+// A policy hit still updates the LRU order: touching an older key moves it to
+// the most-recent end, so the next eviction drops a different key (plan v15
+// H12 keeps this behaviour while skipping the write lock for the newest).
+func TestVirtualKeyPolicyHitRefreshesOrder(t *testing.T) {
+	s := newStore(t)
+	s.polMu.Lock()
+	for i := range policyCacheMax {
+		s.putPolicyLocked(0, int64(i+1), VirtualKeyPolicy{Name: "k" + strconv.Itoa(i)})
+	}
+	s.polMu.Unlock()
+	ctx := context.Background()
+	// Hit the oldest key (1): it must move to the most-recent end.
+	if _, err := s.VirtualKeyPolicy(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	s.polMu.RLock()
+	last := s.policyOrder[len(s.policyOrder)-1]
+	s.polMu.RUnlock()
+	if last != 1 {
+		t.Fatalf("most recent = %d, want 1 after a hit", last)
+	}
+	// Filling one more entry evicts key 2, not key 1.
+	s.polMu.Lock()
+	s.putPolicyLocked(0, policyCacheMax+1, VirtualKeyPolicy{Name: "new"})
+	_, kept1 := s.policies[1]
+	_, kept2 := s.policies[2]
+	s.polMu.Unlock()
+	if !kept1 || kept2 {
+		t.Fatalf("after hit: key1=%v key2=%v, want key1 kept and key2 evicted", kept1, kept2)
+	}
+}
+
 // E2: two concurrent misses on the same key both insert; the second insert
 // must not duplicate the LRU id, which would make one eviction wipe the cache.
 func TestVirtualKeyPolicyCacheOrderStaysUnique(t *testing.T) {
