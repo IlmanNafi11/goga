@@ -298,7 +298,7 @@ Checklist dari `plan.md §Routing v16`. Unit maju hanya bila proof command exit 
 - [x] **CP-V16-1** — `make verify && ./scripts/verify.sh && go test -race ./...` (setelah K1–K4)
 - [x] K5 — Hapus dead surface hook & state UI (S, none)
 - [x] K6 — Batch models endpoint + cache lintas dialog UI (M, K5)
-- [ ] K7 — Helper bersama DRY (hop, attempt, window query, pairing) (M, none)
+- [x] K7 — Helper bersama DRY (hop, attempt, window query, pairing) (M, none)
 - [ ] K8 — `providerExists` digabung ke query utama (S, none)
 - [ ] **CP-V16-2** — `make verify && ./scripts/verify.sh && (cd internal/console/ui && bun test tests) && go test -race ./...` (setelah K5–K8)
 - [ ] K9 — ErrorHandler memetakan kode yang benar + request_id (XS, none)

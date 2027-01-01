@@ -21,9 +21,10 @@ import { Pagination } from "@/components/ui/pagination"
 import { StatCard } from "@/components/ui/stat-card"
 import { EmptyState } from "@/components/ui/empty-state"
 import { GridTableHeader, TableCard } from "@/components/ui/table"
-import type { DashboardMetrics, LogRow, LogsSummary } from "@/lib/types"
+import type { DashboardMetrics, LogRow } from "@/lib/types"
 import { rowTokens, type LogsPage } from "@/lib/logs"
-import { useCursorList } from "@/hooks/useCursorList"
+import { useLogPagePairing } from "@/hooks/useLogPagePairing"
+import { buildWindowQuery } from "@/lib/logQuery"
 import { PAGE_SIZE } from "@/lib/constants"
 
 const TABLE_GRID =
@@ -179,7 +180,6 @@ export function Dashboard() {
   const [metricsLoading, setMetricsLoading] = React.useState(true)
   const [metricsError, setMetricsError] = React.useState(false)
 
-  const [total, setTotal] = React.useState<number | null>(null)
   const [updatedAt, setUpdatedAt] = React.useState<Date | null>(null)
 
   const loadMetrics = React.useCallback(async () => {
@@ -196,38 +196,29 @@ export function Dashboard() {
     }
   }, [])
 
-  const loadTotal = React.useCallback(async () => {
-    try {
-      const summary = await api<LogsSummary>("/logs/summary")
-      setTotal(summary.total_requests)
-    } catch {
-      setTotal(null)
-    }
-  }, [])
-
   const fetchLogsPage = React.useCallback(
-    async (cursor: string | null, size: number): Promise<LogsPage | null> => {
-      const qs = new URLSearchParams({ limit: String(size) })
-      if (cursor) qs.set("cursor", cursor)
-      return api<LogsPage>(`/logs?${qs.toString()}`)
-    },
+    async (cursor: string | null, size: number): Promise<LogsPage | null> =>
+      api<LogsPage>(`/logs?${buildWindowQuery(null, { limit: size, cursor }).toString()}`),
     [],
   )
 
-  const { rows, page, pageSize, hasNext, loading: tableLoading, error: tableError, pageLoading, refreshing, loadFirst, goToPage, runRefresh, setPageSize } =
-    useCursorList<LogRow>(fetchLogsPage, PAGE_SIZE)
+  const summaryQuery = React.useCallback(() => buildWindowQuery(null), [])
+
+  const {
+    rows, page, pageSize, hasNext, loading: tableLoading, error: tableError,
+    pageLoading, refreshing, total, loadFirst, goToPage, runRefresh, setPageSize,
+  } = useLogPagePairing<LogRow>({ fetchPage: fetchLogsPage, summaryQuery, initialPageSize: PAGE_SIZE })
 
   const loadAll = React.useCallback(
     async (size: number) => {
       const [metricsOk, tableOk] = await Promise.all([
         loadMetrics(),
         loadFirst(size),
-        loadTotal(),
       ])
       if (metricsOk && tableOk) setUpdatedAt(new Date())
       return metricsOk && tableOk
     },
-    [loadMetrics, loadFirst, loadTotal],
+    [loadMetrics, loadFirst],
   )
 
   React.useEffect(() => {

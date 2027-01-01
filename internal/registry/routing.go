@@ -268,6 +268,50 @@ func (s *Store) ruleExists(ctx context.Context, id int64) error {
 	return nil
 }
 
+// assembleHops turns one rule's hops, already ordered by position, into the
+// view's Target (position 0) and Fallbacks (1..N). A rule with no hop is an
+// invariant break, reported as store-unavailable like before.
+func assembleHops(ruleID int64, hops []RoutingHopView) (RoutingHopView, []RoutingHopView, error) {
+	if len(hops) == 0 {
+		return RoutingHopView{}, nil, fmt.Errorf("%w: routing rule %d has no target hop", ErrStoreUnavailable, ruleID)
+	}
+	fallbacks := make([]RoutingHopView, 0, len(hops)-1)
+	fallbacks = append(fallbacks, hops[1:]...)
+	return hops[0], fallbacks, nil
+}
+
+// hopsForRules reads every hop of the given rule ids in position order and
+// groups them per rule, preserving the query order (rule_id, position).
+func (s *Store) hopsForRules(ctx context.Context, ruleIDs []int64) (map[int64][]RoutingHopView, error) {
+	grouped := make(map[int64][]RoutingHopView, len(ruleIDs))
+	if len(ruleIDs) == 0 {
+		return grouped, nil
+	}
+	in, args := platform.InClause(ruleIDs)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT h.rule_id, h.provider_id, COALESCE(p.name, ''), p.id IS NULL, h.model
+		FROM routing_rule_hops h
+		LEFT JOIN providers p ON p.id = h.provider_id
+		WHERE h.rule_id IN (`+in+`)
+		ORDER BY h.rule_id, h.position`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ruleID int64
+		var hop RoutingHopView
+		if err := rows.Scan(&ruleID, &hop.ProviderID, &hop.ProviderName, &hop.ProviderMissing, &hop.Model); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		grouped[ruleID] = append(grouped[ruleID], hop)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return grouped, nil
+}
+
 // ListRules is O19: paginated routing rules ORDER BY id ASC, each with its
 // target hop and ordered fallbacks.
 func (s *Store) ListRules(ctx context.Context, page, pageSize int) (RoutingRulesPage, error) {
@@ -301,50 +345,20 @@ func (s *Store) ListRules(ctx context.Context, page, pageSize int) (RoutingRules
 
 	if len(rules) > 0 {
 		ruleIDs := make([]int64, len(rules))
-		index := make(map[int64]int, len(rules))
 		for i, rule := range rules {
 			ruleIDs[i] = rule.ID
-			index[rule.ID] = i
-			rules[i].Fallbacks = make([]RoutingHopView, 0)
 		}
-		in, args := platform.InClause(ruleIDs)
-		hopRows, err := s.db.QueryContext(ctx, `
-			SELECT h.rule_id, h.provider_id, COALESCE(p.name, ''), p.id IS NULL, h.model
-			FROM routing_rule_hops h
-			LEFT JOIN providers p ON p.id = h.provider_id
-			WHERE h.rule_id IN (`+in+`)
-			ORDER BY h.rule_id, h.position`, args...)
+		grouped, err := s.hopsForRules(ctx, ruleIDs)
 		if err != nil {
-			return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+			return RoutingRulesPage{}, err
 		}
-		hasTarget := make(map[int64]bool, len(rules))
-		for hopRows.Next() {
-			var ruleID int64
-			var hop RoutingHopView
-			if err := hopRows.Scan(&ruleID, &hop.ProviderID, &hop.ProviderName, &hop.ProviderMissing, &hop.Model); err != nil {
-				hopRows.Close()
-				return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		for i, rule := range rules {
+			target, fallbacks, err := assembleHops(rule.ID, grouped[rule.ID])
+			if err != nil {
+				return RoutingRulesPage{}, err
 			}
-			i, ok := index[ruleID]
-			if !ok {
-				continue
-			}
-			if !hasTarget[ruleID] {
-				rules[i].Target = hop
-				hasTarget[ruleID] = true
-				continue
-			}
-			rules[i].Fallbacks = append(rules[i].Fallbacks, hop)
-		}
-		if err := hopRows.Err(); err != nil {
-			hopRows.Close()
-			return RoutingRulesPage{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-		}
-		hopRows.Close()
-		for _, rule := range rules {
-			if !hasTarget[rule.ID] {
-				return RoutingRulesPage{}, fmt.Errorf("%w: routing rule %d has no target hop", ErrStoreUnavailable, rule.ID)
-			}
+			rules[i].Target = target
+			rules[i].Fallbacks = fallbacks
 		}
 	}
 	return RoutingRulesPage{Rules: rules, Total: total, Page: page, PageSize: pageSize}, nil
@@ -363,38 +377,30 @@ func (s *Store) GetRule(ctx context.Context, id int64) (RoutingRuleView, error) 
 		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
 
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT h.provider_id, COALESCE(p.name, ''), p.id IS NULL, h.model
-		FROM routing_rule_hops h
-		LEFT JOIN providers p ON p.id = h.provider_id
-		WHERE h.rule_id = ?
-		ORDER BY h.position`, id)
+	grouped, err := s.hopsForRules(ctx, []int64{id})
 	if err != nil {
-		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		return RoutingRuleView{}, err
 	}
-	defer rows.Close()
-
-	rule.Fallbacks = make([]RoutingHopView, 0)
-	first := true
-	for rows.Next() {
-		var hop RoutingHopView
-		if err := rows.Scan(&hop.ProviderID, &hop.ProviderName, &hop.ProviderMissing, &hop.Model); err != nil {
-			return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-		}
-		if first {
-			rule.Target = hop
-			first = false
-			continue
-		}
-		rule.Fallbacks = append(rule.Fallbacks, hop)
+	target, fallbacks, err := assembleHops(id, grouped[id])
+	if err != nil {
+		return RoutingRuleView{}, err
 	}
-	if err := rows.Err(); err != nil {
-		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-	}
-	if first {
-		return RoutingRuleView{}, fmt.Errorf("%w: routing rule %d has no target hop", ErrStoreUnavailable, id)
-	}
+	rule.Target = target
+	rule.Fallbacks = fallbacks
 	return rule, nil
+}
+
+// insertRuleHops writes the target at position 0 and the fallbacks at 1..N.
+func insertRuleHops(ctx context.Context, tx *platform.Tx, ruleID int64, in RoutingRuleInput, ts string) error {
+	hops := append([]RoutingHopInput{in.Target}, in.Fallbacks...)
+	for pos, hop := range hops {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO routing_rule_hops(rule_id, position, provider_id, model, created_at, updated_at) VALUES(?,?,?,?,?,?)`,
+			ruleID, pos, hop.ProviderID, hop.Model, ts, ts); err != nil {
+			return fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+	}
+	return nil
 }
 
 // CreateRule is O20: inserts the rule at position 0 (target) and its fallbacks
@@ -424,13 +430,8 @@ func (s *Store) CreateRule(ctx context.Context, in RoutingRuleInput) (RoutingRul
 	if err != nil {
 		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	hops := append([]RoutingHopInput{valid.Target}, valid.Fallbacks...)
-	for pos, hop := range hops {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO routing_rule_hops(rule_id, position, provider_id, model, created_at, updated_at) VALUES(?,?,?,?,?,?)`,
-			id, pos, hop.ProviderID, hop.Model, ts, ts); err != nil {
-			return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-		}
+	if err := insertRuleHops(ctx, tx, id, valid, ts); err != nil {
+		return RoutingRuleView{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		if platform.IsUniqueViolation(err) {
@@ -473,13 +474,8 @@ func (s *Store) UpdateRule(ctx context.Context, id int64, in RoutingRuleInput) (
 	if _, err := tx.ExecContext(ctx, `DELETE FROM routing_rule_hops WHERE rule_id = ?`, id); err != nil {
 		return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	hops := append([]RoutingHopInput{valid.Target}, valid.Fallbacks...)
-	for pos, hop := range hops {
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO routing_rule_hops(rule_id, position, provider_id, model, created_at, updated_at) VALUES(?,?,?,?,?,?)`,
-			id, pos, hop.ProviderID, hop.Model, ts, ts); err != nil {
-			return RoutingRuleView{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-		}
+	if err := insertRuleHops(ctx, tx, id, valid, ts); err != nil {
+		return RoutingRuleView{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		if platform.IsUniqueViolation(err) {

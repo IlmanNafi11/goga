@@ -12,6 +12,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 
+	"goga/internal/registry"
 	"goga/pkg/openaiapi"
 )
 
@@ -190,20 +191,30 @@ func (p *Proxy) openStream(ctx context.Context, c fiber.Ctx, st *requestState, b
 	return nil, false
 }
 
-// streamAttempt sends the request to one candidate and returns the open
-// upstream response (body still unread) or a transport error.
-func (p *Proxy) streamAttempt(ctx context.Context, c fiber.Ctx, st *requestState, body []byte, cand candidate) (*http.Response, error) {
+// sendAttempt books one attempt against a candidate: records the connection,
+// builds the upstream request and performs it, charging the failover state on
+// a transport error. Both the non-stream and the stream paths share it.
+func (p *Proxy) sendAttempt(ctx context.Context, st *requestState, body []byte, cand candidate, stream bool) (*http.Response, registry.Connection, error) {
 	conn := cand.conn
 	st.attempts++
 	st.conn = &conn
-	req, err := buildUpstreamRequest(ctx, st, body, cand, true)
+	req, err := buildUpstreamRequest(ctx, st, body, cand, stream)
 	if err != nil {
-		return nil, err
+		return nil, conn, err
 	}
-
 	resp, err := p.client.Do(req)
 	if err != nil {
 		p.fo.fail(conn.ID)
+		return nil, conn, err
+	}
+	return resp, conn, nil
+}
+
+// streamAttempt sends the request to one candidate and returns the open
+// upstream response (body still unread) or a transport error.
+func (p *Proxy) streamAttempt(ctx context.Context, c fiber.Ctx, st *requestState, body []byte, cand candidate) (*http.Response, error) {
+	resp, conn, err := p.sendAttempt(ctx, st, body, cand, true)
+	if err != nil {
 		return nil, err
 	}
 	if retryable(resp.StatusCode, nil) {

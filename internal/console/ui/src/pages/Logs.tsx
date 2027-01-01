@@ -10,9 +10,10 @@ import {
   requestType,
   type LogRange,
 } from "@/lib/format"
-import type { LogRow, LogsSummary } from "@/lib/types"
+import type { LogRow } from "@/lib/types"
 import { rowTokens, type LogsPage } from "@/lib/logs"
-import { useCursorList } from "@/hooks/useCursorList"
+import { useLogPagePairing } from "@/hooks/useLogPagePairing"
+import { buildWindowQuery } from "@/lib/logQuery"
 import { PAGE_SIZE } from "@/lib/constants"
 import { cn } from "@/lib/utils"
 import { PageContainer } from "@/components/layout/page-container"
@@ -97,7 +98,6 @@ export function Logs() {
   const customIncomplete =
     rangeParam === "custom" && (!DATE_RE.test(fromParam) || !DATE_RE.test(toParam) || fromParam > toParam)
 
-  const [total, setTotal] = React.useState<number | null>(null)
   const [detail, setDetail] = React.useState<LogRow | null>(null)
 
   const setFilter = (key: "status" | "range", value: string) => {
@@ -139,41 +139,16 @@ export function Logs() {
   const buildQuery = React.useCallback(
     (cursor: string | null, size: number): URLSearchParams | null => {
       if (!win) return null
-      const qs = new URLSearchParams({
-        limit: String(size),
-        from: win.from.toISOString(),
-        to: win.to.toISOString(),
-      })
-      if (statusParam === "success" || statusParam === "error") {
-        qs.set("status_group", statusParam)
-      }
-      if (cursor) qs.set("cursor", cursor)
-      return qs
+      const statusGroup = statusParam === "success" || statusParam === "error" ? statusParam : undefined
+      return buildWindowQuery(win, { limit: size, cursor, statusGroup })
     },
     [win, statusParam],
   )
 
   const summaryQuery = React.useCallback((): URLSearchParams | null => {
     if (!win) return null
-    return new URLSearchParams({
-      from: win.from.toISOString(),
-      to: win.to.toISOString(),
-    })
+    return buildWindowQuery(win)
   }, [win])
-
-  const loadSummary = React.useCallback(async () => {
-    const qs = summaryQuery()
-    if (!qs) {
-      setTotal(null)
-      return
-    }
-    try {
-      const summary = await api<LogsSummary>(`/logs/summary?${qs.toString()}`)
-      setTotal(summary.total_requests)
-    } catch {
-      setTotal(null)
-    }
-  }, [summaryQuery])
 
   const fetchPage = React.useCallback(
     async (cursor: string | null, size: number): Promise<LogsPage | null> => {
@@ -184,14 +159,14 @@ export function Logs() {
     [buildQuery],
   )
 
-  const { rows, page, pageSize, hasNext, loading, error, pageLoading, refreshing, loadFirst, goToPage, fetchCurrent, applyCurrent, runRefresh, setPageSize } =
-    useCursorList<LogRow>(fetchPage, PAGE_SIZE)
+  const {
+    rows, page, pageSize, hasNext, loading, error, pageLoading, refreshing, total,
+    loadFirst, loadSummary, goToPage, fetchCurrent, applyCurrent, runRefresh, setPageSize,
+  } = useLogPagePairing<LogRow>({ fetchPage, summaryQuery, initialPageSize: PAGE_SIZE })
 
   const reloadFirst = React.useCallback(async () => {
-    const ok = await loadFirst(pageSize)
-    if (!ok) setTotal(null)
-    else await loadSummary()
-  }, [loadFirst, loadSummary, pageSize])
+    await loadFirst(pageSize)
+  }, [loadFirst, pageSize])
 
   React.useEffect(() => {
     // Any filter change (which re-runs reloadFirst) closes an open detail sheet:

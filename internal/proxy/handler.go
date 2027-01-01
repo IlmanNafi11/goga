@@ -663,23 +663,14 @@ func buildUpstreamRequest(ctx context.Context, st *requestState, body []byte, ca
 // model field when the candidate came from a routing rule hop. Only errors
 // happen here; the caller decides failover from the status.
 func (p *Proxy) attempt(c fiber.Ctx, st *requestState, body []byte, cand candidate) upstreamResult {
-	conn := cand.conn
-	st.attempts++
-	st.conn = &conn
 	// Read idle deadline: an upstream that flushes headers and then stalls the
 	// body must not hold the request forever. The timer cancels the attempt's
 	// context when no body byte arrives for p.idleTimeout, so the read returns
 	// an error and the candidate fails over (K1).
 	ctx, cancel := context.WithCancel(c.Context())
 	defer cancel()
-	req, err := buildUpstreamRequest(ctx, st, body, cand, false)
+	resp, conn, err := p.sendAttempt(ctx, st, body, cand, false)
 	if err != nil {
-		return upstreamResult{conn: conn, err: err}
-	}
-
-	resp, err := p.client.Do(req)
-	if err != nil {
-		p.fo.fail(conn.ID)
 		return upstreamResult{conn: conn, err: err}
 	}
 	defer resp.Body.Close()
