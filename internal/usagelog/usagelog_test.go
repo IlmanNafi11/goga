@@ -418,6 +418,33 @@ func TestQueryStatusGroupIndex(t *testing.T) {
 	}
 }
 
+// The aggregate behind SummaryWindow is served by a covering index on
+// started_at: no table lookup per row (plan v15 H9). Without idx_rl_cover
+// SQLite falls back to idx_rl_started and reads every row.
+func TestSummaryAggregateUsesCoveringIndex(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	rows, err := s.db.Query(`EXPLAIN QUERY PLAN ` + summaryAggregateSQL +
+		` WHERE started_at >= ? AND started_at < ?`,
+		"2026-12-21T09:00:00.000Z", "2026-12-21T10:00:00.000Z")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan string
+	for rows.Next() {
+		var a, b, c int
+		var detail string
+		if err := rows.Scan(&a, &b, &c, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan += detail + "\n"
+	}
+	rows.Close()
+	if !strings.Contains(plan, "USING COVERING INDEX idx_rl_cover") {
+		t.Fatalf("aggregate plan = %q, want USING COVERING INDEX idx_rl_cover", plan)
+	}
+}
+
 // Enrichment columns (ADR-11): client IP, TTFT and user agent persist and read
 // back; zero/negative values are NULL.
 func TestQueryEnrichmentColumns(t *testing.T) {

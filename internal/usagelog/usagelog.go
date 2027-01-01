@@ -536,6 +536,18 @@ func windowWhere(from, to time.Time, toInclusive bool) (string, []any, error) {
 	return where, args, nil
 }
 
+// summaryAggregateSQL is the SummaryWindow aggregate. Every column it reads
+// is in idx_rl_cover (plan v15 H9), so the window is counted from the index
+// without a table lookup per row.
+const summaryAggregateSQL = `
+		SELECT COUNT(*),
+		       COALESCE(SUM(CASE WHEN status = 200 AND error_code = '' THEN 1 ELSE 0 END), 0),
+		       AVG(latency_ms),
+		       COALESCE(SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)), 0),
+		       COALESCE(SUM(COALESCE(prompt_tokens, 0)), 0),
+		       COALESCE(SUM(COALESCE(completion_tokens, 0)), 0)
+		FROM request_log`
+
 // SummaryWindowWithP95 is SummaryWindow with the p95 latency scan optional;
 // callers that only need aggregates (e.g. the previous-window comparison)
 // pass false to skip the extra query and leave P95LatencyMS at 0.
@@ -549,14 +561,7 @@ func (s *Store) SummaryWindowWithP95(ctx context.Context, from, to time.Time, wi
 	}
 	var out Summary
 	var avg *float64
-	err = s.db.QueryRowContext(ctx, `
-		SELECT COUNT(*),
-		       COALESCE(SUM(CASE WHEN status = 200 AND error_code = '' THEN 1 ELSE 0 END), 0),
-		       AVG(latency_ms),
-		       COALESCE(SUM(COALESCE(prompt_tokens, 0) + COALESCE(completion_tokens, 0)), 0),
-		       COALESCE(SUM(COALESCE(prompt_tokens, 0)), 0),
-		       COALESCE(SUM(COALESCE(completion_tokens, 0)), 0)
-		FROM request_log WHERE `+where, args...).
+	err = s.db.QueryRowContext(ctx, summaryAggregateSQL+` WHERE `+where, args...).
 		Scan(&out.TotalRequests, &out.SuccessRequests, &avg, &out.TotalTokens, &out.PromptTokens, &out.CompletionTokens)
 	if err != nil {
 		return Summary{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)

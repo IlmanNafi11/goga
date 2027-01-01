@@ -27,7 +27,7 @@ var schemaSQL string
 // Keep internal/platform/schema.sql byte-identical to docs/architecture/schema.sql
 // (TestSchemaMatchesDesign); a change there bumps this constant and ships as a
 // new migration step, never as an edit of an applied one.
-const schemaVersion = 9
+const schemaVersion = 10
 
 // SeedAdmin is called once after Open by the composition root: it seeds the
 // admin allowlist row from GOGA_BOOTSTRAP_ADMIN (email only, google_sub NULL).
@@ -216,6 +216,7 @@ func (d *DB) migrate() error {
 		{7, "v7-log-enrichment", d.migrateV6toV7},
 		{8, "v8-log-p95-index", d.migrateV7toV8},
 		{9, "v9-log-status-partial-index", d.migrateV8toV9},
+		{10, "v10-log-aggregate-filter-indexes", d.migrateV9toV10},
 	}
 	if !hasData {
 		// Empty file: schema.sql already is the current shape; record every
@@ -525,6 +526,13 @@ CREATE TABLE IF NOT EXISTS api_key_routing_rules (
 // the same query in index order. Idempotent: CREATE INDEX IF NOT EXISTS.
 func (d *DB) migrateV7toV8() error {
 	_, err := d.Exec(`CREATE INDEX IF NOT EXISTS idx_rl_latency_started ON request_log (latency_ms, started_at)`)
+	return err
+}
+
+// migrateV9toV10 adds the covering index behind SummaryWindow's aggregate
+// (plan v15 H9). Index-only, additive: CREATE INDEX IF NOT EXISTS.
+func (d *DB) migrateV9toV10() error {
+	_, err := d.Exec(`CREATE INDEX IF NOT EXISTS idx_rl_cover ON request_log (started_at, status, error_code, latency_ms, prompt_tokens, completion_tokens)`)
 	return err
 }
 
