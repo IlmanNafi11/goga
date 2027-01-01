@@ -25,6 +25,11 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+
+	"goga/internal/access"
+	"goga/internal/platform/platformtest"
+	"goga/internal/registry"
+	"goga/internal/usagelog"
 )
 
 type signer struct {
@@ -230,6 +235,85 @@ func (e *env) doWithCookie(method, path, cookie string) (*http.Response, map[str
 		_ = json.Unmarshal(raw, &v)
 	}
 	return resp, v
+}
+
+// K10: the console session caches the admin row for a short TTL, so a second
+// request with the same cookie costs no admin lookup; an admin row write drops
+// the entry so the next request reads it again.
+func TestAdminSessionCache(t *testing.T) {
+	db := platformtest.OpenCountingDB(t)
+	acc := access.New(db)
+	reg, err := registry.New(db, make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ul := usagelog.New(db, usagelog.Config{FlushInterval: 10 * time.Millisecond})
+	t.Cleanup(ul.Close)
+	secret := make([]byte, 32)
+	sess := NewCookieSession(acc, secret)
+	k, err := Mount(Deps{Access: acc, Registry: reg, UsageLog: ul, Session: sess, Secret: secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := fiber.New()
+	app.All("/admin/api/*", k.Handler())
+	app.All("/admin/api", k.Handler())
+	e := &env{t: t, app: app, access: acc, reg: reg, logs: ul, db: db}
+
+	ctx := context.Background()
+	if err := db.SeedAdmin(ctx, "admin@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	a, err := acc.GetAdminByEmail(ctx, "admin@example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := SessionCookieName + "=" + encodeSession(secret, sessionClaims{
+		ID: a.ID, Exp: time.Now().Add(time.Hour).Unix(),
+	})
+
+	before := db.QueryCount()
+	resp, v := e.doWithCookie(http.MethodGet, "/admin/api/me", cookie)
+	if resp.StatusCode != 200 || v["email"] != "admin@example.com" {
+		t.Fatalf("first /me = %d %v", resp.StatusCode, v)
+	}
+	if used := db.QueryCount() - before; used != 1 {
+		t.Fatalf("first request ran %d statements, want 1 (the admin lookup)", used)
+	}
+
+	before = db.QueryCount()
+	resp, v = e.doWithCookie(http.MethodGet, "/admin/api/me", cookie)
+	if resp.StatusCode != 200 || v["email"] != "admin@example.com" {
+		t.Fatalf("second /me = %d %v", resp.StatusCode, v)
+	}
+	if used := db.QueryCount() - before; used != 0 {
+		t.Fatalf("second request ran %d statements, want 0 (served from the cache)", used)
+	}
+
+	// A write to the admin row drops the cached entry, so the next request
+	// pays for the lookup again and reads the new value.
+	if err := acc.BindGoogleSub(ctx, a.ID, "google-sub-k10"); err != nil {
+		t.Fatalf("BindGoogleSub: %v", err)
+	}
+	// The write path in Mount wires this callback; calling it is what
+	// BindGoogleSub's caller does after the row changes.
+	if k.google.cfg.OnAdminWrite == nil {
+		t.Fatal("Mount did not wire the admin-write invalidation callback")
+	}
+	k.google.cfg.OnAdminWrite(a.ID)
+	before = db.QueryCount()
+	resp, v = e.doWithCookie(http.MethodGet, "/admin/api/me", cookie)
+	if resp.StatusCode != 200 {
+		t.Fatalf("/me after write = %d %v", resp.StatusCode, v)
+	}
+	if used := db.QueryCount() - before; used != 1 {
+		t.Fatalf("request after an admin write ran %d statements, want 1", used)
+	}
+	// The freshly cached row carries the bound subject.
+	got, ok := sess.cachedAdmin(a.ID)
+	if !ok || got.Subject != "google-sub-k10" {
+		t.Fatalf("cached admin after write = %+v (ok=%v), want the bound subject", got, ok)
+	}
 }
 
 // The start route redirects to Google's authorize URL with PKCE/state/nonce.

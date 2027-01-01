@@ -68,6 +68,13 @@ func Mount(d Deps) (*Console, error) {
 	if len(d.Google.Secret) == 0 {
 		d.Google.Secret = d.Secret
 	}
+	// An admin row write (BindGoogleSub) drops the session's cached row, so
+	// the next request sees the bound Google sub (plan v16 K10).
+	if d.Google.OnAdminWrite == nil {
+		if cs, ok := d.Session.(*CookieSession); ok {
+			d.Google.OnAdminWrite = cs.invalidateAdmin
+		}
+	}
 	return &Console{deps: d, google: NewGoogleAuth(d.Google)}, nil
 }
 
