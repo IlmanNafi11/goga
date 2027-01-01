@@ -888,6 +888,65 @@ func TestValidateGrantsBatchQueries(t *testing.T) {
 	}
 }
 
+// K8: the provider existence check rides on the main query, so looking up a
+// model under an unknown provider costs one statement and still reports
+// ErrNotFound. The same holds for the other model entry points.
+func TestFindModelIDUnknownProvider(t *testing.T) {
+	db := platformtest.OpenCountingDB(t)
+	s, err := New(db, testKey)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+
+	before := db.QueryCount()
+	if _, err := s.FindModelID(ctx, 9999, "gpt-4o"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("FindModelID unknown provider = %v, want ErrNotFound", err)
+	}
+	if used := db.QueryCount() - before; used != 1 {
+		t.Fatalf("FindModelID unknown provider ran %d statements, want 1", used)
+	}
+
+	before = db.QueryCount()
+	if _, err := s.ListModels(ctx, 9999, 1, 10); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ListModels unknown provider = %v, want ErrNotFound", err)
+	}
+	if used := db.QueryCount() - before; used != 1 {
+		t.Fatalf("ListModels unknown provider ran %d statements, want 1", used)
+	}
+
+	before = db.QueryCount()
+	if _, err := s.AddModel(ctx, 9999, ModelInput{Model: "x"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("AddModel unknown provider = %v, want ErrNotFound", err)
+	}
+	if used := db.QueryCount() - before; used != 1 {
+		t.Fatalf("AddModel unknown provider ran %d statements, want 1", used)
+	}
+
+	// Unknown provider vs unknown model stay distinguishable on the failure
+	// path, where the extra existence lookup is allowed to run.
+	if _, err := s.UpdateModel(ctx, 9999, 1, ModelInput{Model: "x"}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpdateModel unknown provider = %v, want ErrNotFound", err)
+	}
+	if err := s.DeleteModel(ctx, 9999, 1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("DeleteModel unknown provider = %v, want ErrNotFound", err)
+	}
+
+	p, err := s.SaveProvider(ctx, 0, "models", "https://api.example.com/v1", nil)
+	if err != nil {
+		t.Fatalf("SaveProvider: %v", err)
+	}
+	if _, err := s.FindModelID(ctx, p.ID, "missing"); !errors.Is(err, ErrModelNotFound) {
+		t.Fatalf("FindModelID unknown model = %v, want ErrModelNotFound", err)
+	}
+	if _, err := s.UpdateModel(ctx, p.ID, 99999, ModelInput{Model: "x"}); !errors.Is(err, ErrModelNotFound) {
+		t.Fatalf("UpdateModel unknown model = %v, want ErrModelNotFound", err)
+	}
+	if err := s.DeleteModel(ctx, p.ID, 99999); !errors.Is(err, ErrModelNotFound) {
+		t.Fatalf("DeleteModel unknown model = %v, want ErrModelNotFound", err)
+	}
+}
+
 // K2: a refs reload that fails must keep the last valid map and report the
 // error, so the proxy can answer 503 instead of treating every grant as
 // dangling (403 model_not_allowed).

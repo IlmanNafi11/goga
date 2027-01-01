@@ -44,27 +44,18 @@ func discoveryFailure(providerID int64, total int, code, message string) ModelDi
 	}
 }
 
-func modelTotal(ctx context.Context, s *Store, providerID int64) (int, error) {
-	var n int64
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM provider_models WHERE provider_id = ?`, providerID).Scan(&n)
-	if err != nil {
-		return 0, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
-	}
-	return int(n), nil
-}
-
 // DiscoverModels fetches one provider's /models through one enabled connection
 // and fully synchronises provider_models in one transaction. Rows present on
 // both sides are untouched, so manual context/costs survive. It never writes
 // request_log and never changes proxy cooldown state.
 func (s *Store) DiscoverModels(ctx context.Context, providerID int64) (ModelDiscovery, error) {
-	if err := s.providerExists(ctx, providerID); err != nil {
-		return ModelDiscovery{}, err
-	}
-	total, err := modelTotal(ctx, s, providerID)
+	// The provider's existence and its model count come back from one
+	// statement (plan v16 K8); a missing provider is ErrNotFound.
+	total64, err := s.providerModelTotal(ctx, providerID)
 	if err != nil {
 		return ModelDiscovery{}, err
 	}
+	total := int(total64)
 
 	conns, err := s.probeConnections(ctx, providerID)
 	if err != nil {

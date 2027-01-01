@@ -49,14 +49,20 @@ func (s *Store) ProbeModel(ctx context.Context, providerID int64, model string) 
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("%w: %v", ErrValidation, err)
 	}
-	if err := s.providerExists(ctx, providerID); err != nil {
-		return ProbeResult{}, err
+	// One statement answers both "does the provider exist" and "is the model
+	// registered under it", so a probe of an unknown provider costs one query
+	// instead of two (plan v16 K8).
+	var providerOK, modelOK bool
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT EXISTS (SELECT 1 FROM providers WHERE id = ?),
+		       EXISTS (SELECT 1 FROM provider_models WHERE provider_id = ? AND model = ? COLLATE NOCASE)`,
+		providerID, providerID, model).Scan(&providerOK, &modelOK); err != nil {
+		return ProbeResult{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
-	ok, err := s.modelRegistered(ctx, providerID, model)
-	if err != nil {
-		return ProbeResult{}, err
+	if !providerOK {
+		return ProbeResult{}, ErrNotFound
 	}
-	if !ok {
+	if !modelOK {
 		return ProbeResult{}, ErrModelNotFound
 	}
 
