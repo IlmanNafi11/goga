@@ -174,6 +174,11 @@ CREATE INDEX IF NOT EXISTS idx_rl_success ON request_log (started_at, request_id
 -- kolom yang dibaca ada di indeks ini, jadi window dihitung dari indeks tanpa
 -- lookup per baris (v10, plan v15 H9).
 CREATE INDEX IF NOT EXISTS idx_rl_cover ON request_log (started_at, status, error_code, latency_ms, prompt_tokens, completion_tokens);
+-- Filter model dan error_code (O8) pada window started_at: filter + urutan
+-- halaman (started_at, request_id) dilayani satu indeks, tanpa sort temp
+-- (v10, plan v15 H10).
+CREATE INDEX IF NOT EXISTS idx_rl_model_started ON request_log (model, started_at, request_id);
+CREATE INDEX IF NOT EXISTS idx_rl_error_code_started ON request_log (error_code, started_at, request_id);
 
 -- Purge retensi 1 hari (Usage Log, tiap menit, batch):
 -- DELETE FROM request_log WHERE request_id IN

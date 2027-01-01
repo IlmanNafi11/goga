@@ -383,9 +383,15 @@ func TestQueryStatusGroup(t *testing.T) {
 func TestQueryStatusGroupIndex(t *testing.T) {
 	s := newStore(t, nil)
 	defer s.Close()
-	cases := []struct{ group, index string }{
-		{"error", "idx_rl_error"},
-		{"success", "idx_rl_success"},
+	cases := []struct {
+		group   string
+		wantAny []string
+	}{
+		{"error", []string{"idx_rl_error"}},
+		// The v10 covering index (error_code, started_at, request_id) also
+		// serves the success predicate, so SQLite may pick it instead of the
+		// v9 partial index. Either is index-driven without a temp sort.
+		{"success", []string{"idx_rl_success", "idx_rl_error_code_started"}},
 	}
 	for _, c := range cases {
 		// The query shape Query builds for a status_group filter over a window.
@@ -394,7 +400,7 @@ func TestQueryStatusGroupIndex(t *testing.T) {
 			where = "status = 200 AND error_code = ''"
 		}
 		rows, err := s.db.Query(`EXPLAIN QUERY PLAN SELECT request_id FROM request_log
-			WHERE ` + where + ` AND started_at <= ?
+			WHERE `+where+` AND started_at <= ?
 			ORDER BY started_at DESC, request_id DESC LIMIT 51`, "2026-12-21T09:00:00.000Z")
 		if err != nil {
 			t.Fatal(err)
@@ -409,11 +415,56 @@ func TestQueryStatusGroupIndex(t *testing.T) {
 			plan += detail + "\n"
 		}
 		rows.Close()
-		if !strings.Contains(plan, c.index) {
-			t.Fatalf("%s plan = %q, want %s", c.group, plan, c.index)
+		matched := false
+		for _, name := range c.wantAny {
+			if strings.Contains(plan, name) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Fatalf("%s plan = %q, want one of %v", c.group, plan, c.wantAny)
 		}
 		if strings.Contains(plan, "TEMP B-TREE") {
-			t.Fatalf("%s plan sorts instead of using %s: %q", c.group, c.index, plan)
+			t.Fatalf("%s plan sorts instead of using an index: %q", c.group, plan)
+		}
+	}
+}
+
+// The model and error_code filters are served by composite indexes on
+// (model, started_at) and (error_code, started_at): the filter and the
+// started_at order come from one index, with no temp b-tree (plan v15 H10).
+func TestQueryPlanModelAndErrorCode(t *testing.T) {
+	s := newStore(t, nil)
+	defer s.Close()
+	cases := []struct {
+		filter, arg, wantIndex string
+	}{
+		{"model = ?", "m", "idx_rl_model_started"},
+		{"error_code = ?", "provider_unavailable", "idx_rl_error_code_started"},
+	}
+	for _, c := range cases {
+		rows, err := s.db.Query(`EXPLAIN QUERY PLAN SELECT request_id, started_at FROM request_log
+			WHERE `+c.filter+` AND started_at <= ?
+			ORDER BY started_at DESC, request_id DESC LIMIT 51`, c.arg, "2026-12-21T09:00:00.000Z")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan string
+		for rows.Next() {
+			var a, b, cc int
+			var detail string
+			if err := rows.Scan(&a, &b, &cc, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan += detail + "\n"
+		}
+		rows.Close()
+		if !strings.Contains(plan, c.wantIndex) {
+			t.Fatalf("%s plan = %q, want index %s", c.filter, plan, c.wantIndex)
+		}
+		if strings.Contains(plan, "TEMP B-TREE") {
+			t.Fatalf("%s plan sorts instead of using %s: %q", c.filter, c.wantIndex, plan)
 		}
 	}
 }
@@ -424,7 +475,7 @@ func TestQueryStatusGroupIndex(t *testing.T) {
 func TestSummaryAggregateUsesCoveringIndex(t *testing.T) {
 	s := newStore(t, nil)
 	defer s.Close()
-	rows, err := s.db.Query(`EXPLAIN QUERY PLAN ` + summaryAggregateSQL +
+	rows, err := s.db.Query(`EXPLAIN QUERY PLAN `+summaryAggregateSQL+
 		` WHERE started_at >= ? AND started_at < ?`,
 		"2026-12-21T09:00:00.000Z", "2026-12-21T10:00:00.000Z")
 	if err != nil {

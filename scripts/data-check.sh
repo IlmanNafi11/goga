@@ -548,6 +548,8 @@ v10 = sqlite3.connect(v10db)
 v10.execute("PRAGMA foreign_keys=ON")
 v10.executescript(schema)
 v10.execute("DROP INDEX idx_rl_cover")
+v10.execute("DROP INDEX idx_rl_model_started")
+v10.execute("DROP INDEX idx_rl_error_code_started")
 v10.execute("DELETE FROM schema_migrations WHERE version = 10")
 v10.execute("INSERT INTO users (email,name,is_active,created_at,updated_at) VALUES (?,?,?,?,?)",
             ("v9@example.com", None, 1, now, now))
@@ -561,16 +563,19 @@ v10.close()
 shutil.copy2(v10db, v10db + ".bak-9")
 m10 = sqlite3.connect(v10db)
 m10.execute("CREATE INDEX IF NOT EXISTS idx_rl_cover ON request_log (started_at, status, error_code, latency_ms, prompt_tokens, completion_tokens)")
+m10.execute("CREATE INDEX IF NOT EXISTS idx_rl_model_started ON request_log (model, started_at, request_id)")
+m10.execute("CREATE INDEX IF NOT EXISTS idx_rl_error_code_started ON request_log (error_code, started_at, request_id)")
 m10.commit()
-check("v9->v10 migration creates idx_rl_cover",
-      m10.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_rl_cover'").fetchone()[0] == 1)
+check("v9->v10 migration creates idx_rl_cover, idx_rl_model_started and idx_rl_error_code_started",
+      {"idx_rl_cover", "idx_rl_model_started", "idx_rl_error_code_started"} <=
+      {r[0] for r in m10.execute("SELECT name FROM sqlite_master WHERE type='index'")})
 check("v9->v10 migration keeps old request_log row",
       m10.execute("SELECT latency_ms FROM request_log WHERE request_id='req_V9OLD'").fetchone()[0] == 412)
 m10.close()
 shutil.copy2(v10db + ".bak-9", v10db)
 mc10 = sqlite3.connect(v10db)
-check("v10 rollback restore removes idx_rl_cover",
-      mc10.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_rl_cover'").fetchone()[0] == 0)
+check("v10 rollback restore removes the v10 indexes",
+      mc10.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_rl_cover','idx_rl_model_started','idx_rl_error_code_started')").fetchone()[0] == 0)
 mc10.close()
 
 shutil.rmtree(tmp)

@@ -678,9 +678,10 @@ func TestMigrateV8toV9(t *testing.T) {
 	}
 }
 
-// A v9 database (request_log without the covering index) migrates to v10:
-// idx_rl_cover is created, existing rows are untouched, and a .bak-10 backup
-// is written (plan v15 H9).
+// A v9 database (request_log without the v10 indexes) migrates to v10:
+// idx_rl_cover, idx_rl_model_started and idx_rl_error_code_started are
+// created, existing rows are untouched, and a .bak-10 backup is written
+// (plan v15 H9, H10).
 func TestMigrateV9toV10(t *testing.T) {
 	path := tempDBPath(t)
 	open(t, path).Close()
@@ -691,6 +692,8 @@ func TestMigrateV9toV10(t *testing.T) {
 	}
 	for _, s := range []string{
 		`DROP INDEX idx_rl_cover`,
+		`DROP INDEX idx_rl_model_started`,
+		`DROP INDEX idx_rl_error_code_started`,
 		`DELETE FROM schema_migrations WHERE version = 10`,
 		`INSERT INTO users(email,name,is_active,created_at,updated_at) VALUES ('dev@example.com','Dev',1,'2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`,
 		`INSERT INTO api_keys(user_id,name,key_hash,key_prefix,status,expires_at,created_at,updated_at) VALUES (1,'laptop','` + strings.Repeat("b", 64) + `','sk-goga-8Qm2','active',NULL,'2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`,
@@ -708,7 +711,7 @@ func TestMigrateV9toV10(t *testing.T) {
 	if n := count(t, db, `SELECT COUNT(*) FROM schema_migrations WHERE version = 10`); n != 1 {
 		t.Fatalf("schema_migrations v10 = %d, want 1", n)
 	}
-	for _, name := range []string{"idx_rl_cover"} {
+	for _, name := range []string{"idx_rl_cover", "idx_rl_model_started", "idx_rl_error_code_started"} {
 		if n := count(t, db, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?`, name); n != 1 {
 			t.Fatalf("%s missing after v9->v10 migration", name)
 		}

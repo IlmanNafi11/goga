@@ -529,11 +529,21 @@ func (d *DB) migrateV7toV8() error {
 	return err
 }
 
-// migrateV9toV10 adds the covering index behind SummaryWindow's aggregate
-// (plan v15 H9). Index-only, additive: CREATE INDEX IF NOT EXISTS.
+// migrateV9toV10 adds the covering index behind SummaryWindow's aggregate and
+// the composite indexes behind the model and error_code filters (plan v15
+// H9, H10). Index-only, additive: CREATE INDEX IF NOT EXISTS.
 func (d *DB) migrateV9toV10() error {
-	_, err := d.Exec(`CREATE INDEX IF NOT EXISTS idx_rl_cover ON request_log (started_at, status, error_code, latency_ms, prompt_tokens, completion_tokens)`)
-	return err
+	steps := []string{
+		`CREATE INDEX IF NOT EXISTS idx_rl_cover ON request_log (started_at, status, error_code, latency_ms, prompt_tokens, completion_tokens)`,
+		`CREATE INDEX IF NOT EXISTS idx_rl_model_started ON request_log (model, started_at, request_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_rl_error_code_started ON request_log (error_code, started_at, request_id)`,
+	}
+	for _, s := range steps {
+		if _, err := d.Exec(s); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // migrateV8toV9 adds the two partial indexes behind O8's status_group filter.
