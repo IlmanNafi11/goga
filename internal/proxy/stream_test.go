@@ -428,6 +428,91 @@ func TestSSEDoneTextInsideTokenNotTerminator(t *testing.T) {
 	}
 }
 
+// G10: usageFromEvent only parses JSON when the line contains a "usage" key,
+// and isDoneEvent only matches the exact [DONE] payload. The fast gate must
+// not change any result, including a token whose content contains "usage".
+func TestSSEUsageFromEventGate(t *testing.T) {
+	cases := []struct {
+		name    string
+		line    string
+		wantOK  bool
+		wantTok int
+	}{
+		{"usage present", `data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":3,"total_tokens":12}}`, true, 12},
+		{"no usage key", `data: {"choices":[{"delta":{"content":"hello"}}]}`, false, 0},
+		{"usage inside content is not a usage object", `data: {"choices":[{"delta":{"content":"usage"}}]}`, false, 0},
+		{"usage as part of another key", `data: {"x_usage":1}`, false, 0},
+		{"not a data line", `event: message`, false, 0},
+		{"done", `data: [DONE]`, false, 0},
+	}
+	for _, c := range cases {
+		u, ok := usageFromEvent([]byte(c.line + "\n"))
+		if ok != c.wantOK || u.TotalTokens != c.wantTok {
+			t.Fatalf("%s: usageFromEvent = (%+v, %v), want ok=%v total=%d", c.name, u, ok, c.wantOK, c.wantTok)
+		}
+	}
+}
+
+func TestSSEIsDoneEventGate(t *testing.T) {
+	cases := []struct {
+		line string
+		want bool
+	}{
+		{"data: [DONE]\n", true},
+		{"data:[DONE]\n", true},
+		{"  data:   [DONE]  \n", true},
+		{"data: {\"choices\":[{\"delta\":{\"content\":\"see [DONE] here\"}}]}\n", false},
+		{"data: [DONE]x\n", false},
+		{"event: done\n", false},
+		{"data: \n", false},
+	}
+	for _, c := range cases {
+		if got := isDoneEvent([]byte(c.line)); got != c.want {
+			t.Fatalf("isDoneEvent(%q) = %v, want %v", c.line, got, c.want)
+		}
+	}
+}
+
+// G10: one forwarded SSE line costs a scan, no JSON parse, no allocation.
+func BenchmarkSSE(b *testing.B) {
+	line := []byte("data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if _, ok := usageFromEvent(line); ok {
+			b.Fatal("content line reported usage")
+		}
+		if isDoneEvent(line) {
+			b.Fatal("content line reported done")
+		}
+	}
+}
+
+// G10: a fake "usage" token inside content must not be mistaken for a usage
+// object, and the stream is forwarded byte-identically.
+func TestSSEUsageGateForwardedIntact(t *testing.T) {
+	ev := "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"usage\"},\"finish_reason\":null}]}\n\n"
+	up := &stubProvider{handler: func(w http.ResponseWriter, r *http.Request) {
+		writeSSE(w, ev, "data: [DONE]\n\n")
+	}}
+	srv := httptest.NewServer(up)
+	defer srv.Close()
+	e := newEnv(t)
+	e.addProvider(localURL(srv.URL)+"/v1", "sk-up-123456789")
+	base := e.serve()
+
+	resp := ssePost(t, base, streamBody, e.bearer())
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(body), `"content":"usage"`) {
+		t.Fatalf("stream body = %q, want the content token intact", body)
+	}
+	row := e.waitLog(1)[0]
+	if row["prompt_tokens"] != nil || row["completion_tokens"] != nil {
+		t.Fatalf("fake usage token logged as usage: %v", row)
+	}
+}
+
 // E7: a line longer than the 4 KB read buffer must be forwarded intact, so
 // the ReadSlice fast path needs a fallback for bufio.ErrBufferFull.
 func TestSSELongLineForwardedIntact(t *testing.T) {

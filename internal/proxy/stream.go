@@ -214,25 +214,38 @@ func (p *Proxy) streamAttempt(ctx context.Context, c fiber.Ctx, st *requestState
 	return resp, nil
 }
 
+var (
+	sseDataPrefix = []byte("data:")
+	sseDone       = []byte("[DONE]")
+	// sseUsageKey is the JSON key a usage object always carries; most chunks
+	// do not, so the gate skips a JSON parse per line (plan v14 G10).
+	sseUsageKey = []byte(`"usage"`)
+)
+
 // isDoneEvent reports whether an SSE line is the [DONE] terminator, matching
 // the payload exactly rather than by substring: a token whose content contains
 // "[DONE]" must not be mistaken for the end of the stream.
 func isDoneEvent(line []byte) bool {
-	payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+	payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), sseDataPrefix)
 	if !ok {
 		return false
 	}
-	return bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]"))
+	return bytes.Equal(bytes.TrimSpace(payload), sseDone)
 }
 
-// usageFromEvent extracts usage from one SSE data line when present.
+// usageFromEvent extracts usage from one SSE data line when present. The JSON
+// is parsed only when the line carries a "usage" key; a line without one (the
+// common case) costs a byte scan and no allocation.
 func usageFromEvent(line []byte) (openaiapi.Usage, bool) {
-	payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+	payload, ok := bytes.CutPrefix(bytes.TrimSpace(line), sseDataPrefix)
 	if !ok {
 		return openaiapi.Usage{}, false
 	}
 	payload = bytes.TrimSpace(payload)
-	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+	if len(payload) == 0 || bytes.Equal(payload, sseDone) {
+		return openaiapi.Usage{}, false
+	}
+	if !bytes.Contains(payload, sseUsageKey) {
 		return openaiapi.Usage{}, false
 	}
 	var v struct {
