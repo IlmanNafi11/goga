@@ -575,10 +575,10 @@ func (s *Store) ListAvailableModels() ([]string, error) {
 }
 
 // loadAvailableModels reads the two O25 sources once per generation.
-func (s *Store) loadAvailableModels(context.Context) ([]string, error) {
+func (s *Store) loadAvailableModels(ctx context.Context) ([]string, error) {
 	ids := make([]string, 0)
 	seen := make(map[string]struct{})
-	rows, err := s.db.Query(`SELECT identifier FROM routing_rules ORDER BY identifier`)
+	rows, err := s.db.QueryContext(ctx, `SELECT identifier FROM routing_rules ORDER BY identifier`)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}
@@ -601,7 +601,7 @@ func (s *Store) loadAvailableModels(context.Context) ([]string, error) {
 	sort.Strings(ids)
 
 	modelIDs := make([]string, 0)
-	rows, err = s.db.Query(`SELECT model FROM provider_models ORDER BY model`)
+	rows, err = s.db.QueryContext(ctx, `SELECT model FROM provider_models ORDER BY model`)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
 	}

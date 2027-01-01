@@ -306,8 +306,8 @@ func (s *Store) ProviderModelRefsByID() map[int64]ModelRef {
 	return s.refs.get(s.generationNow()).byID
 }
 
-func (s *Store) loadModelRefs(context.Context) (modelRefIndex, error) {
-	rows, err := s.db.Query(`SELECT id, provider_id, model FROM provider_models ORDER BY id`)
+func (s *Store) loadModelRefs(ctx context.Context) (modelRefIndex, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, provider_id, model FROM provider_models ORDER BY id`)
 	if err != nil {
 		return modelRefIndex{}, err
 	}

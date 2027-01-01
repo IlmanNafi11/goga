@@ -1057,3 +1057,23 @@ func TestProbeWeightsKeptAcrossProviders(t *testing.T) {
 		}
 	}
 }
+
+// The snapshot loaders honour the load context, so a stuck query cannot hold
+// the single-flight lock past the reload timeout (plan v15 H2).
+func TestLoadModelRefsContext(t *testing.T) {
+	s := newStore(t)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if _, err := s.loadModelRefs(ctx); err == nil || !strings.Contains(err.Error(), context.DeadlineExceeded.Error()) {
+		t.Fatalf("loadModelRefs with expired ctx = %v, want a context deadline error", err)
+	}
+}
+
+func TestLoadAvailableModelsContext(t *testing.T) {
+	s := newStore(t)
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if _, err := s.loadAvailableModels(ctx); err == nil || !strings.Contains(err.Error(), context.DeadlineExceeded.Error()) {
+		t.Fatalf("loadAvailableModels with expired ctx = %v, want a context deadline error", err)
+	}
+}
