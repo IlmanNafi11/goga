@@ -253,4 +253,5 @@ Checklist dari `plan.md §Routing v13`. Unit maju hanya bila proof command exit 
 - [x] G5 — Cache `ValidateAPIKey` (hash → Principal, TTL 30 s) (S, none)
 - [x] G6 — Cache `ListAvailableModels` per generasi registry (S, G3)
 - [x] G7 — Partial index `request_log` untuk `status_group` (migrasi v9) (M, none)
+- [x] G8 — `ProviderModelRefs` by-id map + `scopeDecision` lookup langsung (M, G2, G3, G6)
 - [x] G13 — `candidates` rule path: hapus alokasi per hop + filter tanpa subset (S, G1)

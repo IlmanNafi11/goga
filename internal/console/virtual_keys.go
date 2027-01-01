@@ -252,17 +252,12 @@ func (l *virtualKeyLookup) providers(providerIDs []int64) map[int64]string {
 	return l.providerNames
 }
 
-// refs returns the provider_models.id -> ref map, loading it on first use.
+// refs returns the provider_models.id -> ref map from the registry's cached
+// by-id index, loaded on first use.
 func (l *virtualKeyLookup) refs() map[int64]registry.ModelRef {
 	if l.loaded&lookupLoadedRefs == 0 {
 		l.loaded |= lookupLoadedRefs
-		refs := l.registry.ProviderModelRefs()
-		if len(refs) > 0 {
-			l.refByID = make(map[int64]registry.ModelRef, len(refs))
-			for _, r := range refs {
-				l.refByID[r.ID] = r
-			}
-		}
+		l.refByID = l.registry.ProviderModelRefsByID()
 	}
 	return l.refByID
 }

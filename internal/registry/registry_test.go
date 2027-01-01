@@ -805,6 +805,17 @@ func TestProviderModelRefsCacheInvalidated(t *testing.T) {
 	if got := s.ProviderModelRefs(); len(got) != 2 || len(old) != 1 {
 		t.Fatalf("reload = %+v, old = %+v; want a new slice, old untouched", got, old)
 	}
+	// The by-id map is built with the slice and swapped by the same reload.
+	byID := s.ProviderModelRefsByID()
+	if len(byID) != 2 || byID[m2.ID].Model != "gpt-4o-mini" {
+		t.Fatalf("by-id map = %+v, want the two current models", byID)
+	}
+	if _, stale := byID[m1.ID]; stale {
+		t.Fatalf("by-id map kept deleted model %d", m1.ID)
+	}
+	if again := s.ProviderModelRefsByID(); len(again) != len(byID) {
+		t.Fatalf("by-id map changed without a write")
+	}
 }
 
 // Snapshot returns the cached slice without copying (copy-on-write, O3): two
