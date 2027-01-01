@@ -131,9 +131,6 @@ func (d *DB) Close() error {
 	return d.DB.Close()
 }
 
-// Path returns the database file path.
-func (d *DB) Path() string { return d.path }
-
 // Open opens (creating if needed) the SQLite file, sets the pragmas
 // (WAL, busy_timeout 5000, foreign_keys ON, synchronous NORMAL), backs up the
 // file before applying a pending migration, then applies the schema
