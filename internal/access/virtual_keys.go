@@ -706,19 +706,28 @@ func decodeAllowedIPs(raw *string) ([]netip.Prefix, error) {
 	if raw == nil || *raw == "" {
 		return nil, nil
 	}
+	_, prefixes, err := parseAllowedIPsJSON(*raw)
+	return prefixes, err
+}
+
+// parseAllowedIPsJSON decodes the stored allowed_ips_json column and validates
+// every entry with the same parser the write path uses (plan v14 G11), so a
+// hand-edited or corrupted row is rejected at load instead of reaching the
+// proxy as a policy that silently matches nothing.
+func parseAllowedIPsJSON(raw string) ([]string, []netip.Prefix, error) {
 	var ips []string
-	if err := json.Unmarshal([]byte(*raw), &ips); err != nil {
-		return nil, fmt.Errorf("%w: stored allowed_ips_json is invalid", ErrStoreUnavailable)
+	if err := json.Unmarshal([]byte(raw), &ips); err != nil {
+		return nil, nil, fmt.Errorf("%w: stored allowed_ips_json is invalid", ErrStoreUnavailable)
 	}
-	out := make([]netip.Prefix, 0, len(ips))
+	prefixes := make([]netip.Prefix, 0, len(ips))
 	for _, s := range ips {
 		p, err := parseIPOrCIDR(s)
 		if err != nil {
-			return nil, fmt.Errorf("%w: stored allowed IP %q is invalid", ErrStoreUnavailable, s)
+			return nil, nil, fmt.Errorf("%w: stored allowed IP %q is invalid", ErrStoreUnavailable, s)
 		}
-		out = append(out, p)
+		prefixes = append(prefixes, p)
 	}
-	return out, nil
+	return ips, prefixes, nil
 }
 
 func newInternalUserEmail() (string, error) {
@@ -834,9 +843,9 @@ func scanVirtualKey(row vkScanner) (VirtualKeyView, error) {
 		v.UpdatedAt = v.CreatedAt
 	}
 	if allowedJSON != nil && *allowedJSON != "" {
-		var raw []string
-		if err := json.Unmarshal([]byte(*allowedJSON), &raw); err != nil {
-			return VirtualKeyView{}, fmt.Errorf("%w: stored allowed_ips_json is invalid", ErrStoreUnavailable)
+		raw, _, err := parseAllowedIPsJSON(*allowedJSON)
+		if err != nil {
+			return VirtualKeyView{}, err
 		}
 		v.AllowedIPs = raw
 	}

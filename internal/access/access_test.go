@@ -668,6 +668,73 @@ func TestVirtualKeyPolicyCacheInvalidation(t *testing.T) {
 	}
 }
 
+// G11: a stored allowed_ips_json row that is not valid JSON, or holds an entry
+// that is not an IP or CIDR, is rejected when the policy loads (ErrStoreUnavailable)
+// instead of becoming a policy that matches nothing.
+func TestVirtualKeyAllowedIPsLoadInvalid(t *testing.T) {
+	s := newStore(t)
+	u := mustUser(t, s)
+	ctx := context.Background()
+	issued, err := s.IssueAPIKey(ctx, u.ID, future())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"not json", "not-json"},
+		{"not an array of strings", `{"a":1}`},
+		{"bad ip", `["203.0.113.1","not-an-ip"]`},
+		{"bad cidr", `["203.0.113.0/99"]`},
+		{"empty entry", `[""]`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if _, err := s.db.Exec(`UPDATE api_keys SET allowed_ips_json = ? WHERE id = ?`, c.raw, issued.ID); err != nil {
+				t.Fatal(err)
+			}
+			s.InvalidatePolicies()
+			if _, err := s.VirtualKeyPolicy(ctx, issued.ID); !errors.Is(err, ErrStoreUnavailable) {
+				t.Fatalf("VirtualKeyPolicy error = %v, want ErrStoreUnavailable", err)
+			}
+			if _, err := s.GetVirtualKey(ctx, issued.ID); !errors.Is(err, ErrStoreUnavailable) {
+				t.Fatalf("GetVirtualKey error = %v, want ErrStoreUnavailable", err)
+			}
+		})
+	}
+}
+
+// G11: the same row with valid entries loads on both paths.
+func TestVirtualKeyAllowedIPsLoadValid(t *testing.T) {
+	s := newStore(t)
+	u := mustUser(t, s)
+	ctx := context.Background()
+	issued, err := s.IssueAPIKey(ctx, u.ID, future())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE api_keys SET allowed_ips_json = ? WHERE id = ?`,
+		`["203.0.113.24","198.51.100.0/24"]`, issued.ID); err != nil {
+		t.Fatal(err)
+	}
+	s.InvalidatePolicies()
+	pol, err := s.VirtualKeyPolicy(ctx, issued.ID)
+	if err != nil {
+		t.Fatalf("VirtualKeyPolicy: %v", err)
+	}
+	if len(pol.AllowedIPs) != 2 || pol.AllowedIPs[0].String() != "203.0.113.24/32" || pol.AllowedIPs[1].String() != "198.51.100.0/24" {
+		t.Fatalf("allowed ips = %+v", pol.AllowedIPs)
+	}
+	view, err := s.GetVirtualKey(ctx, issued.ID)
+	if err != nil {
+		t.Fatalf("GetVirtualKey: %v", err)
+	}
+	if len(view.AllowedIPs) != 2 || view.AllowedIPs[0] != "203.0.113.24" || view.AllowedIPs[1] != "198.51.100.0/24" {
+		t.Fatalf("view allowed ips = %+v", view.AllowedIPs)
+	}
+}
+
 // plan v14 G9: a cache hit returns the shared policy without cloning it, so
 // the cost is one map lookup regardless of the grant count.
 func BenchmarkVirtualKeyPolicyHit(b *testing.B) {
