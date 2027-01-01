@@ -303,7 +303,7 @@ Checklist dari `plan.md §Routing v16`. Unit maju hanya bila proof command exit 
 - [x] **CP-V16-2** — `make verify && ./scripts/verify.sh && (cd internal/console/ui && bun test tests) && go test -race ./...` (setelah K5–K8)
 - [x] K9 — ErrorHandler memetakan kode yang benar + request_id (XS, none)
 - [x] K10 — Cache admin row di sesi console (S, none)
-- [ ] K11 — Migrasi memakai satu koneksi ter-pin (S, none)
+- [x] K11 — Migrasi memakai satu koneksi ter-pin (S, none)
 - [ ] K12 — Batch insert grant + hindari re-read key (S, none)
 - [ ] K13 — Dashboard refresh memakai agregat tunggal (S, none)
 - [ ] **CP-V16-3** — `make verify && ./scripts/verify.sh && go test -race ./...` (setelah K9–K13)

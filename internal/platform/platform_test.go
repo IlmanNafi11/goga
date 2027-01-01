@@ -3,12 +3,16 @@ package platform
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"modernc.org/sqlite"
 )
 
 func open(t *testing.T, path string) *DB {
@@ -334,40 +338,7 @@ func TestBackupBeforeMigrationAndRestore(t *testing.T) {
 func TestMigrateV2toV3(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "goga.db")
-
-	// Hand-build a v2 database exactly as the v2 binary left it.
-	raw, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stmts := []string{
-		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`,
-		`CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE CHECK (email = lower(email)), name TEXT, is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
-		`CREATE TABLE admins (
-  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
-  email                TEXT    NOT NULL UNIQUE CHECK (email = lower(email)),
-  password_hash        TEXT,
-  must_change_password INTEGER NOT NULL DEFAULT 1 CHECK (must_change_password IN (0,1)),
-  auth0_sub            TEXT UNIQUE,
-  created_at           TEXT    NOT NULL,
-  updated_at           TEXT    NOT NULL,
-  CHECK (password_hash IS NULL OR password_hash LIKE '$2%')
-)`,
-		`CREATE TABLE api_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, key_hash TEXT NOT NULL UNIQUE, key_prefix TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked')), expires_at TEXT NOT NULL, revoked_at TEXT, created_at TEXT NOT NULL, CHECK ((status = 'active') = (revoked_at IS NULL)))`,
-		`CREATE TABLE providers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE, base_url TEXT NOT NULL CHECK (base_url LIKE 'https://%' OR base_url LIKE 'http://localhost:%'), enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
-		`CREATE TABLE connections (id INTEGER PRIMARY KEY AUTOINCREMENT, provider_id INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE, secret_enc BLOB NOT NULL, secret_fingerprint TEXT NOT NULL, api_key_prefix TEXT NOT NULL CHECK (length(api_key_prefix) <= 16), enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (provider_id, secret_fingerprint))`,
-		`CREATE TABLE request_log (request_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, api_key_id INTEGER NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE, provider_id INTEGER, connection_id INTEGER, endpoint TEXT NOT NULL, model TEXT NOT NULL, status INTEGER NOT NULL CHECK (status BETWEEN 200 AND 599), error_code TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 1 CHECK (attempts BETWEEN 1 AND 3), prompt_tokens INTEGER, completion_tokens INTEGER, latency_ms INTEGER NOT NULL CHECK (latency_ms >= 0), user_agent TEXT, started_at TEXT NOT NULL, CHECK (status = 200 OR error_code <> ''), CHECK (connection_id IS NULL OR provider_id IS NOT NULL))`,
-		`INSERT INTO schema_migrations(version,name,applied_at) VALUES (1,'v1-initial','2026-12-21T00:00:00Z'), (2,'v2-admin-local-auth','2026-12-21T00:00:00Z')`,
-		`INSERT INTO admins(email,password_hash,must_change_password,auth0_sub,created_at,updated_at) VALUES ('admin@example.com','$2a$10$` + "x" + strings.Repeat("y", 52) + `',0,'auth0|legacy','2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`,
-		`INSERT INTO admins(email,password_hash,must_change_password,auth0_sub,created_at,updated_at) VALUES ('second@example.com',NULL,1,NULL,'2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`,
-		`INSERT INTO users(email,name,is_active,created_at,updated_at) VALUES ('dev@example.com','Dev',1,'2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`,
-	}
-	for _, s := range stmts {
-		if _, err := raw.Exec(s); err != nil {
-			t.Fatalf("build v2 db: %v", err)
-		}
-	}
-	raw.Close()
+	buildV2Fixture(t, path)
 
 	db := open(t, path)
 	defer db.Close()
@@ -402,6 +373,184 @@ func TestMigrateV2toV3(t *testing.T) {
 		t.Fatalf("backup .bak-10 missing: %v", err)
 	}
 }
+
+// K11: the whole migration sequence runs on one pinned connection. The pool
+// is forced to rotate: every connection reports itself invalid once it is
+// checked back in, so an unpinned sequence would land its PRAGMA / BEGIN /
+// COMMIT on different connections. The test asserts every statement ran on
+// the same connection and that the pragmas are right afterwards.
+func TestMigrateSingleConnection(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "goga.db")
+	buildV2Fixture(t, path)
+
+	tr := &connTracker{seen: map[int]bool{}}
+	connector, err := sqlite.NewConnector(sqliteDSN(path))
+	if err != nil {
+		t.Fatalf("connector: %v", err)
+	}
+	db := &DB{DB: sql.OpenDB(&trackingConnector{Connector: connector, tr: tr}), path: path}
+	defer db.Close()
+
+	if err := db.migrate(); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	if len(tr.ids) == 0 {
+		t.Fatal("no statement was recorded")
+	}
+	if len(tr.seen) != 1 {
+		t.Fatalf("migration used %d connections, want 1: %v", len(tr.seen), tr.ids)
+	}
+	if n := count(t, db, `SELECT COUNT(*) FROM schema_migrations WHERE version = 10`); n != 1 {
+		t.Fatalf("schema_migrations v10 = %d, want 1", n)
+	}
+	// Every pooled connection still carries the pragmas.
+	ctx := context.Background()
+	conns := make([]*sql.Conn, 0, 4)
+	for i := 0; i < 4; i++ {
+		c, err := db.Conn(ctx)
+		if err != nil {
+			t.Fatalf("Conn %d: %v", i, err)
+		}
+		conns = append(conns, c)
+	}
+	defer func() {
+		for _, c := range conns {
+			c.Close()
+		}
+	}()
+	for i, c := range conns {
+		var fk int
+		if err := c.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&fk); err != nil {
+			t.Fatalf("conn %d foreign_keys: %v", i, err)
+		}
+		if fk != 1 {
+			t.Errorf("conn %d foreign_keys = %d, want 1", i, fk)
+		}
+	}
+}
+
+// buildV2Fixture writes a v2-shaped database (password columns, auth0_sub) at
+// path, exactly as the v2 binary left it.
+func buildV2Fixture(t *testing.T, path string) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	stmts := []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL)`,
+		`CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE CHECK (email = lower(email)), name TEXT, is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0,1)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		`CREATE TABLE admins (
+  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+  email                TEXT    NOT NULL UNIQUE CHECK (email = lower(email)),
+  password_hash        TEXT,
+  must_change_password INTEGER NOT NULL DEFAULT 1 CHECK (must_change_password IN (0,1)),
+  auth0_sub            TEXT UNIQUE,
+  created_at           TEXT    NOT NULL,
+  updated_at           TEXT    NOT NULL,
+  CHECK (password_hash IS NULL OR password_hash LIKE '$2%')
+)`,
+		`CREATE TABLE api_keys (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, key_hash TEXT NOT NULL UNIQUE, key_prefix TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','revoked')), expires_at TEXT NOT NULL, revoked_at TEXT, created_at TEXT NOT NULL, CHECK ((status = 'active') = (revoked_at IS NULL)))`,
+		`CREATE TABLE providers (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE COLLATE NOCASE, base_url TEXT NOT NULL CHECK (base_url LIKE 'https://%' OR base_url LIKE 'http://localhost:%'), enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		`CREATE TABLE connections (id INTEGER PRIMARY KEY AUTOINCREMENT, provider_id INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE, secret_enc BLOB NOT NULL, secret_fingerprint TEXT NOT NULL, api_key_prefix TEXT NOT NULL CHECK (length(api_key_prefix) <= 16), enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)), created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (provider_id, secret_fingerprint))`,
+		`CREATE TABLE request_log (request_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, api_key_id INTEGER NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE, provider_id INTEGER, connection_id INTEGER, endpoint TEXT NOT NULL, model TEXT NOT NULL, status INTEGER NOT NULL CHECK (status BETWEEN 200 AND 599), error_code TEXT NOT NULL DEFAULT '', attempts INTEGER NOT NULL DEFAULT 1 CHECK (attempts BETWEEN 1 AND 3), prompt_tokens INTEGER, completion_tokens INTEGER, latency_ms INTEGER NOT NULL CHECK (latency_ms >= 0), user_agent TEXT, started_at TEXT NOT NULL, CHECK (status = 200 OR error_code <> ''), CHECK (connection_id IS NULL OR provider_id IS NOT NULL))`,
+		`INSERT INTO schema_migrations(version,name,applied_at) VALUES (1,'v1-initial','2026-12-21T00:00:00Z'), (2,'v2-admin-local-auth','2026-12-21T00:00:00Z')`,
+		`INSERT INTO admins(email,password_hash,must_change_password,auth0_sub,created_at,updated_at) VALUES ('admin@example.com','$2a$10$` + "x" + strings.Repeat("y", 52) + `',0,'auth0|legacy','2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`,
+		`INSERT INTO admins(email,password_hash,must_change_password,auth0_sub,created_at,updated_at) VALUES ('second@example.com',NULL,1,NULL,'2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`,
+		`INSERT INTO users(email,name,is_active,created_at,updated_at) VALUES ('dev@example.com','Dev',1,'2026-12-21T00:00:00Z','2026-12-21T00:00:00Z')`,
+	}
+	for _, s := range stmts {
+		if _, err := raw.Exec(s); err != nil {
+			t.Fatalf("build v2 db: %v", err)
+		}
+	}
+}
+
+// connTracker records which connection ran each migration statement. The
+// pool is forced to rotate by trackingConn.IsValid returning false: each
+// connection is discarded when checked back in, so an unpinned sequence
+// would spread its PRAGMA / BEGIN / COMMIT across connections.
+type connTracker struct {
+	mu   sync.Mutex
+	next int
+	seen map[int]bool
+	ids  []int
+}
+
+// trackingConnector hands out connections that report which connection ran a
+// statement.
+type trackingConnector struct {
+	driver.Connector
+	tr *connTracker
+}
+
+func (tc *trackingConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := tc.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tc.tr.mu.Lock()
+	tc.tr.next++
+	id := tc.tr.next
+	tc.tr.mu.Unlock()
+	return &trackingConn{Conn: conn, tr: tc.tr, id: id}, nil
+}
+
+// trackingConn records the connection id of every statement it executes.
+type trackingConn struct {
+	driver.Conn
+	tr *connTracker
+	id int
+}
+
+func (c *trackingConn) note() {
+	c.tr.mu.Lock()
+	c.tr.seen[c.id] = true
+	c.tr.ids = append(c.tr.ids, c.id)
+	c.tr.mu.Unlock()
+}
+
+func (c *trackingConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.note()
+	return c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
+}
+
+func (c *trackingConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.note()
+	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+}
+
+func (c *trackingConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	return c.Conn.(driver.ConnPrepareContext).PrepareContext(ctx, query)
+}
+
+func (c *trackingConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	return c.Conn.(driver.ConnBeginTx).BeginTx(ctx, opts)
+}
+
+func (c *trackingConn) Ping(ctx context.Context) error {
+	if p, ok := c.Conn.(driver.Pinger); ok {
+		return p.Ping(ctx)
+	}
+	return nil
+}
+
+func (c *trackingConn) ResetSession(ctx context.Context) error {
+	if r, ok := c.Conn.(driver.SessionResetter); ok {
+		return r.ResetSession(ctx)
+	}
+	return nil
+}
+
+// IsValid reports false so the pool discards the connection once it is
+// checked back in, forcing every later statement onto a new connection.
+func (c *trackingConn) IsValid() bool { return false }
+
+// Unwrap exposes the wrapped conn so driver-level features still see through
+// the wrapper.
+func (c *trackingConn) Unwrap() driver.Conn { return c.Conn }
 
 // A v3 database (connections without weight, no provider_models) migrates to
 // v5: weight is added with default 10, provider_models and the routing tables

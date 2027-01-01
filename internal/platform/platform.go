@@ -221,49 +221,64 @@ type migrationStep struct {
 // A fresh file gets schemaSQL (the current shape) and every version row.
 // An existing file is copied to <db>.bak-<version> first (the rollback in
 // data.md), then only the pending steps run in order.
+//
+// The whole sequence runs on one pinned *sql.Conn (plan v16 K11): a step's
+// PRAGMA foreign_keys / BEGIN / COMMIT, and the helpers that inspect and
+// record versions, must never land on a different pooled connection than the
+// one the previous statement used.
 func (d *DB) migrate() error {
-	if applied, err := d.versionApplied(schemaVersion); err != nil {
+	ctx := context.Background()
+	conn, err := d.DB.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("platform: pin migration connection: %w", err)
+	}
+	defer conn.Close()
+	m := &migrator{ctx: ctx, conn: conn}
+	if applied, err := m.versionApplied(schemaVersion); err != nil {
 		return err
 	} else if applied {
 		return nil
 	}
-	hasData, err := d.hasTables()
+	hasData, err := m.hasTables()
 	if err != nil {
 		return err
 	}
 	steps := []migrationStep{
 		{1, "v1-initial", func() error {
-			_, err := d.Exec(schemaSQL)
-			return err
+			return m.exec(schemaSQL)
 		}},
-		{2, "v2-admin-local-auth", d.migrateV1toV2},
-		{3, "v3-google-signin", d.migrateV2toV3},
-		{4, "v4-provider-models-weight", d.migrateV3toV4},
-		{5, "v5-routing-rules", d.migrateV4toV5},
-		{6, "v6-virtual-keys", d.migrateV5toV6},
-		{7, "v7-log-enrichment", d.migrateV6toV7},
-		{8, "v8-log-p95-index", d.migrateV7toV8},
-		{9, "v9-log-status-partial-index", d.migrateV8toV9},
-		{10, "v10-log-aggregate-filter-indexes", d.migrateV9toV10},
+		{2, "v2-admin-local-auth", m.migrateV1toV2},
+		{3, "v3-google-signin", m.migrateV2toV3},
+		{4, "v4-provider-models-weight", m.migrateV3toV4},
+		{5, "v5-routing-rules", m.migrateV4toV5},
+		{6, "v6-virtual-keys", m.migrateV5toV6},
+		{7, "v7-log-enrichment", m.migrateV6toV7},
+		{8, "v8-log-p95-index", m.migrateV7toV8},
+		{9, "v9-log-status-partial-index", m.migrateV8toV9},
+		{10, "v10-log-aggregate-filter-indexes", m.migrateV9toV10},
 	}
 	if !hasData {
 		// Empty file: schema.sql already is the current shape; record every
 		// version so later opens skip the historical steps.
-		if _, err := d.Exec(schemaSQL); err != nil {
+		if err := m.exec(schemaSQL); err != nil {
 			return fmt.Errorf("platform: apply schema: %w", err)
 		}
 		for _, step := range steps {
-			if err := d.recordVersion(step.version, step.name); err != nil {
+			if err := m.recordVersion(step.version, step.name); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
+	// Checkpoint on the pinned connection so the backup reads a complete file.
+	if err := m.exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		return fmt.Errorf("platform: checkpoint before backup: %w", err)
+	}
 	if err := d.backup(schemaVersion); err != nil {
 		return err
 	}
 	for _, step := range steps {
-		applied, err := d.versionApplied(step.version)
+		applied, err := m.versionApplied(step.version)
 		if err != nil {
 			return err
 		}
@@ -273,15 +288,33 @@ func (d *DB) migrate() error {
 		if err := step.run(); err != nil {
 			return fmt.Errorf("platform: apply schema v%d: %w", step.version, err)
 		}
-		if err := d.recordVersion(step.version, step.name); err != nil {
+		if err := m.recordVersion(step.version, step.name); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (d *DB) recordVersion(version int, name string) error {
-	if _, err := d.Exec(
+// migrator runs every migration statement on one pinned connection (plan v16
+// K11): a step's PRAGMA foreign_keys / BEGIN / COMMIT and the helpers that
+// inspect and record versions must never land on a different pooled
+// connection than the previous statement.
+type migrator struct {
+	ctx  context.Context
+	conn *sql.Conn
+}
+
+func (m *migrator) exec(query string, args ...any) error {
+	_, err := m.conn.ExecContext(m.ctx, query, args...)
+	return err
+}
+
+func (m *migrator) queryRow(query string, args ...any) *sql.Row {
+	return m.conn.QueryRowContext(m.ctx, query, args...)
+}
+
+func (m *migrator) recordVersion(version int, name string) error {
+	if err := m.exec(
 		`INSERT INTO schema_migrations(version, name, applied_at) SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version = ?)`,
 		version, name, FormatTS(time.Now()), version,
 	); err != nil {
@@ -294,9 +327,9 @@ func (d *DB) recordVersion(version int, name string) error {
 // (data.md migration v1→v2). FKs are dropped for the swap and re-armed after,
 // so the old rows keep pointing at the new tables.
 // hasColumn reports whether table has a column named name.
-func (d *DB) hasColumn(table, name string) (bool, error) {
+func (m *migrator) hasColumn(table, name string) (bool, error) {
 	var n int
-	if err := d.QueryRow(
+	if err := m.queryRow(
 		`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, table, name,
 	).Scan(&n); err != nil {
 		return false, err
@@ -306,26 +339,26 @@ func (d *DB) hasColumn(table, name string) (bool, error) {
 
 // addColumnsIfMissing adds each (name, sql) pair to table when the column
 // is absent; a no-op for columns that already exist (idempotent migrations).
-func (d *DB) addColumnsIfMissing(table string, cols []struct {
+func (m *migrator) addColumnsIfMissing(table string, cols []struct {
 	name string
 	sql  string
 }) error {
 	for _, col := range cols {
-		has, err := d.hasColumn(table, col.name)
+		has, err := m.hasColumn(table, col.name)
 		if err != nil {
 			return err
 		}
 		if has {
 			continue
 		}
-		if _, err := d.Exec(col.sql); err != nil {
+		if err := m.exec(col.sql); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (d *DB) migrateV1toV2() error {
+func (m *migrator) migrateV1toV2() error {
 	steps := []string{
 		`PRAGMA foreign_keys=OFF`,
 		`BEGIN IMMEDIATE`,
@@ -359,9 +392,9 @@ func (d *DB) migrateV1toV2() error {
 		`PRAGMA foreign_keys=ON`,
 	}
 	for _, s := range steps {
-		if _, err := d.Exec(s); err != nil {
-			_, _ = d.Exec(`ROLLBACK`)
-			_, _ = d.Exec(`PRAGMA foreign_keys=ON`)
+		if err := m.exec(s); err != nil {
+			_ = m.exec(`ROLLBACK`)
+			_ = m.exec(`PRAGMA foreign_keys=ON`)
 			return err
 		}
 	}
@@ -371,11 +404,11 @@ func (d *DB) migrateV1toV2() error {
 // migrateV2toV3 reshapes `admins` for ADR-7: drops password_hash and
 // must_change_password, renames auth0_sub to google_sub (data.md migration
 // v2→v3). Ids and emails are preserved; FK-free table, so a plain rebuild.
-func (d *DB) migrateV2toV3() error {
+func (m *migrator) migrateV2toV3() error {
 	// A crash between the table swap and the schema_migrations insert leaves
 	// a v3-shaped admins table with version 3 unrecorded; re-running is a
 	// no-op once google_sub exists.
-	if has, err := d.hasColumn("admins", "google_sub"); err != nil {
+	if has, err := m.hasColumn("admins", "google_sub"); err != nil {
 		return err
 	} else if has {
 		return nil
@@ -398,9 +431,9 @@ func (d *DB) migrateV2toV3() error {
 		`PRAGMA foreign_keys=ON`,
 	}
 	for _, s := range steps {
-		if _, err := d.Exec(s); err != nil {
-			_, _ = d.Exec(`ROLLBACK`)
-			_, _ = d.Exec(`PRAGMA foreign_keys=ON`)
+		if err := m.exec(s); err != nil {
+			_ = m.exec(`ROLLBACK`)
+			_ = m.exec(`PRAGMA foreign_keys=ON`)
 			return err
 		}
 	}
@@ -410,14 +443,14 @@ func (d *DB) migrateV2toV3() error {
 // migrateV3toV4 is additive (ADR-8): connections gains weight (default 10,
 // 1..100) and provider_models is created. Idempotent: both steps are
 // no-ops when the column/table already exist.
-func (d *DB) migrateV3toV4() error {
-	if err := d.addColumnsIfMissing("connections", []struct {
+func (m *migrator) migrateV3toV4() error {
+	if err := m.addColumnsIfMissing("connections", []struct {
 		name string
 		sql  string
 	}{{"weight", `ALTER TABLE connections ADD COLUMN weight INTEGER NOT NULL DEFAULT 10 CHECK (weight BETWEEN 1 AND 100)`}}); err != nil {
 		return err
 	}
-	if _, err := d.Exec(`
+	if err := m.exec(`
 CREATE TABLE IF NOT EXISTS provider_models (
   id               INTEGER PRIMARY KEY AUTOINCREMENT,
   provider_id      INTEGER NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
@@ -439,8 +472,8 @@ CREATE TABLE IF NOT EXISTS provider_models (
 // migrateV4toV5 is additive (ADR-9): routing_rules + routing_rule_hops tables
 // are created and request_log gains routing_rule_id + resolved_model. Idempotent:
 // every step is a no-op when the table/column already exists.
-func (d *DB) migrateV4toV5() error {
-	if _, err := d.Exec(`
+func (m *migrator) migrateV4toV5() error {
+	if err := m.exec(`
 CREATE TABLE IF NOT EXISTS routing_rules (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   identifier TEXT    NOT NULL UNIQUE COLLATE NOCASE CHECK (length(identifier) BETWEEN 1 AND 48 AND identifier = lower(identifier)),
@@ -449,7 +482,7 @@ CREATE TABLE IF NOT EXISTS routing_rules (
 )`); err != nil {
 		return err
 	}
-	if _, err := d.Exec(`
+	if err := m.exec(`
 CREATE TABLE IF NOT EXISTS routing_rule_hops (
   rule_id    INTEGER NOT NULL REFERENCES routing_rules(id) ON DELETE CASCADE,
   position   INTEGER NOT NULL CHECK (position >= 0),
@@ -461,7 +494,7 @@ CREATE TABLE IF NOT EXISTS routing_rule_hops (
 )`); err != nil {
 		return err
 	}
-	if err := d.addColumnsIfMissing("request_log", []struct {
+	if err := m.addColumnsIfMissing("request_log", []struct {
 		name string
 		sql  string
 	}{
@@ -478,8 +511,8 @@ CREATE TABLE IF NOT EXISTS routing_rule_hops (
 // cannot relax NOT NULL on an existing column, so api_keys is rebuilt
 // (expand/backfill/contract) with foreign_keys off during the swap. Idempotent:
 // a table already shaped v6 is left untouched.
-func (d *DB) migrateV5toV6() error {
-	if _, err := d.Exec(`
+func (m *migrator) migrateV5toV6() error {
+	if err := m.exec(`
 CREATE TABLE IF NOT EXISTS api_key_provider_models (
   api_key_id        INTEGER NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
   provider_model_id INTEGER NOT NULL,
@@ -487,7 +520,7 @@ CREATE TABLE IF NOT EXISTS api_key_provider_models (
 )`); err != nil {
 		return err
 	}
-	if _, err := d.Exec(`
+	if err := m.exec(`
 CREATE TABLE IF NOT EXISTS api_key_routing_rules (
   api_key_id INTEGER NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
   rule_id    INTEGER NOT NULL,
@@ -495,7 +528,7 @@ CREATE TABLE IF NOT EXISTS api_key_routing_rules (
 )`); err != nil {
 		return err
 	}
-	if has, err := d.hasColumn("api_keys", "allowed_ips_json"); err != nil {
+	if has, err := m.hasColumn("api_keys", "allowed_ips_json"); err != nil {
 		return err
 	} else if has {
 		return nil
@@ -534,9 +567,9 @@ CREATE TABLE IF NOT EXISTS api_key_routing_rules (
 		`PRAGMA foreign_keys=ON`,
 	}
 	for _, s := range steps {
-		if _, err := d.Exec(s); err != nil {
-			_, _ = d.Exec(`ROLLBACK`)
-			_, _ = d.Exec(`PRAGMA foreign_keys=ON`)
+		if err := m.exec(s); err != nil {
+			_ = m.exec(`ROLLBACK`)
+			_ = m.exec(`PRAGMA foreign_keys=ON`)
 			return err
 		}
 	}
@@ -552,22 +585,22 @@ CREATE TABLE IF NOT EXISTS api_key_routing_rules (
 // latency_ms over a started_at window used to sort the whole window and OFFSET
 // past it (#21: ~1 s at 1M rows); an index on (latency_ms, started_at) serves
 // the same query in index order. Idempotent: CREATE INDEX IF NOT EXISTS.
-func (d *DB) migrateV7toV8() error {
-	_, err := d.Exec(`CREATE INDEX IF NOT EXISTS idx_rl_latency_started ON request_log (latency_ms, started_at)`)
+func (m *migrator) migrateV7toV8() error {
+	err := m.exec(`CREATE INDEX IF NOT EXISTS idx_rl_latency_started ON request_log (latency_ms, started_at)`)
 	return err
 }
 
 // migrateV9toV10 adds the covering index behind SummaryWindow's aggregate and
 // the composite indexes behind the model and error_code filters (plan v15
 // H9, H10). Index-only, additive: CREATE INDEX IF NOT EXISTS.
-func (d *DB) migrateV9toV10() error {
+func (m *migrator) migrateV9toV10() error {
 	steps := []string{
 		`CREATE INDEX IF NOT EXISTS idx_rl_cover ON request_log (started_at, status, error_code, latency_ms, prompt_tokens, completion_tokens)`,
 		`CREATE INDEX IF NOT EXISTS idx_rl_model_started ON request_log (model, started_at, request_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_rl_error_code_started ON request_log (error_code, started_at, request_id)`,
 	}
 	for _, s := range steps {
-		if _, err := d.Exec(s); err != nil {
+		if err := m.exec(s); err != nil {
 			return err
 		}
 	}
@@ -579,21 +612,21 @@ func (d *DB) migrateV9toV10() error {
 // whole index and build a temp b-tree (#plan v14 G7: 17-25 ms at 100k rows);
 // each partial index serves only its own predicate. Idempotent: CREATE INDEX
 // IF NOT EXISTS.
-func (d *DB) migrateV8toV9() error {
+func (m *migrator) migrateV8toV9() error {
 	steps := []string{
 		`CREATE INDEX IF NOT EXISTS idx_rl_error ON request_log (started_at, request_id) WHERE status <> 200 OR error_code <> ''`,
 		`CREATE INDEX IF NOT EXISTS idx_rl_success ON request_log (started_at, request_id) WHERE status = 200 AND error_code = ''`,
 	}
 	for _, s := range steps {
-		if _, err := d.Exec(s); err != nil {
+		if err := m.exec(s); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (d *DB) migrateV6toV7() error {
-	return d.addColumnsIfMissing("request_log", []struct {
+func (m *migrator) migrateV6toV7() error {
+	return m.addColumnsIfMissing("request_log", []struct {
 		name string
 		sql  string
 	}{
@@ -602,9 +635,9 @@ func (d *DB) migrateV6toV7() error {
 	})
 }
 
-func (d *DB) versionApplied(v int) (bool, error) {
+func (m *migrator) versionApplied(v int) (bool, error) {
 	var n int
-	err := d.QueryRow(
+	err := m.queryRow(
 		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'`,
 	).Scan(&n)
 	if err != nil {
@@ -613,25 +646,23 @@ func (d *DB) versionApplied(v int) (bool, error) {
 	if n == 0 {
 		return false, nil
 	}
-	err = d.QueryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, v).Scan(&n)
+	err = m.queryRow(`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, v).Scan(&n)
 	if err != nil {
 		return false, fmt.Errorf("platform: read schema version: %w", err)
 	}
 	return n > 0, nil
 }
 
-func (d *DB) hasTables() (bool, error) {
+func (m *migrator) hasTables() (bool, error) {
 	var n int
-	err := d.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`).Scan(&n)
+	err := m.queryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`).Scan(&n)
 	return n > 0, err
 }
 
-// backup copies the database file (after a WAL checkpoint so the main file
-// is complete) to <db>.bak-<version>.
+// backup copies the database file to <db>.bak-<version>. The caller
+// checkpoints the WAL on the pinned migration connection first, so the main
+// file is complete when it is read here.
 func (d *DB) backup(version int) error {
-	if _, err := d.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-		return fmt.Errorf("platform: checkpoint before backup: %w", err)
-	}
 	src, err := os.Open(d.path)
 	if err != nil {
 		return fmt.Errorf("platform: open db for backup: %w", err)
