@@ -291,6 +291,13 @@ Checklist dari `plan.md §Routing v15`. Unit maju hanya bila proof command exit 
 
 Checklist dari `plan.md §Routing v16`. Unit maju hanya bila proof command exit 0; satu unit = satu commit. Asumsi Q1–Q10 disetujui owner sebelum unit 1.
 
+- [x] K1 — Batas waktu baca non-stream (read idle deadline per attempt) (S, none)
+- [x] K2 — Registry refs snapshot tidak mengosongkan map saat DB error (M, none)
+- [x] K3 — Batch grant map untuk list virtual key (S, none)
+- [x] K4 — Batch validasi grant di resolveVirtualKeyInput (M, K3)
+- [x] **CP-V16-1** — `make verify && ./scripts/verify.sh && go test -race ./...` (setelah K1–K4)
+- [x] K5 — Hapus dead surface hook & state UI (S, none)
+- [x] K6 — Batch models endpoint + cache lintas dialog UI (M, K5)
 - [ ] K7 — Helper bersama DRY (hop, attempt, window query, pairing) (M, none)
 - [ ] K8 — `providerExists` digabung ke query utama (S, none)
 - [ ] **CP-V16-2** — `make verify && ./scripts/verify.sh && (cd internal/console/ui && bun test tests) && go test -race ./...` (setelah K5–K8)
