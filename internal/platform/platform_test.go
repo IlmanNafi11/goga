@@ -192,6 +192,65 @@ func TestPragmasApplyToEveryPoolConnection(t *testing.T) {
 	}
 }
 
+// K3: the counting DB reports exactly one hit per executed statement, across
+// the pool, a transaction and a prepared statement.
+func TestQueryCounter(t *testing.T) {
+	db, err := Open(Config{Path: filepath.Join(t.TempDir(), "goga.db"), CountQueries: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+
+	before := db.QueryCount()
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT 1`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if got := db.QueryCount() - before; got != 1 {
+		t.Fatalf("one query counted %d, want 1", got)
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE counter_probe(id INTEGER)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got := db.QueryCount() - before; got != 2 {
+		t.Fatalf("query + tx exec counted %d, want 2", got)
+	}
+
+	stmt, err := db.PrepareContext(ctx, `INSERT INTO counter_probe(id) VALUES(?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	if _, err := stmt.ExecContext(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := db.QueryCount() - before; got != 3 {
+		t.Fatalf("query + tx + prepared stmt counted %d, want 3", got)
+	}
+}
+
+// A DB opened without counting reports 0, so production code carries no cost.
+func TestQueryCounterOffByDefault(t *testing.T) {
+	db := open(t, filepath.Join(t.TempDir(), "goga.db"))
+	defer db.Close()
+	var n int
+	if err := db.QueryRow(`SELECT 1`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if db.QueryCount() != 0 {
+		t.Fatalf("QueryCount = %d without CountQueries, want 0", db.QueryCount())
+	}
+}
+
 // Opening twice must not error nor duplicate the migration row (schema is
 // CREATE ... IF NOT EXISTS and the version insert is conditional).
 func TestOpenIdempotent(t *testing.T) {

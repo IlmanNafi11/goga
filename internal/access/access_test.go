@@ -1079,6 +1079,42 @@ func TestListUsersMatchesGetUser(t *testing.T) {
 	}
 }
 
+// K3: listing a page of keys costs a fixed number of statements, not one or
+// two per key: count + page + one grant query per grant table.
+func TestListVirtualKeysQueryCount(t *testing.T) {
+	db := platformtest.OpenCountingDB(t)
+	s := New(db)
+	u := mustUser(t, s)
+	ctx := context.Background()
+	for i := range 10 {
+		if _, err := s.CreateVirtualKey(ctx, VirtualKeyInput{
+			UserID: u.ID,
+			Name:   "key-" + strconv.Itoa(i),
+			Scope:  VirtualKeyScopeInput{ProviderModelIDs: []int64{1, 2}, RuleIDs: []int64{3}},
+		}); err != nil {
+			t.Fatalf("CreateVirtualKey: %v", err)
+		}
+	}
+
+	before := db.QueryCount()
+	page, err := s.ListVirtualKeys(ctx, 1, 10)
+	if err != nil {
+		t.Fatalf("ListVirtualKeys: %v", err)
+	}
+	used := db.QueryCount() - before
+	if used > 4 {
+		t.Fatalf("ListVirtualKeys ran %d statements for 10 keys, want <= 4", used)
+	}
+	if len(page.VirtualKeys) != 10 {
+		t.Fatalf("keys = %d, want 10", len(page.VirtualKeys))
+	}
+	for _, kv := range page.VirtualKeys {
+		if len(kv.Scope.ProviderModelIDs) != 2 || len(kv.Scope.RuleIDs) != 1 {
+			t.Fatalf("key %d grants = %+v, want 2 models + 1 rule", kv.ID, kv.Scope)
+		}
+	}
+}
+
 // VirtualKeyNames resolves a batch of ids in one query: known ids map to their
 // name, unknown ids are silently omitted.
 func TestVirtualKeyNamesBatch(t *testing.T) {

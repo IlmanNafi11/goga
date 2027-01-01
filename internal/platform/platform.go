@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -116,6 +117,9 @@ func InClauseRows(n, arity int) string {
 // Config is what Open needs. No defaults are silent: Path is required.
 type Config struct {
 	Path string // database file; created if missing
+	// CountQueries wraps the driver connector in a statement counter so tests
+	// can assert query counts (plan v16 K3). Off in production.
+	CountQueries bool
 }
 
 // DB is the opened database. Boundary packages own their tables and use
@@ -123,6 +127,19 @@ type Config struct {
 type DB struct {
 	*sql.DB
 	path string
+	// queries counts executed statements when the DB was opened with
+	// OpenCounting (the test harness for query-count assertions); nil
+	// otherwise.
+	queries *atomic.Int64
+}
+
+// QueryCount reports how many statements this DB executed, or 0 when it was
+// not opened with OpenCounting.
+func (d *DB) QueryCount() int64 {
+	if d.queries == nil {
+		return 0
+	}
+	return d.queries.Load()
 }
 
 // Close checkpoints the WAL so the main file is complete, then closes.
@@ -144,15 +161,29 @@ func Open(cfg Config) (*DB, error) {
 			return nil, fmt.Errorf("platform: create db dir: %w", err)
 		}
 	}
-	sqldb, err := sql.Open("sqlite", sqliteDSN(cfg.Path))
-	if err != nil {
-		return nil, fmt.Errorf("platform: open %s: %w", cfg.Path, err)
+	var (
+		sqldb   *sql.DB
+		counter *atomic.Int64
+	)
+	if cfg.CountQueries {
+		connector, n, cerr := newCountingConnector(sqliteDSN(cfg.Path))
+		if cerr != nil {
+			return nil, fmt.Errorf("platform: open %s: %w", cfg.Path, cerr)
+		}
+		sqldb = sql.OpenDB(connector)
+		counter = n
+	} else {
+		var err error
+		sqldb, err = sql.Open("sqlite", sqliteDSN(cfg.Path))
+		if err != nil {
+			return nil, fmt.Errorf("platform: open %s: %w", cfg.Path, err)
+		}
 	}
 	// One writer, one file: keep a small pool so WAL checkpoints stay governed.
 	sqldb.SetMaxOpenConns(4)
 	sqldb.SetMaxIdleConns(4)
 
-	db := &DB{DB: sqldb, path: cfg.Path}
+	db := &DB{DB: sqldb, path: cfg.Path, queries: counter}
 	if err := db.migrate(); err != nil {
 		sqldb.Close()
 		return nil, err
