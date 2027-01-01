@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -786,13 +787,13 @@ func TestListProvidersMatchesGetProvider(t *testing.T) {
 	}
 }
 
-// ProviderModelRefs reflects model writes: AddModel invalidates the cached
-// list, DeleteModel too.
+// ProviderModelRefsByID reflects model writes: AddModel invalidates the cached
+// map, DeleteModel too.
 func TestProviderModelRefsCacheInvalidated(t *testing.T) {
 	s := newStore(t)
 	ctx := context.Background()
 	p := mustProvider(t, s, "models", conn("sk-models-123456789"))
-	if refs := s.ProviderModelRefs(); len(refs) != 0 {
+	if refs := s.ProviderModelRefsByID(); len(refs) != 0 {
 		t.Fatalf("initial refs = %d, want 0", len(refs))
 	}
 	m1, err := s.AddModel(ctx, p.ID, ModelInput{Model: "gpt-4o"})
@@ -803,31 +804,30 @@ func TestProviderModelRefsCacheInvalidated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	refs := s.ProviderModelRefs()
-	if len(refs) != 2 || refs[0].ID != m1.ID || refs[1].ID != m2.ID {
+	refs := s.ProviderModelRefsByID()
+	if len(refs) != 2 || refs[m1.ID].Model != "gpt-4o" || refs[m2.ID].Model != "gpt-4o-mini" {
 		t.Fatalf("refs after add = %+v, want ids %d,%d", refs, m1.ID, m2.ID)
 	}
 	if err := s.DeleteModel(ctx, p.ID, m1.ID); err != nil {
 		t.Fatal(err)
 	}
-	refs = s.ProviderModelRefs()
-	if len(refs) != 1 || refs[0].ID != m2.ID {
+	refs = s.ProviderModelRefsByID()
+	if len(refs) != 1 || refs[m2.ID].Model != "gpt-4o-mini" {
 		t.Fatalf("refs after delete = %+v, want only %d", refs, m2.ID)
 	}
-	// The slice is shared read-only like Snapshot(): no copy per call.
-	if again := s.ProviderModelRefs(); &again[0] != &refs[0] {
-		t.Fatalf("ProviderModelRefs copied the slice on a fresh cache call")
+	// The map is shared read-only like Snapshot(): no copy per call.
+	if again := s.ProviderModelRefsByID(); reflect.ValueOf(again).UnsafePointer() != reflect.ValueOf(refs).UnsafePointer() {
+		t.Fatalf("ProviderModelRefsByID copied the map on a fresh cache call")
 	}
-	// A reload after Invalidate swaps in a new slice, so an old slice keeps
-	// its values.
+	// A reload after Invalidate swaps in a new map, so an old map keeps its
+	// values.
 	old := refs
 	if _, err := s.AddModel(ctx, p.ID, ModelInput{Model: "gpt-4o"}); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.ProviderModelRefs(); len(got) != 2 || len(old) != 1 {
-		t.Fatalf("reload = %+v, old = %+v; want a new slice, old untouched", got, old)
+	if got := s.ProviderModelRefsByID(); len(got) != 2 || len(old) != 1 {
+		t.Fatalf("reload = %+v, old = %+v; want a new map, old untouched", got, old)
 	}
-	// The by-id map is built with the slice and swapped by the same reload.
 	byID := s.ProviderModelRefsByID()
 	if len(byID) != 2 || byID[m2.ID].Model != "gpt-4o-mini" {
 		t.Fatalf("by-id map = %+v, want the two current models", byID)

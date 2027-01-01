@@ -288,20 +288,12 @@ func (s *Store) FindModelID(ctx context.Context, providerID int64, model string)
 	return id, nil
 }
 
-// ProviderModelRefs returns every registered provider model identity, for
-// resolving virtual key model grants (ADR-10). Lookup is by id so grants are
-// immune to model renames and treat a deleted model as dangling. The list is
-// cached per registry generation (loaded once until Invalidate) and shared
-// read-only, like Snapshot(): a reload builds a new slice and swaps it, so
-// callers must not mutate it (#32).
-func (s *Store) ProviderModelRefs() []ModelRef {
-	return s.refs.get(s.generationNow()).list
-}
-
-// ProviderModelRefsByID returns the same refs keyed by provider_models.id, for
-// callers that resolve grants directly instead of scanning the whole list
-// (plan v14 G8). The map is shared read-only and rebuilt with the list on the
-// next Invalidate.
+// ProviderModelRefsByID returns every registered provider model identity keyed
+// by provider_models.id, for resolving virtual key model grants (ADR-10).
+// Lookup is by id so grants are immune to model renames and treat a deleted
+// model as dangling. The map is cached per registry generation (loaded once
+// until Invalidate) and shared read-only, like Snapshot(): a reload builds a
+// new map and swaps it, so callers must not mutate it (#32, plan v14 G8).
 func (s *Store) ProviderModelRefsByID() map[int64]ModelRef {
 	return s.refs.get(s.generationNow()).byID
 }
