@@ -245,6 +245,10 @@ Checklist dari `plan.md §Routing v13`. Unit maju hanya bila proof command exit 
 - [x] E18 — Docs sinkron + final gate (S, E17)
 - [x] **CP-V13-4** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...` (setelah E18)
 
+## v14 — Penutupan seluruh temuan review 2027-01-01: dead code, DRY, performa, stabilitas ([plan.md §Routing v14](plan.md))
+
+Checklist dari `plan.md §Routing v14`. Unit maju hanya bila proof command exit 0; satu unit = satu commit. Semua unit dan checkpoint v14 sudah selesai; asumsi P1–P6 disetujui owner.
+
 - [x] G1 — Hapus dead code `failover.order`, migrasi test/benchmark ke `orderEach` (XS, none)
 - [x] G2 — Satu helper `scanTopLevelKeys` menggantikan 3 scanner JSON top-level (M, none)
 - [x] G3 — Satu generic snapshot cache di Registry (M, none)
