@@ -101,6 +101,8 @@ func (k *Console) Handler() fiber.Handler {
 			return k.handleAPIKeys(c, strings.TrimPrefix(path, "/apikeys"))
 		case strings.HasPrefix(path, "/providers"):
 			return k.handleProviders(c, strings.TrimPrefix(path, "/providers"))
+		case path == "/models" && c.Method() == fiber.MethodGet:
+			return k.handleModelsBatch(c)
 		case strings.HasPrefix(path, "/routing-rules"):
 			return k.handleRoutingRules(c, strings.TrimPrefix(path, "/routing-rules"))
 		case strings.HasPrefix(path, "/virtual-keys"):

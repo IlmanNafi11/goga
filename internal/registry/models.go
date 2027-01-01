@@ -253,6 +253,35 @@ func (s *Store) ListModels(ctx context.Context, providerID int64, page, pageSize
 	return ModelsPage{Models: models, Total: total, Page: page, PageSize: pageSize}, nil
 }
 
+// ListModelsBatch is O36's read: every model of the given providers in one
+// query, ordered by provider_id then id. Unknown provider ids are silently
+// skipped (the caller renders what exists), so a dialog listing models for
+// every provider costs one request instead of one per provider (plan v16 K6).
+func (s *Store) ListModelsBatch(ctx context.Context, providerIDs []int64) ([]ModelView, error) {
+	out := make([]ModelView, 0)
+	if len(providerIDs) == 0 {
+		return out, nil
+	}
+	in, args := platform.InClause(providerIDs)
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+modelCols+` FROM provider_models WHERE provider_id IN (`+in+`) ORDER BY provider_id, id`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		m, err := scanModel(rows)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return out, nil
+}
+
 // ModelRef is the minimal identity of a provider model row: what a virtual
 // key grant (api_key_provider_models.provider_model_id) resolves through.
 type ModelRef struct {

@@ -63,6 +63,7 @@ async function startServer() {
     if (path === "/admin/api/providers") return json(res, PROVIDERS)
     if (path === "/admin/api/providers/1") return json(res, PROVIDERS.providers[0])
     if (path === "/admin/api/providers/1/models") return json(res, MODELS)
+    if (path === "/admin/api/models") return json(res, { models: MODELS.models })
     if (path === "/admin/api/dashboard") return json(res, DASHBOARD)
     if (path === "/admin/api/logs") return json(res, LOGS_PAGE)
     if (path === "/admin/api/logs/summary") return json(res, LOGS_SUMMARY)

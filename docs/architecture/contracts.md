@@ -1525,6 +1525,39 @@ Contoh response (200):
 }
 ```
 
+### O36 — `GET /admin/api/models` (Admin Console → Provider Registry)
+
+| Field | Isi |
+|---|---|
+| **Intent** | Membaca daftar model untuk beberapa provider sekaligus dalam satu request, agar dialog virtual key/routing rule dan halaman Providers tidak memanggil O14 sekali per provider (N+1 request UI, plan v16 K6) |
+| **Input** | Sesi admin (`goga_session` cookie); query `provider_ids` = daftar id provider dipisahkan koma (opsional; kosong = daftar kosong) |
+| **Output** | 200: `{"models": [{"id": int64, "provider_id": int64, "model": string, "context_tokens": int \| null, "input_cost": number \| null, "output_cost": number \| null, "cache_read_cost": number \| null, "cache_write_cost": number \| null, "created_at": string, "updated_at": string}]}`. Urutan `provider_id` lalu `id` ascending. Id provider yang tidak ada diabaikan (bukan error), sehingga UI tetap bisa merender provider yang masih ada |
+| **Failures** | `unauthorized_admin` 401; `forbidden_admin` 403; `validation_failed` 422 (`provider_ids` bukan daftar id positif); `internal_error` 500 |
+| **Idempotency** | Read-only — aman di-retry |
+| **Timeout & retry** | p95 ≤ 50 ms; satu query `IN (…)`; aman retry |
+| **Volume** | ≤ 5 rps; payload ≤ 200 KB (dibatasi jumlah model per provider) |
+
+Contoh response (200):
+
+```json
+{
+  "models": [
+    {
+      "id": 7,
+      "provider_id": 1,
+      "model": "gpt-4o",
+      "context_tokens": 128000,
+      "input_cost": 2.5,
+      "output_cost": 10,
+      "cache_read_cost": null,
+      "cache_write_cost": null,
+      "created_at": "2026-12-26T10:00:00Z",
+      "updated_at": "2026-12-26T10:00:00Z"
+    }
+  ]
+}
+```
+
 ## Aturan perubahan (breaking change)
 
 - **Additive only, tanpa nomor versi** untuk `/v1` dan `/admin/api`: producer menambah field hanya sebagai opsional; consumer JSON mengabaikan field tak dikenal (Go: jangan pakai `DisallowUnknownFields`); producer tidak pernah memakai ulang nama field dengan makna baru.

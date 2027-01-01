@@ -493,6 +493,33 @@ func (k *Console) handleLogs(c fiber.Ctx) error {
 	return c.JSON(page)
 }
 
+// handleModelsBatch is O36: GET /admin/api/models?provider_ids=1,2 returns
+// every model of the listed providers in one query, so a dialog that needs the
+// model list of every provider costs one request instead of one per provider
+// (plan v16 K6).
+func (k *Console) handleModelsBatch(c fiber.Ctx) error {
+	raw := strings.TrimSpace(c.Query("provider_ids"))
+	ids := make([]int64, 0)
+	if raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			id, err := strconv.ParseInt(part, 10, 64)
+			if err != nil || id <= 0 {
+				return failCode(c, 422, openaiapi.CodeValidationFailed, "provider_ids harus daftar id provider yang valid")
+			}
+			ids = append(ids, id)
+		}
+	}
+	models, err := k.deps.Registry.ListModelsBatch(c.Context(), ids)
+	if err != nil {
+		return k.failRegistry(c, err)
+	}
+	return c.JSON(fiber.Map{"models": models})
+}
+
 // handleProviderModels is O14-O17: list, add, update, delete provider models.
 func (k *Console) handleProviderModels(c fiber.Ctx, providerID int64, modelIDStr string) error {
 	// Collection: GET list (O14), POST add (O15).

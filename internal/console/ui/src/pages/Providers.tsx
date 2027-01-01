@@ -10,6 +10,7 @@ import { toast } from "sonner"
 import { api, ApiError } from "@/lib/api"
 import { refreshFailureReason, refreshRequest } from "@/lib/timeout"
 import type { ProviderView, ConnectionView, ModelView, ModelsPage, ProbeResult, ModelRefreshResult } from "@/lib/types"
+import { invalidateModels, loadModelsBatch } from "@/lib/modelsCache"
 import { singleProbeOutcome, useProbe } from "@/lib/probe"
 import { PAGE_SIZE } from "@/lib/constants"
 import { Button } from "@/components/ui/button"
@@ -118,10 +119,19 @@ export function Providers() {
 
   const selected = providers.find((p) => p.id === selectedId) ?? null
 
+  // Page 1 reads the shared O36 batch cache (one request for every provider);
+  // later pages still use O14's server-side pagination.
   const loadModels = React.useCallback(async (providerId: number, page: number) => {
     setModelsLoading(true)
     setModelsError(false)
     try {
+      if (page === 1) {
+        const out = await loadModelsBatch([providerId])
+        const all = out[providerId] ?? []
+        setModels(all.slice(0, PAGE_SIZE))
+        setModelsTotal(all.length)
+        return
+      }
       const out = await api<ModelsPage>(
         `/providers/${providerId}/models?page=${page}&page_size=${PAGE_SIZE}`,
       )
@@ -165,6 +175,7 @@ export function Providers() {
         if (res.removed > 0) toast.info(message)
         else toast.success(message)
       }
+      invalidateModels(selectedId)
       setModelsPage(1)
       await loadModels(selectedId, 1)
     } finally {
@@ -272,6 +283,7 @@ export function Providers() {
       await api(`/providers/${p.id}/models/${m.id}`, { method: "DELETE" })
       setDeleteModelTarget(null)
       toast.success("Model deleted")
+      invalidateModels(p.id)
       setModelsPage(1)
       await loadModels(p.id, 1)
     } catch (e) {
@@ -534,7 +546,10 @@ export function Providers() {
         onSaved={async () => {
           setModelDialogOpen(false)
           setModelsPage(1)
-          if (selected) await loadModels(selected.id, 1)
+          if (selected) {
+            invalidateModels(selected.id)
+            await loadModels(selected.id, 1)
+          }
         }}
       />
       <AlertDialog open={deleteTarget !== null} onOpenChange={(o) => !o && setDeleteTarget(null)}>
