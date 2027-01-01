@@ -365,7 +365,8 @@ func (k *Console) buildVirtualKeyView(kv access.VirtualKeyView, lookup *virtualK
 	}
 }
 
-// appendUniqueInt64 appends id unless already present (small grant lists).
+// appendUniqueInt64 appends id unless already present. Call lists are small
+// (grant lists, one log page), so a linear scan beats a set allocation.
 func appendUniqueInt64(list []int64, id int64) []int64 {
 	for _, v := range list {
 		if v == id {

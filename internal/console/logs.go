@@ -33,13 +33,13 @@ func (k *Console) newLogNameResolver(ctx context.Context, rows []usagelog.LogRow
 	var needProvider, needRule, needKey []int64
 	for _, row := range rows {
 		if row.ProviderID != nil && *row.ProviderID != 0 {
-			needProvider = appendUniqueID(needProvider, *row.ProviderID)
+			needProvider = appendUniqueInt64(needProvider, *row.ProviderID)
 		}
 		if row.RoutingRuleID != nil && *row.RoutingRuleID != 0 {
-			needRule = appendUniqueID(needRule, *row.RoutingRuleID)
+			needRule = appendUniqueInt64(needRule, *row.RoutingRuleID)
 		}
 		if row.APIKeyID != 0 {
-			needKey = appendUniqueID(needKey, row.APIKeyID)
+			needKey = appendUniqueInt64(needKey, row.APIKeyID)
 		}
 	}
 	// Each map is loaded once, only when a row references it (R12-9 batching
@@ -58,17 +58,6 @@ func (k *Console) newLogNameResolver(ctx context.Context, rows []usagelog.LogRow
 		}
 	}
 	return r
-}
-
-// appendUniqueID appends id unless it is already in ids. Pages are small
-// (<= 200 rows), so a linear scan beats a set allocation.
-func appendUniqueID(ids []int64, id int64) []int64 {
-	for _, have := range ids {
-		if have == id {
-			return ids
-		}
-	}
-	return append(ids, id)
 }
 
 // enrichLogRows fills the additive display-name fields on read (ADR-11).
