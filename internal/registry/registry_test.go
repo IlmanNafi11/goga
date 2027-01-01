@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -837,6 +838,53 @@ func TestProviderModelRefsCacheInvalidated(t *testing.T) {
 	}
 	if again, err := s.ProviderModelRefsByID(); err != nil || len(again) != len(byID) {
 		t.Fatalf("by-id map changed without a write")
+	}
+}
+
+// K4: validating 20 grants and 5 rules is one batched lookup per category
+// (providers, provider models, routing rules), not one or more per grant.
+func TestValidateGrantsBatchQueries(t *testing.T) {
+	db := platformtest.OpenCountingDB(t)
+	s, err := New(db, testKey)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	p, err := s.SaveProvider(ctx, 0, "big", "https://big.example.com/v1", nil)
+	if err != nil {
+		t.Fatalf("SaveProvider: %v", err)
+	}
+	pairs := make([]GrantPair, 0, 20)
+	for i := range 20 {
+		model := "model-" + strconv.Itoa(i)
+		if _, err := s.AddModel(ctx, p.ID, ModelInput{Model: model}); err != nil {
+			t.Fatalf("AddModel %s: %v", model, err)
+		}
+		pairs = append(pairs, GrantPair{ProviderID: p.ID, Model: model})
+	}
+	ruleIDs := make([]int64, 0, 5)
+	for i := range 5 {
+		rule, err := s.CreateRule(ctx, RoutingRuleInput{
+			Identifier: "rule-" + strconv.Itoa(i),
+			Target:     RoutingHopInput{ProviderID: p.ID, Model: "model-0"},
+		})
+		if err != nil {
+			t.Fatalf("CreateRule: %v", err)
+		}
+		ruleIDs = append(ruleIDs, rule.ID)
+	}
+
+	before := db.QueryCount()
+	refs, err := s.ValidateGrants(ctx, []int64{p.ID}, pairs, ruleIDs)
+	if err != nil {
+		t.Fatalf("ValidateGrants: %v", err)
+	}
+	if used := db.QueryCount() - before; used > 3 {
+		t.Fatalf("ValidateGrants for 20 grants + 5 rules ran %d statements, want <= 3", used)
+	}
+	if len(refs.Providers) != 1 || len(refs.Models) != 20 || len(refs.Rules) != 5 {
+		t.Fatalf("refs = %d providers, %d models, %d rules; want 1/20/5",
+			len(refs.Providers), len(refs.Models), len(refs.Rules))
 	}
 }
 

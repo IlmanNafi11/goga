@@ -4,11 +4,14 @@ package console
 // O29 update, O30 delete, with grant validation across Access + Registry.
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
 	"testing"
+
+	"goga/internal/registry"
 )
 
 func vkBody(name, expiresAt string, providerModels string, rules string, limits string, ips string) string {
@@ -527,6 +530,52 @@ func TestListVirtualKeysResolvesNames(t *testing.T) {
 		if pr["provider_name"] != want.prov {
 			t.Fatalf("%s provider view = %v, want provider_name=%s", name, pr, want.prov)
 		}
+	}
+}
+
+// K4 end to end: a virtual key with 20 model grants and 5 rule grants is
+// created through the console API, which is what the batched validation
+// resolves for.
+func TestResolveVirtualKeyInputBatchQueries(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	p, err := e.reg.SaveProvider(ctx, 0, "big", "https://big.example.com/v1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pmPairs []string
+	for i := range 20 {
+		model := "model-" + strconv.Itoa(i)
+		if _, err := e.reg.AddModel(ctx, p.ID, registry.ModelInput{Model: model}); err != nil {
+			t.Fatalf("AddModel %s: %v", model, err)
+		}
+		pmPairs = append(pmPairs, `{"provider_id":`+toJS(p.ID)+`,"model":"`+model+`"}`)
+	}
+	var ruleIDs []string
+	for i := range 5 {
+		rule, err := e.reg.CreateRule(ctx, registry.RoutingRuleInput{
+			Identifier: "rule-" + strconv.Itoa(i),
+			Target:     registry.RoutingHopInput{ProviderID: p.ID, Model: "model-0"},
+		})
+		if err != nil {
+			t.Fatalf("CreateRule: %v", err)
+		}
+		ruleIDs = append(ruleIDs, toJS(rule.ID))
+	}
+
+	body := vkBody("bulk", "", `[`+strings.Join(pmPairs, ",")+`]`, `[`+strings.Join(ruleIDs, ",")+`]`, "", "")
+	resp, v := e.do(http.MethodPost, "/admin/api/virtual-keys", body, "ok")
+	if resp.StatusCode != 201 {
+		t.Fatalf("create = %d %v", resp.StatusCode, v)
+	}
+	scope, _ := v["scope"].(map[string]any)
+	models, _ := scope["models"].([]any)
+	if len(models) != 20 {
+		t.Fatalf("scope.models = %d, want 20", len(models))
+	}
+	rules, _ := scope["routing_rules"].([]any)
+	if len(rules) != 5 {
+		t.Fatalf("scope.routing_rules = %d, want 5", len(rules))
 	}
 }
 

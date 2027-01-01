@@ -420,6 +420,110 @@ func (s *Store) GetProvider(ctx context.Context, id int64) (ProviderView, error)
 
 // ListProviders returns all providers (console) in two queries: the providers
 // themselves, then every connection grouped by provider.
+// GrantPair is one (provider_id, model) grant target validated in a batch.
+type GrantPair struct {
+	ProviderID int64
+	Model      string
+}
+
+// GrantRefs is the outcome of one batched grant validation: the provider ids,
+// (provider_id, lower(model)) pairs and rule ids that exist. Callers check
+// their input against these sets in their own order, so a missing target is
+// still reported for the first offending entry, as a per-item lookup would
+// (plan v16 K4).
+type GrantRefs struct {
+	Providers map[int64]bool
+	Models    map[GrantPair]int64 // key: ProviderID + strings.ToLower(Model)
+	Rules     map[int64]bool
+}
+
+// ValidateGrants resolves every grant target of a virtual key in one
+// transaction: at most one query per category (providers, provider models,
+// routing rules), instead of two or more per grant.
+func (s *Store) ValidateGrants(ctx context.Context, providerIDs []int64, pairs []GrantPair, ruleIDs []int64) (GrantRefs, error) {
+	refs := GrantRefs{
+		Providers: make(map[int64]bool, len(providerIDs)),
+		Models:    make(map[GrantPair]int64, len(pairs)),
+		Rules:     make(map[int64]bool, len(ruleIDs)),
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op after Commit
+
+	if len(providerIDs) > 0 {
+		in, args := platform.InClause(providerIDs)
+		rows, err := tx.QueryContext(ctx, `SELECT id FROM providers WHERE id IN (`+in+`)`, args...)
+		if err != nil {
+			return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+			}
+			refs.Providers[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		rows.Close()
+	}
+	if len(pairs) > 0 {
+		placeholders := platform.InClauseRows(len(pairs), 2)
+		args := make([]any, 0, 2*len(pairs))
+		for _, pr := range pairs {
+			args = append(args, pr.ProviderID, pr.Model)
+		}
+		rows, err := tx.QueryContext(ctx,
+			`SELECT id, provider_id, model FROM provider_models WHERE (provider_id, model) IN (`+placeholders+`)`, args...)
+		if err != nil {
+			return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		for rows.Next() {
+			var id, pid int64
+			var model string
+			if err := rows.Scan(&id, &pid, &model); err != nil {
+				rows.Close()
+				return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+			}
+			refs.Models[GrantPair{ProviderID: pid, Model: strings.ToLower(model)}] = id
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		rows.Close()
+	}
+	if len(ruleIDs) > 0 {
+		in, args := platform.InClause(ruleIDs)
+		rows, err := tx.QueryContext(ctx, `SELECT id FROM routing_rules WHERE id IN (`+in+`)`, args...)
+		if err != nil {
+			return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+			}
+			refs.Rules[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+		}
+		rows.Close()
+	}
+	if err := tx.Commit(); err != nil {
+		return GrantRefs{}, fmt.Errorf("%w: %v", ErrStoreUnavailable, err)
+	}
+	return refs, nil
+}
+
 // ProviderNames resolves a batch of provider ids to display names in one
 // query (R12-9). Unknown ids are omitted.
 func (s *Store) ProviderNames(ctx context.Context, ids []int64) (map[int64]string, error) {
