@@ -285,4 +285,4 @@ Checklist dari `plan.md §Routing v15`. Unit maju hanya bila proof command exit 
 - [x] H12 — Hit `VirtualKeyPolicy` tidak mengambil write lock bila urutan sudah paling baru (XS, H8)
 - [x] **CP-V15-2** — `make verify && ./scripts/verify.sh && go test -race ./...` (setelah H8–H12)
 - [x] H13 — Dokumentasi keputusan dan sinkronisasi docs (XS, H1–H12)
-- [ ] **CP-V15-3** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...` (setelah H13)
+- [x] **CP-V15-3** — final gate: `make verify && ./scripts/verify.sh && ./scripts/ui-parity-check.sh && ./scripts/ui-layout-check.sh && go test -race ./...` (setelah H13)
