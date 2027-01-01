@@ -261,13 +261,6 @@ type ModelRef struct {
 	Model      string
 }
 
-// modelRefIndex is the cached form of the provider model list: the ordered
-// slice plus a by-id map, both built once per generation (plan v14 G8).
-type modelRefIndex struct {
-	list []ModelRef
-	byID map[int64]ModelRef
-}
-
 // FindModelID resolves one model name under a provider to provider_models.id
 // (case-insensitive, like the table's NOCASE unique). Unknown provider ->
 // ErrNotFound; unknown model -> ErrModelNotFound.
@@ -295,31 +288,27 @@ func (s *Store) FindModelID(ctx context.Context, providerID int64, model string)
 // until Invalidate) and shared read-only, like Snapshot(): a reload builds a
 // new map and swaps it, so callers must not mutate it (#32, plan v14 G8).
 func (s *Store) ProviderModelRefsByID() map[int64]ModelRef {
-	return s.refs.get(s.generationNow()).byID
+	return s.refs.get(s.generationNow())
 }
 
-func (s *Store) loadModelRefs(ctx context.Context) (modelRefIndex, error) {
+func (s *Store) loadModelRefs(ctx context.Context) (map[int64]ModelRef, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT id, provider_id, model FROM provider_models ORDER BY id`)
 	if err != nil {
-		return modelRefIndex{}, err
+		return nil, err
 	}
 	defer rows.Close()
-	out := make([]ModelRef, 0)
+	byID := make(map[int64]ModelRef)
 	for rows.Next() {
 		var r ModelRef
 		if err := rows.Scan(&r.ID, &r.ProviderID, &r.Model); err != nil {
-			return modelRefIndex{}, err
+			return nil, err
 		}
-		out = append(out, r)
-	}
-	if err := rows.Err(); err != nil {
-		return modelRefIndex{}, err
-	}
-	byID := make(map[int64]ModelRef, len(out))
-	for _, r := range out {
 		byID[r.ID] = r
 	}
-	return modelRefIndex{list: out, byID: byID}, nil
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return byID, nil
 }
 
 // AddModel is O15.
