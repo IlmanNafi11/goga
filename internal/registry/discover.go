@@ -44,19 +44,6 @@ func discoveryFailure(providerID int64, total int, code, message string) ModelDi
 	}
 }
 
-func classifyDiscoveryStatus(status int) (string, string) {
-	switch status {
-	case http.StatusUnauthorized:
-		return "invalid_api_key", "API key rejected."
-	case http.StatusNotFound:
-		return "not_found", "Model list not found at this provider."
-	case http.StatusTooManyRequests:
-		return "rate_limited", "Rate limited by provider."
-	default:
-		return "provider_unavailable", fmt.Sprintf("Upstream returned %d.", status)
-	}
-}
-
 func modelTotal(ctx context.Context, s *Store, providerID int64) (int, error) {
 	var n int64
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM provider_models WHERE provider_id = ?`, providerID).Scan(&n)
@@ -109,7 +96,7 @@ func (s *Store) DiscoverModels(ctx context.Context, providerID int64) (ModelDisc
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		code, message := classifyDiscoveryStatus(resp.StatusCode)
+		code, message := classifyUpstreamStatus(resp.StatusCode, "Model list not found at this provider.")
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
 		return discoveryFailure(providerID, total, code, message), nil
 	}

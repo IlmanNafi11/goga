@@ -147,6 +147,36 @@ func TestDiscoverModelsSkipsBadIDs(t *testing.T) {
 	}
 }
 
+// classifyUpstreamStatus is the one mapping of upstream HTTP status to the
+// closed error-code list, shared by probe and discovery; the not_found
+// message names the subject so each context keeps its own wording (plan v15
+// H6).
+func TestClassifyUpstreamStatus(t *testing.T) {
+	// Literal statuses, like the table below, so only the production switch
+	// names the status constants.
+	const notFound = "Model not found at this provider."
+	cases := []struct {
+		status      int
+		notFoundMsg string
+		wantCode    string
+		wantMessage string
+	}{
+		{401, notFound, "invalid_api_key", "API key rejected."},
+		{404, notFound, "not_found", "Model not found at this provider."},
+		{404, "Model list not found at this provider.", "not_found", "Model list not found at this provider."},
+		{429, notFound, "rate_limited", "Rate limited by provider."},
+		{500, notFound, "provider_unavailable", "Upstream returned 500."},
+		{502, notFound, "provider_unavailable", "Upstream returned 502."},
+	}
+	for _, tc := range cases {
+		code, message := classifyUpstreamStatus(tc.status, tc.notFoundMsg)
+		if code != tc.wantCode || message != tc.wantMessage {
+			t.Errorf("classifyUpstreamStatus(%d, %q) = (%q, %q), want (%q, %q)",
+				tc.status, tc.notFoundMsg, code, message, tc.wantCode, tc.wantMessage)
+		}
+	}
+}
+
 func TestDiscoverModelsUpstreamFailuresDoNotWrite(t *testing.T) {
 	for _, tc := range []struct {
 		status int

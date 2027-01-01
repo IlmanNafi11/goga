@@ -195,21 +195,25 @@ func (s *Store) probeOnce(ctx context.Context, model string, c Connection) Probe
 		}
 	}
 
-	code := "provider_unavailable"
-	message := fmt.Sprintf("Upstream returned %d.", resp.StatusCode)
-	switch resp.StatusCode {
-	case http.StatusUnauthorized:
-		code = "invalid_api_key"
-		message = "API key rejected."
-	case http.StatusNotFound:
-		code = "not_found"
-		message = "Model not found at this provider."
-	case http.StatusTooManyRequests:
-		code = "rate_limited"
-		message = "Rate limited by provider."
-	}
+	code, message := classifyUpstreamStatus(resp.StatusCode, "Model not found at this provider.")
 	return ProbeResult{
 		OK: false, Model: model, TTFTMS: 0, LatencyMS: latency,
 		HTTPStatus: resp.StatusCode, ErrorCode: code, Message: message,
+	}
+}
+
+// classifyUpstreamStatus maps a non-200 upstream status to the closed error
+// code list shared by probe (O18) and model discovery (O34). The 404 message
+// differs per context on purpose, so the caller passes its own (plan v15 H6).
+func classifyUpstreamStatus(status int, notFoundMessage string) (code, message string) {
+	switch status {
+	case http.StatusUnauthorized:
+		return "invalid_api_key", "API key rejected."
+	case http.StatusNotFound:
+		return "not_found", notFoundMessage
+	case http.StatusTooManyRequests:
+		return "rate_limited", "Rate limited by provider."
+	default:
+		return "provider_unavailable", fmt.Sprintf("Upstream returned %d.", status)
 	}
 }
